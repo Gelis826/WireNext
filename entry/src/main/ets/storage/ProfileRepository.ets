@@ -1,0 +1,318 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import wg from 'libwg.so';
+import {
+  ManualTunnelDraft,
+  ParseConfigResponse,
+  StoredProfileMeta,
+} from '../models/TunnelModels';
+import { SecretVault } from './SecretVault';
+
+const DOMAIN: number = 0x2026;
+const TAG: string = 'ProfileRepo';
+
+const PROFILES_FILE: string = 'profiles.json';
+const ACTIVE_POINTER_FILE: string = 'active_tunnel.json';
+
+interface ActivePointer {
+  tunnelId: string;
+  selectedAt: number;
+  runningHint?: boolean;
+}
+
+async function atomicWriteText(targetPath: string, content: string): Promise<void> {
+  const encoder = util.TextEncoder.create();
+  const bytes = encoder.encodeInto(content);
+  const tmpPath = `${targetPath}.tmp`;
+  const file = await fs.open(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+  try {
+    await fs.write(file.fd, bytes.buffer as ArrayBuffer, { offset: bytes.byteOffset, length: bytes.byteLength });
+    await fs.fsync(file.fd);
+  } finally {
+    await fs.close(file);
+  }
+  await fs.rename(tmpPath, targetPath);
+}
+
+async function readTextIfExists(targetPath: string): Promise<string | null> {
+  try {
+    const exists = await fs.access(targetPath);
+    if (!exists) {
+      return null;
+    }
+    const st = await fs.stat(targetPath);
+    if (st.size <= 0) {
+      return null;
+    }
+    const buf = new ArrayBuffer(st.size);
+    const file = await fs.open(targetPath, fs.OpenMode.READ_ONLY);
+    try {
+      await fs.read(file.fd, buf, { offset: 0, length: st.size });
+    } finally {
+      await fs.close(file);
+    }
+    const decoder = util.TextDecoder.create('utf-8');
+    return decoder.decodeToString(new Uint8Array(buf));
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'readTextIfExists failed: %{public}s', JSON.stringify(e));
+    return null;
+  }
+}
+
+export function buildConfFromDraft(draft: ManualTunnelDraft): string {
+  const lines: string[] = [];
+  lines.push('[Interface]');
+  lines.push(`PrivateKey = ${draft.privateKey.trim()}`);
+  lines.push(`Address = ${draft.address.trim()}`);
+  if (draft.dns.trim().length > 0) {
+    lines.push(`DNS = ${draft.dns.trim()}`);
+  }
+  if (draft.mtu.trim().length > 0) {
+    lines.push(`MTU = ${draft.mtu.trim()}`);
+  }
+  lines.push('');
+  lines.push('[Peer]');
+  lines.push(`PublicKey = ${draft.peerPublicKey.trim()}`);
+  if (draft.presharedKey.trim().length > 0) {
+    lines.push(`PresharedKey = ${draft.presharedKey.trim()}`);
+  }
+  lines.push(`AllowedIPs = ${draft.allowedIps.trim()}`);
+  if (draft.endpoint.trim().length > 0) {
+    lines.push(`Endpoint = ${draft.endpoint.trim()}`);
+  }
+  if (draft.persistentKeepalive.trim().length > 0) {
+    lines.push(`PersistentKeepalive = ${draft.persistentKeepalive.trim()}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+export function extractDraftFromConf(name: string, confText: string): ManualTunnelDraft {
+  const draft: ManualTunnelDraft = {
+    name: name,
+    privateKey: '',
+    address: '',
+    dns: '',
+    mtu: '',
+    peerPublicKey: '',
+    presharedKey: '',
+    allowedIps: '',
+    endpoint: '',
+    persistentKeepalive: '',
+  };
+  let section: string = '';
+  const lines = confText.split(/\r?\n/);
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      continue;
+    }
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      section = trimmed.slice(1, trimmed.length - 1).trim().toLowerCase();
+      continue;
+    }
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) {
+      continue;
+    }
+    const key = trimmed.slice(0, eq).trim().toLowerCase();
+    const val = trimmed.slice(eq + 1).trim();
+    if (section === 'interface') {
+      if (key === 'privatekey') draft.privateKey = val;
+      else if (key === 'address') draft.address = val;
+      else if (key === 'dns') draft.dns = val;
+      else if (key === 'mtu') draft.mtu = val;
+    } else if (section === 'peer' && !draft.peerPublicKey) {
+      if (key === 'publickey') draft.peerPublicKey = val;
+      else if (key === 'presharedkey') draft.presharedKey = val;
+      else if (key === 'allowedips') draft.allowedIps = val;
+      else if (key === 'endpoint') draft.endpoint = val;
+      else if (key === 'persistentkeepalive') draft.persistentKeepalive = val;
+    } else if (section === 'peer') {
+      if (key === 'presharedkey' && !draft.presharedKey) draft.presharedKey = val;
+      else if (key === 'allowedips' && !draft.allowedIps) draft.allowedIps = val;
+      else if (key === 'endpoint' && !draft.endpoint) draft.endpoint = val;
+      else if (key === 'persistentkeepalive' && !draft.persistentKeepalive) draft.persistentKeepalive = val;
+    }
+  }
+  return draft;
+}
+
+/**
+ * Single-writer metadata repository in the main UI process.
+ * Metadata (`profiles.json`) stores zero secrets; full WireGuard `.conf`
+ * payloads are encrypted with HUKS AES-256-GCM via SecretVault.
+ */
+export class ProfileRepository {
+  private filesDir: string;
+  private vault: SecretVault;
+
+  constructor(appFilesDir: string) {
+    this.filesDir = appFilesDir;
+    this.vault = new SecretVault(appFilesDir);
+  }
+
+  private profilesPath(): string {
+    return `${this.filesDir}/${PROFILES_FILE}`;
+  }
+
+  private activePointerPath(): string {
+    return `${this.filesDir}/${ACTIVE_POINTER_FILE}`;
+  }
+
+  async list(): Promise<StoredProfileMeta[]> {
+    const raw = await readTextIfExists(this.profilesPath());
+    if (!raw) {
+      return [];
+    }
+    try {
+      const parsed = JSON.parse(raw) as StoredProfileMeta[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'profiles.json parse error: %{public}s', JSON.stringify(e));
+      return [];
+    }
+  }
+
+  async saveMetadataList(list: StoredProfileMeta[]): Promise<void> {
+    await atomicWriteText(this.profilesPath(), JSON.stringify(list));
+  }
+
+  async parseAndValidate(confText: string): Promise<ParseConfigResponse> {
+    const raw = await wg.parseConfig(confText);
+    return JSON.parse(raw) as ParseConfigResponse;
+  }
+
+  async createProfile(name: string, confText: string): Promise<StoredProfileMeta> {
+    const parsed = await this.parseAndValidate(confText);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || '配置校验失败');
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error('请输入隧道名称');
+    }
+    const now = Date.now();
+    const id = `wg_${now.toString(36)}_${Math.floor(Math.random() * 100000).toString(36)}`;
+    const firstPeer = parsed.summary.peers[0];
+    const meta: StoredProfileMeta = {
+      id: id,
+      name: cleanName,
+      publicKey: parsed.summary.publicKey,
+      addresses: parsed.summary.addresses,
+      dns: parsed.summary.dns,
+      mtu: parsed.summary.mtu,
+      allowedIps: firstPeer ? firstPeer.allowedIps : [],
+      endpoint: firstPeer && firstPeer.endpoint ? firstPeer.endpoint : '',
+      peerCount: parsed.summary.peers.length,
+      hasPresharedKey: parsed.summary.peers.some((p) => p.hasPresharedKey),
+      persistentKeepalive: firstPeer ? firstPeer.persistentKeepalive : undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    // Encrypt secret payload FIRST before committing metadata
+    await this.vault.saveEncryptedConfig(id, confText);
+    const list = await this.list();
+    list.unshift(meta);
+    await this.saveMetadataList(list);
+    return meta;
+  }
+
+  async updateProfile(id: string, name: string, confText: string): Promise<StoredProfileMeta> {
+    const parsed = await this.parseAndValidate(confText);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || '配置校验失败');
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error('请输入隧道名称');
+    }
+    const list = await this.list();
+    const idx = list.findIndex((p) => p.id === id);
+    if (idx < 0) {
+      throw new Error('未找到对应的隧道配置');
+    }
+    const firstPeer = parsed.summary.peers[0];
+    const updated: StoredProfileMeta = {
+      id: id,
+      name: cleanName,
+      publicKey: parsed.summary.publicKey,
+      addresses: parsed.summary.addresses,
+      dns: parsed.summary.dns,
+      mtu: parsed.summary.mtu,
+      allowedIps: firstPeer ? firstPeer.allowedIps : [],
+      endpoint: firstPeer && firstPeer.endpoint ? firstPeer.endpoint : '',
+      peerCount: parsed.summary.peers.length,
+      hasPresharedKey: parsed.summary.peers.some((p) => p.hasPresharedKey),
+      persistentKeepalive: firstPeer ? firstPeer.persistentKeepalive : undefined,
+      createdAt: list[idx].createdAt,
+      updatedAt: Date.now(),
+    };
+    await this.vault.saveEncryptedConfig(id, confText);
+    list[idx] = updated;
+    await this.saveMetadataList(list);
+    return updated;
+  }
+
+  async deleteProfile(id: string): Promise<void> {
+    const list = await this.list();
+    const next = list.filter((p) => p.id !== id);
+    await this.saveMetadataList(next);
+    await this.vault.deleteSecret(id);
+    const activeId = await this.getActiveTunnelId();
+    if (activeId === id) {
+      await this.clearActiveTunnelId();
+    }
+  }
+
+  async readDecryptedConfig(id: string): Promise<string> {
+    return await this.vault.loadDecryptedConfig(id);
+  }
+
+  async setActiveTunnelId(tunnelId: string, runningHint?: boolean): Promise<void> {
+    const prev = await this.readActivePointer();
+    const pointer: ActivePointer = {
+      tunnelId: tunnelId,
+      selectedAt: Date.now(),
+      runningHint: runningHint !== undefined ? runningHint : (prev?.runningHint ?? false),
+    };
+    await atomicWriteText(this.activePointerPath(), JSON.stringify(pointer));
+  }
+
+  async setRunningHint(running: boolean): Promise<void> {
+    const prev = await this.readActivePointer();
+    const pointer: ActivePointer = {
+      tunnelId: prev?.tunnelId ?? '',
+      selectedAt: Date.now(),
+      runningHint: running,
+    };
+    await atomicWriteText(this.activePointerPath(), JSON.stringify(pointer));
+  }
+
+  async getRunningHint(): Promise<boolean> {
+    const prev = await this.readActivePointer();
+    return prev?.runningHint === true;
+  }
+
+  private async readActivePointer(): Promise<ActivePointer | null> {
+    const raw = await readTextIfExists(this.activePointerPath());
+    if (!raw) {
+      return null;
+    }
+    try {
+      return JSON.parse(raw) as ActivePointer;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async getActiveTunnelId(): Promise<string> {
+    const pointer = await this.readActivePointer();
+    return pointer?.tunnelId ?? '';
+  }
+
+  async clearActiveTunnelId(): Promise<void> {
+    await atomicWriteText(this.activePointerPath(), JSON.stringify({ tunnelId: '', selectedAt: Date.now(), runningHint: false }));
+  }
+}

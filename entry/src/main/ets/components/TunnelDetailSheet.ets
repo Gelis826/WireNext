@@ -1,0 +1,258 @@
+import {
+  formatBytes,
+  formatDuration,
+  formatHandshakeAgo,
+  formatRate,
+  getStateColor,
+  getStateLabel,
+  getStateSoftColor,
+  isBusyState,
+  LiveTelemetryVM,
+  shortKey,
+  TunnelProfileVM,
+  TunnelState,
+} from '../models/TunnelModels';
+
+@ComponentV2
+export struct TunnelDetailSheet {
+  @Param profile: TunnelProfileVM = new TunnelProfileVM();
+  @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
+  @Event onToggle: (id: string) => void = () => {};
+  @Event onReconnect: () => void = () => {};
+  @Event onEdit: (id: string) => void = () => {};
+  @Event onExport: (id: string) => void = () => {};
+  @Event onDelete: (id: string) => void = () => {};
+
+  @Computed
+  get effectiveState(): number {
+    if (this.telemetry.activeTunnelId === this.profile.id) {
+      return this.telemetry.state;
+    }
+    return TunnelState.DISCONNECTED;
+  }
+
+  @Computed
+  get isLive(): boolean {
+    return this.effectiveState === TunnelState.CONNECTED;
+  }
+
+  @Computed
+  get isBusy(): boolean {
+    return isBusyState(this.effectiveState);
+  }
+
+  @Builder
+  private metricCell(label: string, value: string) {
+    Column({ space: 4 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor($r('app.color.text_secondary'))
+      Text(value)
+        .fontSize(17)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+        .fontFeature("'tnum' 1")
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Start)
+    .padding(14)
+    .borderRadius(16)
+    .backgroundColor($r('app.color.surface_subtle'))
+  }
+
+  @Builder
+  private infoRow(label: string, value: string, isLast: boolean = false) {
+    Column() {
+      Row({ space: 12 }) {
+        Text(label)
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+          .width(84)
+        Text(value || '未配置')
+          .fontSize(14)
+          .fontColor(value ? $r('app.color.text_primary') : $r('app.color.text_tertiary'))
+          .fontFeature("'tnum' 1")
+          .layoutWeight(1)
+          .textAlign(TextAlign.End)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+
+      if (!isLast) {
+        Divider()
+          .color($r('app.color.divider'))
+          .strokeWidth(0.5)
+          .margin({ left: 16, right: 16 })
+      }
+    }
+  }
+
+  build() {
+    Scroll() {
+      Column({ space: 14 }) {
+        // Status & primary control card
+        Column({ space: 14 }) {
+          Row({ space: 12 }) {
+            Column({ space: 6 }) {
+              Row({ space: 6 }) {
+                Circle()
+                  .width(8)
+                  .height(8)
+                  .fill(getStateColor(this.effectiveState))
+                Text(getStateLabel(this.effectiveState))
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(getStateColor(this.effectiveState))
+              }
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .borderRadius(999)
+              .backgroundColor(getStateSoftColor(this.effectiveState))
+
+              Text(this.profile.endpoint || '无对端地址')
+                .fontSize(14)
+                .fontColor($r('app.color.text_secondary'))
+                .fontFeature("'tnum' 1")
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            if (this.isLive || this.effectiveState === TunnelState.RECONNECTING) {
+              Button() {
+                SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                  .fontSize(18)
+                  .fontColor([$r('app.color.text_primary')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              }
+              .type(ButtonType.Circle)
+              .width(42)
+              .height(42)
+              .backgroundColor($r('app.color.surface_subtle'))
+              .accessibilityText('重新握手')
+              .onClick(() => this.onReconnect())
+            }
+
+            Button(this.isLive ? '断开' : (this.isBusy ? '处理中' : '连接'))
+              .height(42)
+              .padding({ left: 22, right: 22 })
+              .borderRadius(21)
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(
+                this.isLive
+                  ? $r('app.color.status_failed')
+                  : (this.isBusy ? $r('app.color.status_pending') : $r('app.color.icon_fg_on_brand'))
+              )
+              .backgroundColor(
+                this.isLive
+                  ? $r('app.color.status_failed_soft')
+                  : (this.isBusy ? $r('app.color.status_pending_soft') : $r('app.color.brand'))
+              )
+              .enabled(!this.isBusy)
+              .onClick(() => this.onToggle(this.profile.id))
+          }
+          .width('100%')
+
+          if (this.effectiveState === TunnelState.FAILED && this.telemetry.errorMessage.length > 0) {
+            Text(this.telemetry.errorMessage)
+              .fontSize(13)
+              .fontColor($r('app.color.status_failed'))
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+              .borderRadius(10)
+              .backgroundColor($r('app.color.status_failed_soft'))
+          }
+
+          if (this.telemetry.activeTunnelId === this.profile.id) {
+            Column({ space: 10 }) {
+              Row({ space: 10 }) {
+                this.metricCell('下行速率', formatRate(this.telemetry.rxRateBps))
+                this.metricCell('上行速率', formatRate(this.telemetry.txRateBps))
+              }
+              Row({ space: 10 }) {
+                this.metricCell('累计接收', formatBytes(this.telemetry.rxBytes))
+                this.metricCell('累计发送', formatBytes(this.telemetry.txBytes))
+              }
+              Row({ space: 10 }) {
+                this.metricCell('连接时长', this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--')
+                this.metricCell('最新握手', formatHandshakeAgo(this.telemetry.lastHandshakeSec))
+              }
+            }
+            .width('100%')
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .borderRadius(20)
+        .backgroundColor($r('app.color.surface_sheet_card'))
+
+        // Safe config summary card (no secrets)
+        Column() {
+          this.infoRow('虚拟 IP', this.profile.addresses.join(', '))
+          this.infoRow('允许网段', this.profile.allowedIps.join(', '))
+          this.infoRow('DNS', this.profile.dns.length > 0 ? this.profile.dns.join(', ') : '未设置')
+          this.infoRow('MTU', this.profile.mtu > 0 ? `${this.profile.mtu}` : '系统默认')
+          this.infoRow('预共享密钥', this.profile.hasPresharedKey ? '已启用' : '未启用')
+          this.infoRow('保活间隔', this.profile.persistentKeepalive > 0 ? `${this.profile.persistentKeepalive} 秒` : '已关闭')
+          if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.endpointResolved) {
+            this.infoRow('当前对端', this.telemetry.endpointResolved)
+          }
+          if (this.telemetry.activeTunnelId === this.profile.id) {
+            this.infoRow('数据包', `↓ ${this.telemetry.rxPackets}  ↑ ${this.telemetry.txPackets}`)
+          }
+          this.infoRow('本地公钥', shortKey(this.profile.publicKey), true)
+        }
+        .width('100%')
+        .borderRadius(20)
+        .backgroundColor($r('app.color.surface_sheet_card'))
+
+        // Actions
+        Row({ space: 10 }) {
+          Button('编辑')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .backgroundColor($r('app.color.surface_sheet_card'))
+            .borderRadius(22)
+            .onClick(() => this.onEdit(this.profile.id))
+
+          Button('导出')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .backgroundColor($r('app.color.surface_sheet_card'))
+            .borderRadius(22)
+            .onClick(() => this.onExport(this.profile.id))
+
+          Button('删除')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.status_failed'))
+            .backgroundColor($r('app.color.status_failed_soft'))
+            .borderRadius(22)
+            .onClick(() => this.onDelete(this.profile.id))
+        }
+        .width('100%')
+        .padding({ bottom: 28 })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+    }
+    .width('100%')
+    .align(Alignment.TopStart)
+    .scrollBar(BarState.Off)
+    .nestedScroll({
+      scrollForward: NestedScrollMode.PARENT_FIRST,
+      scrollBackward: NestedScrollMode.SELF_FIRST,
+    })
+  }
+}

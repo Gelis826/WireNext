@@ -1,0 +1,13 @@
+export const getVersion: () => string;
+export const selftestTunn: (iterations: number) => Promise<number>;
+export const generateKeyPair: () => string;
+export const derivePublicKey: (privateKeyB64: string) => string;
+export const parseConfig: (confText: string) => Promise<string>;
+export const prepareTunnel: (confText: string, resolvedEndpointsJson: string) => Promise<string>;
+export const startTunnel: (handle: number, tunFd: number) => Promise<string>;
+export const prepareNetworkUpdate: (handle: number, resolvedEndpointsJson: string) => Promise<string>;
+export const commitNetworkUpdate: (handle: number) => Promise<string>;
+export const abortNetworkUpdate: (handle: number) => number;
+export const triggerHandshake: (handle: number) => number;
+export const getStats: (handle: number) => string;
+export const stopTunnel: (handle: number) => Promise<number>;

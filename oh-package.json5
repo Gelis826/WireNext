@@ -1,0 +1,6 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "WgLink native WireGuard client for HarmonyOS NEXT",
+  "dependencies": {},
+  "devDependencies": {}
+}

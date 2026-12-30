@@ -23,6 +23,7 @@ entry/oh_modules/
 entry/.cxx/
 entry/libs/**/*.so
 entry/libs/**/*.a
+entry/src/main/cpp/prebuilt/
 *.hap
 *.hsp
 *.app

@@ -1,0 +1,25 @@
+{
+  "color": [
+    { "name": "page_bg", "value": "#000000" },
+    { "name": "surface_card", "value": "#1C1C1E" },
+    { "name": "surface_subtle", "value": "#262629" },
+    { "name": "surface_pressed", "value": "#2C2C30" },
+    { "name": "surface_sheet", "value": "#141416" },
+    { "name": "surface_sheet_card", "value": "#212124" },
+    { "name": "text_primary", "value": "#F5F7FA" },
+    { "name": "text_secondary", "value": "#A0A6B0" },
+    { "name": "text_tertiary", "value": "#6E747E" },
+    { "name": "divider", "value": "#2E2E33" },
+    { "name": "brand", "value": "#3B82FF" },
+    { "name": "brand_soft", "value": "#162642" },
+    { "name": "status_connected", "value": "#34D399" },
+    { "name": "status_connected_soft", "value": "#122B21" },
+    { "name": "status_pending", "value": "#FBBF24" },
+    { "name": "status_pending_soft", "value": "#2F2411" },
+    { "name": "status_failed", "value": "#F87171" },
+    { "name": "status_failed_soft", "value": "#32181A" },
+    { "name": "status_idle", "value": "#8E95A2" },
+    { "name": "status_idle_soft", "value": "#26272B" },
+    { "name": "icon_fg_on_brand", "value": "#FFFFFF" }
+  ]
+}

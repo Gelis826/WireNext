@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "WgLink WireGuard VPN Client"
+    },
+    {
+      "name": "entry_ability_desc",
+      "value": "WgLink"
+    },
+    {
+      "name": "vpn_ext_desc",
+      "value": "WgLink WireGuard Tunnel Service"
+    }
+  ]
+}

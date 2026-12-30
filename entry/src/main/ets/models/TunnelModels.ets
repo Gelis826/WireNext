@@ -1,0 +1,386 @@
+export enum TunnelState {
+  DISCONNECTED = 0,
+  PREPARING = 1,
+  CONNECTING = 2,
+  CONNECTED = 3,
+  RECONNECTING = 4,
+  STOPPING = 5,
+  FAILED = 6,
+}
+
+export interface PeerSummary {
+  publicKey: string;
+  hasPresharedKey: boolean;
+  allowedIps: string[];
+  endpoint?: string;
+  endpointHost?: string;
+  endpointPort?: number;
+  persistentKeepalive?: number;
+}
+
+export interface ConfigSummary {
+  publicKey: string;
+  addresses: string[];
+  dns: string[];
+  mtu?: number;
+  peers: PeerSummary[];
+}
+
+export interface ParseConfigResponse {
+  ok: boolean;
+  summary?: ConfigSummary;
+  rawAddresses?: string[];
+  error?: string;
+}
+
+export interface KeyPairResponse {
+  privateKey: string;
+  publicKey: string;
+}
+
+export interface DerivePubKeyResponse {
+  ok: boolean;
+  publicKey: string;
+  error: string;
+}
+
+export interface PrepareTunnelResponse {
+  ok: boolean;
+  handle: number;
+  udpFds: number[];
+  error: string;
+}
+
+export interface BasicNativeResponse {
+  ok: boolean;
+  error: string;
+}
+
+export interface ResolvedEndpoint {
+  peerIndex: number;
+  ip: string;
+  port: number;
+}
+
+export interface TunnelStatsPayload {
+  state: number;
+  stateName: string;
+  errorCode: number;
+  errorMessage: string;
+  rxBytes: number;
+  txBytes: number;
+  rxPackets: number;
+  txPackets: number;
+  rxDrops: number;
+  txDrops: number;
+  decryptErrors: number;
+  handshakes: number;
+  lastHandshakeSec: number;
+  connectedAtSec: number;
+  uptimeSec: number;
+  peerCount: number;
+  endpointResolved: string;
+  rttMs: number;
+  activeTunnelId: string;
+}
+
+export interface StoredProfileMeta {
+  id: string;
+  name: string;
+  publicKey: string;
+  addresses: string[];
+  dns: string[];
+  mtu?: number;
+  allowedIps: string[];
+  endpoint: string;
+  peerCount: number;
+  hasPresharedKey: boolean;
+  persistentKeepalive?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ManualTunnelDraft {
+  name: string;
+  privateKey: string;
+  address: string;
+  dns: string;
+  mtu: string;
+  peerPublicKey: string;
+  presharedKey: string;
+  allowedIps: string;
+  endpoint: string;
+  persistentKeepalive: string;
+}
+
+@ObservedV2
+export class TunnelProfileVM {
+  id: string = '';
+  @Trace name: string = '';
+  @Trace publicKey: string = '';
+  @Trace addresses: string[] = [];
+  @Trace dns: string[] = [];
+  @Trace mtu: number = 0;
+  @Trace allowedIps: string[] = [];
+  @Trace endpoint: string = '';
+  @Trace peerCount: number = 1;
+  @Trace hasPresharedKey: boolean = false;
+  @Trace persistentKeepalive: number = 0;
+  @Trace createdAt: number = 0;
+  @Trace updatedAt: number = 0;
+
+  static fromMeta(meta: StoredProfileMeta): TunnelProfileVM {
+    const vm = new TunnelProfileVM();
+    vm.id = meta.id;
+    vm.name = meta.name;
+    vm.publicKey = meta.publicKey;
+    vm.addresses = meta.addresses.slice();
+    vm.dns = meta.dns.slice();
+    vm.mtu = meta.mtu ?? 0;
+    vm.allowedIps = meta.allowedIps.slice();
+    vm.endpoint = meta.endpoint;
+    vm.peerCount = meta.peerCount;
+    vm.hasPresharedKey = meta.hasPresharedKey;
+    vm.persistentKeepalive = meta.persistentKeepalive ?? 0;
+    vm.createdAt = meta.createdAt;
+    vm.updatedAt = meta.updatedAt;
+    return vm;
+  }
+
+  toMeta(): StoredProfileMeta {
+    return {
+      id: this.id,
+      name: this.name,
+      publicKey: this.publicKey,
+      addresses: this.addresses.slice(),
+      dns: this.dns.slice(),
+      mtu: this.mtu > 0 ? this.mtu : undefined,
+      allowedIps: this.allowedIps.slice(),
+      endpoint: this.endpoint,
+      peerCount: this.peerCount,
+      hasPresharedKey: this.hasPresharedKey,
+      persistentKeepalive: this.persistentKeepalive > 0 ? this.persistentKeepalive : undefined,
+      createdAt: this.createdAt,
+      updatedAt: this.updatedAt,
+    };
+  }
+}
+
+@ObservedV2
+export class LiveTelemetryVM {
+  @Trace state: number = TunnelState.DISCONNECTED;
+  @Trace activeTunnelId: string = '';
+  @Trace errorMessage: string = '';
+  @Trace rxBytes: number = 0;
+  @Trace txBytes: number = 0;
+  @Trace rxPackets: number = 0;
+  @Trace txPackets: number = 0;
+  @Trace rxDrops: number = 0;
+  @Trace txDrops: number = 0;
+  @Trace decryptErrors: number = 0;
+  @Trace handshakes: number = 0;
+  @Trace lastHandshakeSec: number = 0;
+  @Trace uptimeSec: number = 0;
+  @Trace rxRateBps: number = 0;
+  @Trace txRateBps: number = 0;
+  @Trace endpointResolved: string = '';
+  @Trace rttMs: number = -1;
+
+  private prevSampleMs: number = 0;
+  private prevRxBytes: number = 0;
+  private prevTxBytes: number = 0;
+
+  applySnapshot(snap: TunnelStatsPayload): void {
+    const nowMs = Date.now();
+    if (
+      snap.state === TunnelState.CONNECTED &&
+      snap.activeTunnelId === this.activeTunnelId &&
+      this.prevSampleMs > 0 &&
+      nowMs > this.prevSampleMs
+    ) {
+      const dtSec = (nowMs - this.prevSampleMs) / 1000;
+      const dRx = Math.max(0, snap.rxBytes - this.prevRxBytes);
+      const dTx = Math.max(0, snap.txBytes - this.prevTxBytes);
+      this.rxRateBps = dRx / dtSec;
+      this.txRateBps = dTx / dtSec;
+    } else if (snap.state !== TunnelState.CONNECTED) {
+      this.rxRateBps = 0;
+      this.txRateBps = 0;
+    }
+    this.prevSampleMs = nowMs;
+    this.prevRxBytes = snap.rxBytes;
+    this.prevTxBytes = snap.txBytes;
+
+    this.state = snap.state;
+    this.activeTunnelId = snap.activeTunnelId;
+    this.errorMessage = snap.errorMessage;
+    this.rxBytes = snap.rxBytes;
+    this.txBytes = snap.txBytes;
+    this.rxPackets = snap.rxPackets;
+    this.txPackets = snap.txPackets;
+    this.rxDrops = snap.rxDrops;
+    this.txDrops = snap.txDrops;
+    this.decryptErrors = snap.decryptErrors;
+    this.handshakes = snap.handshakes;
+    this.lastHandshakeSec = snap.lastHandshakeSec;
+    this.uptimeSec = snap.uptimeSec;
+    this.endpointResolved = snap.endpointResolved;
+    this.rttMs = snap.rttMs;
+  }
+
+  resetToIdle(): void {
+    this.state = TunnelState.DISCONNECTED;
+    this.errorMessage = '';
+    this.rxRateBps = 0;
+    this.txRateBps = 0;
+    this.uptimeSec = 0;
+    this.prevSampleMs = 0;
+  }
+}
+
+export function createEmptyStats(tunnelId: string = ''): TunnelStatsPayload {
+  return {
+    state: TunnelState.DISCONNECTED,
+    stateName: 'disconnected',
+    errorCode: 0,
+    errorMessage: '',
+    rxBytes: 0,
+    txBytes: 0,
+    rxPackets: 0,
+    txPackets: 0,
+    rxDrops: 0,
+    txDrops: 0,
+    decryptErrors: 0,
+    handshakes: 0,
+    lastHandshakeSec: 0,
+    connectedAtSec: 0,
+    uptimeSec: 0,
+    peerCount: 0,
+    endpointResolved: '',
+    rttMs: -1,
+    activeTunnelId: tunnelId,
+  };
+}
+
+export function getStateLabel(state: number): string {
+  switch (state) {
+    case TunnelState.PREPARING:
+      return '准备中';
+    case TunnelState.CONNECTING:
+      return '连接中';
+    case TunnelState.CONNECTED:
+      return '已连接';
+    case TunnelState.RECONNECTING:
+      return '重连中';
+    case TunnelState.STOPPING:
+      return '断开中';
+    case TunnelState.FAILED:
+      return '连接失败';
+    default:
+      return '未连接';
+  }
+}
+
+export function getStateColor(state: number): Resource {
+  switch (state) {
+    case TunnelState.CONNECTED:
+      return $r('app.color.status_connected');
+    case TunnelState.PREPARING:
+    case TunnelState.CONNECTING:
+    case TunnelState.RECONNECTING:
+    case TunnelState.STOPPING:
+      return $r('app.color.status_pending');
+    case TunnelState.FAILED:
+      return $r('app.color.status_failed');
+    default:
+      return $r('app.color.status_idle');
+  }
+}
+
+export function getStateSoftColor(state: number): Resource {
+  switch (state) {
+    case TunnelState.CONNECTED:
+      return $r('app.color.status_connected_soft');
+    case TunnelState.PREPARING:
+    case TunnelState.CONNECTING:
+    case TunnelState.RECONNECTING:
+    case TunnelState.STOPPING:
+      return $r('app.color.status_pending_soft');
+    case TunnelState.FAILED:
+      return $r('app.color.status_failed_soft');
+    default:
+      return $r('app.color.status_idle_soft');
+  }
+}
+
+export function isBusyState(state: number): boolean {
+  return (
+    state === TunnelState.PREPARING ||
+    state === TunnelState.CONNECTING ||
+    state === TunnelState.RECONNECTING ||
+    state === TunnelState.STOPPING
+  );
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${Math.max(0, Math.round(bytes))} B`;
+  }
+  const kb = bytes / 1024;
+  if (kb < 1024) {
+    return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
+  }
+  const mb = kb / 1024;
+  if (mb < 1024) {
+    return `${mb.toFixed(mb >= 100 ? 1 : 2)} MB`;
+  }
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+export function formatRate(bps: number): string {
+  if (bps < 1024) {
+    return `${Math.max(0, Math.round(bps))} B/s`;
+  }
+  const kbps = bps / 1024;
+  if (kbps < 1024) {
+    return `${kbps.toFixed(kbps >= 100 ? 0 : 1)} KB/s`;
+  }
+  return `${(kbps / 1024).toFixed(2)} MB/s`;
+}
+
+export function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+  if (h > 0) {
+    return `${pad(h)}:${pad(m)}:${pad(s)}`;
+  }
+  return `${pad(m)}:${pad(s)}`;
+}
+
+export function formatHandshakeAgo(lastHandshakeSec: number): string {
+  if (lastHandshakeSec <= 0) {
+    return '尚未握手';
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, nowSec - lastHandshakeSec);
+  if (diff < 5) {
+    return '刚刚';
+  }
+  if (diff < 60) {
+    return `${diff} 秒前`;
+  }
+  if (diff < 3600) {
+    return `${Math.floor(diff / 60)} 分钟前`;
+  }
+  return `${Math.floor(diff / 3600)} 小时前`;
+}
+
+export function shortKey(key: string): string {
+  if (!key || key.length <= 16) {
+    return key;
+  }
+  return `${key.slice(0, 8)}...${key.slice(key.length - 6)}`;
+}

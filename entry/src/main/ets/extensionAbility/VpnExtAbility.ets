@@ -1,0 +1,611 @@
+import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
+import { Want } from '@kit.AbilityKit';
+import { rpc } from '@kit.IPCKit';
+import { process } from '@kit.ArkTS';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import AbilityConstant from '@ohos.app.ability.AbilityConstant';
+import wg from 'libwg.so';
+import {
+  BasicNativeResponse,
+  ConfigSummary,
+  createEmptyStats,
+  ParseConfigResponse,
+  PrepareTunnelResponse,
+  ResolvedEndpoint,
+  TunnelState,
+  TunnelStatsPayload,
+} from '../models/TunnelModels';
+import { SecretVault } from '../storage/SecretVault';
+import { AsyncLock } from '../utils/AsyncLock';
+import { RpcActionResult, VPN_RPC_DESCRIPTOR, VpnRpcCode } from '../utils/RpcProtocol';
+
+const DOMAIN: number = 0x2026;
+const TAG: string = 'WgVpnExt';
+const DEFAULT_MTU: number = 1420;
+const NET_CHANGE_DEBOUNCE_MS: number = 1800;
+
+interface ParsedNetAddr {
+  ip: string;
+  prefix: number;
+  family: number;
+}
+
+class VpnServiceStub extends rpc.RemoteObject {
+  private owner: VpnExtAbility;
+  private selfUid: number;
+
+  constructor(owner: VpnExtAbility) {
+    super(VPN_RPC_DESCRIPTOR);
+    this.owner = owner;
+    this.selfUid = process.uid;
+  }
+
+  private verifyCaller(data: rpc.MessageSequence): boolean {
+    const callingUid = rpc.IPCSkeleton.getCallingUid();
+    if (callingUid !== this.selfUid) {
+      hilog.error(DOMAIN, TAG, 'Rejected RPC from unauthorized uid=%{public}d (expected %{public}d)',
+        callingUid, this.selfUid);
+      return false;
+    }
+    try {
+      const token = data.readInterfaceToken();
+      if (token !== VPN_RPC_DESCRIPTOR) {
+        hilog.error(DOMAIN, TAG, 'Rejected RPC with invalid interface token');
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  onRemoteMessageRequest(
+    code: number,
+    data: rpc.MessageSequence,
+    reply: rpc.MessageSequence,
+    _option: rpc.MessageOption
+  ): boolean | Promise<boolean> {
+    if (!this.verifyCaller(data)) {
+      return false;
+    }
+    if (code === VpnRpcCode.PING) {
+      reply.writeInt(1);
+      return true;
+    }
+    if (code === VpnRpcCode.GET_STATS) {
+      reply.writeString(JSON.stringify(this.owner.getStatsSnapshot()));
+      return true;
+    }
+    if (code === VpnRpcCode.START_TUNNEL) {
+      const tunnelId = data.readString();
+      return this.owner.startByTunnelId(tunnelId).then((res: RpcActionResult) => {
+        reply.writeString(JSON.stringify(res));
+        return true;
+      });
+    }
+    if (code === VpnRpcCode.STOP_TUNNEL) {
+      return this.owner.stopActiveTunnel().then((res: RpcActionResult) => {
+        reply.writeString(JSON.stringify(res));
+        return true;
+      });
+    }
+    if (code === VpnRpcCode.TRIGGER_RECONNECT) {
+      return this.owner.recoverNetwork('manual').then((res: RpcActionResult) => {
+        reply.writeString(JSON.stringify(res));
+        return true;
+      });
+    }
+    return false;
+  }
+}
+
+export default class VpnExtAbility extends VpnExtensionAbility {
+  private stub: VpnServiceStub | null = null;
+  private vpnConnection: vpnExtension.VpnConnection | null = null;
+  private lock: AsyncLock = new AsyncLock();
+  private nativeHandle: number = 0;
+  private activeTunnelId: string = '';
+  private activeSummary: ConfigSummary | null = null;
+  private lastResolvedKey: string = '';
+  private netConn: connection.NetConnection | null = null;
+  private lastNetEventAt: number = 0;
+  private netBearers: Map<number, number[]> = new Map<number, number[]>();
+  private lastError: string = '';
+  private currentState: number = TunnelState.DISCONNECTED;
+  private recovering: boolean = false;
+
+  onCreate(_want: Want): void {
+    hilog.info(DOMAIN, TAG, 'VpnExtAbility created (wg=%{public}s)', wg.getVersion());
+    this.vpnConnection = vpnExtension.createVpnConnection(this.context);
+  }
+
+  onConnect(_want: Want): rpc.RemoteObject {
+    if (!this.stub) {
+      this.stub = new VpnServiceStub(this);
+    }
+    hilog.info(DOMAIN, TAG, 'RPC client bound to VpnExtAbility');
+    return this.stub;
+  }
+
+  onDisconnect(_want: Want): void {
+    // CRITICAL: Keep tunnel alive when UI disconnects or moves to background!
+    hilog.info(DOMAIN, TAG, 'RPC client unbound (tunnel stays alive: handle=%{public}d)', this.nativeHandle);
+  }
+
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    hilog.warn(DOMAIN, TAG, 'onMemoryLevel=%{public}d', level);
+  }
+
+  onDestroy(): void {
+    hilog.info(DOMAIN, TAG, 'VpnExtAbility destroying');
+    this.stopActiveTunnel().finally(() => {
+      this.unwatchNetwork();
+    });
+  }
+
+  getStatsSnapshot(): TunnelStatsPayload {
+    if (this.nativeHandle <= 0) {
+      const empty = createEmptyStats(this.activeTunnelId);
+      empty.state = this.currentState;
+      empty.errorMessage = this.lastError;
+      return empty;
+    }
+    try {
+      const raw = wg.getStats(this.nativeHandle);
+      const snap = JSON.parse(raw) as TunnelStatsPayload;
+      snap.activeTunnelId = this.activeTunnelId;
+      this.currentState = snap.state;
+      if (snap.errorMessage) {
+        this.lastError = snap.errorMessage;
+      }
+      return snap;
+    } catch (err) {
+      const empty = createEmptyStats(this.activeTunnelId);
+      empty.state = this.currentState;
+      empty.errorMessage = err instanceof Error ? err.message : '';
+      return empty;
+    }
+  }
+
+  async startByTunnelId(tunnelId: string): Promise<RpcActionResult> {
+    const release = await this.lock.acquire();
+    try {
+      if (!tunnelId || tunnelId.trim().length === 0) {
+        return { ok: false, error: '未指定隧道 ID' };
+      }
+      if (this.nativeHandle > 0 && this.activeTunnelId === tunnelId) {
+        return { ok: true, error: '' };
+      }
+      if (this.nativeHandle > 0) {
+        await this.teardownLocked();
+      }
+      await this.bringUpLocked(tunnelId);
+      return { ok: true, error: '' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      hilog.error(DOMAIN, TAG, 'startByTunnelId failed: %{public}s', msg);
+      this.lastError = msg;
+      this.currentState = TunnelState.FAILED;
+      await this.teardownLocked(true);
+      return { ok: false, error: msg };
+    } finally {
+      release();
+    }
+  }
+
+  async stopActiveTunnel(): Promise<RpcActionResult> {
+    const release = await this.lock.acquire();
+    try {
+      await this.teardownLocked(false);
+      return { ok: true, error: '' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      hilog.warn(DOMAIN, TAG, 'stopActiveTunnel warn: %{public}s', msg);
+      return { ok: false, error: msg };
+    } finally {
+      release();
+    }
+  }
+
+  private async bringUpLocked(tunnelId: string): Promise<void> {
+    this.currentState = TunnelState.PREPARING;
+    this.lastError = '';
+    this.activeTunnelId = tunnelId;
+
+    // 1. Decrypt WireGuard .conf locally inside the same UID via HUKS
+    const vault = new SecretVault(this.context.getApplicationContext().filesDir);
+    const confText = await vault.loadDecryptedConfig(tunnelId);
+
+    // 2. Parse and validate via Rust single-source-of-truth parser
+    const parsedRaw = await wg.parseConfig(confText);
+    const parsed = JSON.parse(parsedRaw) as ParseConfigResponse;
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || '配置校验失败');
+    }
+    const summary = parsed.summary;
+    this.activeSummary = summary;
+
+    // 3. Resolve endpoint hostnames on the physical network before creating VPN
+    const resolved = await this.resolveAllEndpoints(summary);
+    this.lastResolvedKey = JSON.stringify(resolved);
+
+    if (!this.vpnConnection) {
+      this.vpnConnection = vpnExtension.createVpnConnection(this.context);
+    }
+
+    // 4. Phase 1 start: prepare Rust engine + open UDP sockets (returns fds)
+    const prepRaw = await wg.prepareTunnel(confText, JSON.stringify(resolved));
+    const prep = JSON.parse(prepRaw) as PrepareTunnelResponse;
+    if (!prep.ok || prep.handle <= 0) {
+      throw new Error(prep.error || '初始化隧道引擎失败');
+    }
+    this.nativeHandle = prep.handle;
+    hilog.info(DOMAIN, TAG, 'prepareTunnel ok handle=%{public}d udpFds=%{public}s',
+      prep.handle, JSON.stringify(prep.udpFds));
+
+    // 5. Protect every UDP socket so WireGuard packets bypass the VPN interface
+    for (const fd of prep.udpFds) {
+      await this.vpnConnection.protect(fd);
+      hilog.info(DOMAIN, TAG, 'Protected UDP socket fd=%{public}d', fd);
+    }
+
+    // 6. Build complete VpnConfig & create TUN device
+    const vpnConfig = this.buildVpnConfig(summary);
+    const tunFd = await this.vpnConnection.create(vpnConfig);
+    hilog.info(DOMAIN, TAG, 'TUN created fd=%{public}d mtu=%{public}d routes=%{public}d',
+      tunFd, vpnConfig.mtu ?? DEFAULT_MTU, vpnConfig.routes?.length ?? 0);
+
+    // 7. Phase 2 start: borrow tunFd and start Rust poll event loop + initial handshake
+    this.currentState = TunnelState.CONNECTING;
+    const startRaw = await wg.startTunnel(prep.handle, tunFd);
+    const startRes = JSON.parse(startRaw) as BasicNativeResponse;
+    if (!startRes.ok) {
+      throw new Error(startRes.error || '启动隧道事件循环失败');
+    }
+
+    // 8. Watch physical network changes (filtering out BEARER_VPN self-events)
+    this.watchNetwork();
+    hilog.info(DOMAIN, TAG, 'WireGuard tunnel started cleanly');
+  }
+
+  private async teardownLocked(preserveFailed: boolean = false): Promise<void> {
+    this.unwatchNetwork();
+    const handle = this.nativeHandle;
+    this.nativeHandle = 0;
+
+    // 1. Stop Rust thread FIRST (eventfd wakeup + join) before destroying TUN
+    if (handle > 0) {
+      this.currentState = TunnelState.STOPPING;
+      try {
+        await wg.stopTunnel(handle);
+        hilog.info(DOMAIN, TAG, 'Rust tunnel handle=%{public}d stopped and joined', handle);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'stopTunnel err: %{public}s', JSON.stringify(err));
+      }
+    }
+
+    // 2. Destroy system TUN interface (ArkTS owns tunFd lifecycle)
+    if (this.vpnConnection) {
+      try {
+        await this.vpnConnection.destroy();
+        hilog.info(DOMAIN, TAG, 'VpnConnection destroyed');
+      } catch (err) {
+        hilog.debug(DOMAIN, TAG, 'vpnConnection.destroy skipped: %{public}s', JSON.stringify(err));
+      }
+    }
+
+    this.activeSummary = null;
+    this.lastResolvedKey = '';
+    if (!preserveFailed) {
+      this.activeTunnelId = '';
+      this.lastError = '';
+      this.currentState = TunnelState.DISCONNECTED;
+    }
+  }
+
+  // ── Network change watcher & 3-tier recovery ──
+
+  private watchNetwork(): void {
+    this.unwatchNetwork();
+    try {
+      const nc = connection.createNetConnection();
+      nc.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
+        const netId = info?.netHandle?.netId ?? -1;
+        const bearers = info?.netCap?.bearerTypes ?? [];
+        if (netId > 0) {
+          this.netBearers.set(netId, bearers);
+        }
+        // Filter self-triggered BEARER_VPN events!
+        if (this.isVpnOnly(bearers)) {
+          hilog.debug(DOMAIN, TAG, 'Ignoring self BEARER_VPN netCapabilitiesChange');
+          return;
+        }
+        this.scheduleRecovery('capabilitiesChange');
+      });
+      nc.on('netAvailable', (handle: connection.NetHandle) => {
+        const bearers = this.netBearers.get(handle?.netId ?? -1) ?? [];
+        if (this.isVpnOnly(bearers)) {
+          return;
+        }
+        this.scheduleRecovery('netAvailable');
+      });
+      nc.on('netLost', (handle: connection.NetHandle) => {
+        const netId = handle?.netId ?? -1;
+        const bearers = this.netBearers.get(netId) ?? [];
+        this.netBearers.delete(netId);
+        if (this.isVpnOnly(bearers)) {
+          return;
+        }
+        this.scheduleRecovery('netLost');
+      });
+      nc.register((err: BusinessError) => {
+        if (err) {
+          hilog.warn(DOMAIN, TAG, 'netConnection register warn: %{public}s', err.message);
+        } else {
+          hilog.info(DOMAIN, TAG, 'Physical network watcher registered');
+        }
+      });
+      this.netConn = nc;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'watchNetwork failed: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private unwatchNetwork(): void {
+    if (!this.netConn) {
+      return;
+    }
+    try {
+      this.netConn.unregister((err: BusinessError) => {
+        if (err) {
+          hilog.debug(DOMAIN, TAG, 'netConnection unregister warn: %{public}s', err.message);
+        }
+      });
+    } catch (_) {}
+    this.netConn = null;
+    this.netBearers.clear();
+  }
+
+  private isVpnOnly(bearers: number[]): boolean {
+    if (bearers.length === 0) {
+      return false;
+    }
+    return bearers.every((b) => b === connection.NetBearType.BEARER_VPN);
+  }
+
+  private scheduleRecovery(reason: string): void {
+    if (this.nativeHandle <= 0 || this.recovering) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastNetEventAt < NET_CHANGE_DEBOUNCE_MS) {
+      return;
+    }
+    this.lastNetEventAt = now;
+    this.recoverNetwork(reason);
+  }
+
+  /**
+   * 3-tier recovery strategy on physical network transitions:
+   *  Tier 1: Endpoint IP unchanged -> re-initiate handshake on existing socket.
+   *  Tier 2: Two-phase socket swap (prepareNetworkUpdate -> protect -> commitNetworkUpdate, with abort rollback).
+   *  Tier 3: Full tunnel rebuild if socket swap fails.
+   */
+  async recoverNetwork(reason: string): Promise<RpcActionResult> {
+    if (this.nativeHandle <= 0 || !this.activeSummary || !this.activeTunnelId) {
+      return { ok: false, error: '当前无活动隧道' };
+    }
+    const release = await this.lock.acquire();
+    this.recovering = true;
+    try {
+      const summary = this.activeSummary;
+      const resolved = await this.resolveAllEndpoints(summary);
+      const nextKey = JSON.stringify(resolved);
+      hilog.info(DOMAIN, TAG, 'Network recovery triggered (%{public}s)', reason);
+
+      // Tier 1: Manual re-handshake if endpoint unchanged and not a physical drop
+      if (reason === 'manual' && nextKey === this.lastResolvedKey) {
+        const rc = wg.triggerHandshake(this.nativeHandle);
+        if (rc === 0) {
+          return { ok: true, error: '' };
+        }
+      }
+
+      // Tier 2: Two-phase UDP socket swap with rollback
+      if (this.vpnConnection) {
+        const prepRaw = await wg.prepareNetworkUpdate(this.nativeHandle, nextKey);
+        const prep = JSON.parse(prepRaw) as PrepareTunnelResponse;
+        if (prep.ok && prep.udpFds.length > 0) {
+          try {
+            for (const fd of prep.udpFds) {
+              await this.vpnConnection.protect(fd);
+            }
+            const commitRaw = await wg.commitNetworkUpdate(this.nativeHandle);
+            const commitRes = JSON.parse(commitRaw) as BasicNativeResponse;
+            if (commitRes.ok) {
+              this.lastResolvedKey = nextKey;
+              hilog.info(DOMAIN, TAG, 'Tier-2 socket swap succeeded');
+              return { ok: true, error: '' };
+            }
+          } catch (swapErr) {
+            wg.abortNetworkUpdate(this.nativeHandle);
+            hilog.warn(DOMAIN, TAG, 'Tier-2 socket swap aborted: %{public}s', JSON.stringify(swapErr));
+          }
+        }
+      }
+
+      // Tier 3: Full tunnel rebuild fallback
+      hilog.warn(DOMAIN, TAG, 'Escalating to Tier-3 full tunnel rebuild');
+      const id = this.activeTunnelId;
+      await this.teardownLocked(false);
+      await this.bringUpLocked(id);
+      return { ok: true, error: '' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      hilog.error(DOMAIN, TAG, 'Network recovery failed: %{public}s', msg);
+      return { ok: false, error: msg };
+    } finally {
+      this.recovering = false;
+      release();
+    }
+  }
+
+  // ── Endpoint resolution & VpnConfig builder ──
+
+  private async resolveAllEndpoints(summary: ConfigSummary): Promise<ResolvedEndpoint[]> {
+    const out: ResolvedEndpoint[] = [];
+    for (let i = 0; i < summary.peers.length; i++) {
+      const peer = summary.peers[i];
+      if (!peer.endpointHost || !peer.endpointPort) {
+        continue;
+      }
+      const host = peer.endpointHost.trim();
+      const port = peer.endpointPort;
+      if (this.isIpLiteral(host)) {
+        out.push({ peerIndex: i, ip: host, port: port });
+        continue;
+      }
+      try {
+        const addrs = await connection.getAddressesByName(host);
+        if (addrs && addrs.length > 0) {
+          const picked = addrs.find((a) => !a.address.includes(':')) ?? addrs[0];
+          out.push({ peerIndex: i, ip: picked.address, port: port });
+          hilog.info(DOMAIN, TAG, 'Resolved peer %{public}d endpoint host to %{public}s:%{public}d',
+            i, picked.address, port);
+        } else {
+          throw new Error(`无法解析域名: ${host}`);
+        }
+      } catch (err) {
+        throw new Error(`物理网络 DNS 解析失败 (${host})`);
+      }
+    }
+    return out;
+  }
+
+  private buildVpnConfig(summary: ConfigSummary): vpnExtension.VpnConfig {
+    const parsedAddrs: ParsedNetAddr[] = [];
+    for (const rawAddr of summary.addresses) {
+      const parsed = this.parseCidr(rawAddr);
+      if (parsed !== null) {
+        parsedAddrs.push(parsed);
+      }
+    }
+
+    if (parsedAddrs.length === 0) {
+      throw new Error('配置中缺少有效的虚拟网卡地址');
+    }
+
+    const v4Addr = parsedAddrs.find((a) => a.family === 1);
+    const v6Addr = parsedAddrs.find((a) => a.family === 2);
+
+    const addresses: vpnExtension.LinkAddress[] = parsedAddrs.map((a): vpnExtension.LinkAddress => {
+      const addr: connection.NetAddress = { address: a.ip, family: a.family, port: 0 };
+      const link: vpnExtension.LinkAddress = { address: addr, prefixLength: a.prefix };
+      return link;
+    });
+
+    const routes: vpnExtension.RouteInfo[] = [];
+    const seenRoutes = new Set<string>();
+    for (const peer of summary.peers) {
+      for (const cidrStr of peer.allowedIps) {
+        const routeAddr = this.parseCidr(cidrStr);
+        if (!routeAddr) {
+          continue;
+        }
+        const key = `${routeAddr.ip}/${routeAddr.prefix}`;
+        if (seenRoutes.has(key)) {
+          continue;
+        }
+        seenRoutes.add(key);
+
+        if (routeAddr.family === 1 && v4Addr) {
+          routes.push({
+            interface: 'vpn-tun',
+            destination: {
+              address: { address: routeAddr.ip, family: 1, port: 0 },
+              prefixLength: routeAddr.prefix,
+            },
+            gateway: { address: v4Addr.ip, family: 1, port: 0 },
+            hasGateway: true,
+            isDefaultRoute: routeAddr.prefix === 0,
+            isExcludedRoute: false,
+          });
+        } else if (routeAddr.family === 2 && v6Addr) {
+          routes.push({
+            interface: 'vpn-tun',
+            destination: {
+              address: { address: routeAddr.ip, family: 2, port: 0 },
+              prefixLength: routeAddr.prefix,
+            },
+            gateway: { address: v6Addr.ip, family: 2, port: 0 },
+            hasGateway: true,
+            isDefaultRoute: routeAddr.prefix === 0,
+            isExcludedRoute: false,
+          });
+        }
+      }
+    }
+
+    // Clamp configured MTU to HarmonyOS legal [576, 1500] range; default 1420 only for TUN creation
+    const effectiveMtu = summary.mtu && summary.mtu >= 576 && summary.mtu <= 1500
+      ? summary.mtu
+      : DEFAULT_MTU;
+
+    return {
+      addresses: addresses,
+      routes: routes,
+      dnsAddresses: summary.dns.length > 0 ? summary.dns : [],
+      mtu: effectiveMtu,
+      isIPv4Accepted: v4Addr !== undefined,
+      isIPv6Accepted: v6Addr !== undefined,
+      isBlocking: false,
+    };
+  }
+
+  private parseCidr(raw: string): ParsedNetAddr | null {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return null;
+    }
+    const parts = trimmed.split('/');
+    const ip = parts[0].trim();
+    const isV6 = ip.includes(':');
+    const isV4 = this.isIPv4(ip);
+    if (!isV4 && !isV6) {
+      return null;
+    }
+    const defaultPrefix = isV6 ? 128 : 32;
+    const prefix = parts.length > 1 ? parseInt(parts[1].trim(), 10) : defaultPrefix;
+    const maxPrefix = isV6 ? 128 : 32;
+    if (isNaN(prefix) || prefix < 0 || prefix > maxPrefix) {
+      return null;
+    }
+    return {
+      ip: ip,
+      prefix: prefix,
+      family: isV6 ? 2 : 1,
+    };
+  }
+
+  private isIpLiteral(text: string): boolean {
+    return this.isIPv4(text) || text.includes(':');
+  }
+
+  private isIPv4(text: string): boolean {
+    const parts = text.split('.');
+    if (parts.length !== 4) {
+      return false;
+    }
+    for (const part of parts) {
+      if (part === '') {
+        return false;
+      }
+      const n = Number(part);
+      if (!Number.isInteger(n) || n < 0 || n > 255) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
