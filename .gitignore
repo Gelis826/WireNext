@@ -1,0 +1,37 @@
+# Local secrets, test configs, signing keys
+.local/
+*.conf
+signing/
+*.p12
+*.cer
+*.p7b
+*.csr
+*.keystore
+*.jks
+*.pem
+*.key
+local.properties
+
+# HarmonyOS / Hvigor / OHPM
+.hvigor/
+.idea/
+.preview/
+build/
+entry/build/
+oh_modules/
+entry/oh_modules/
+entry/.cxx/
+entry/libs/**/*.so
+entry/libs/**/*.a
+*.hap
+*.hsp
+*.app
+
+# Rust
+rust/target/
+**/*.rs.bk
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
