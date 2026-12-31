@@ -10,11 +10,15 @@ const TAG: string = 'EntryAbility';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  private killWatcherRegistered: boolean = false;
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
     diagLogs.add('I', TAG, 'EntryAbility onCreate');
     appController.init(this.context);
+    appController.setPrivacyAcceptedListener(() => {
+      this.registerKillWatcher();
+    });
 
     // Sync initial color mode flag
     const cm = this.context.config.colorMode;
@@ -28,6 +32,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   private registerKillWatcher(): void {
+    if (this.killWatcherRegistered) {
+      return;
+    }
+    this.killWatcherRegistered = true;
     // Crash/kill watcher absorbed from tljk/FlClash-ohos
     try {
       hiAppEvent.addWatcher({
@@ -181,6 +189,7 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
+    appController.setPrivacyAcceptedListener(null);
     appController.onDestroy();
   }
 }

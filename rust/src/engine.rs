@@ -2,7 +2,7 @@ use crate::config::{parse_config, ParsedConfig};
 use crate::routing::CryptokeyRouter;
 use crate::{wg_debug, wg_error, wg_info, wg_warn};
 use boringtun::noise::errors::WireGuardError;
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1000,81 +1000,162 @@ fn handle_udp_readable(
 
         let src_addr = sockaddr_to_std(&storage);
         let datagram = &read_buf[..n as usize];
+        let src_ip = src_addr.map(|s| s.ip());
 
-        // Pick candidate peer matching source endpoint, or try all peers for roaming/multi-peer
-        let mut matched_idx: Option<usize> = None;
-        if let Some(sa) = src_addr {
-            matched_idx = peers.iter().position(|p| p.endpoint == Some(sa));
+        // Single-peer fast path avoids header parsing overhead completely.
+        if peers.len() == 1 {
+            process_peer_datagram(0, src_addr, src_ip, datagram, tun_fd, peers, router, sockets, scratch, shared);
+            continue;
         }
-        let target_idx = match matched_idx {
-            Some(i) => i,
-            None if peers.len() == 1 => 0,
-            None => {
-                // Demux by receiver_index if data packet or fallback to first matching
-                let mut found = 0;
-                for (i, p) in peers.iter().enumerate() {
-                    if p.endpoint.is_none() {
-                        found = i;
+
+        // Multi-peer demux: prefer WireGuard receiver_index (accurate across NAT/IP roaming),
+        // then endpoint match, and for HandshakeInit try candidate peers cleanly.
+        match resolve_multi_peer_target(datagram, src_addr, peers) {
+            PeerRoute::Direct(target_idx) => {
+                process_peer_datagram(
+                    target_idx, src_addr, src_ip, datagram, tun_fd, peers, router, sockets, scratch, shared,
+                );
+            }
+            PeerRoute::Drop => {
+                shared.rx_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            PeerRoute::ProbeHandshakeInit => {
+                let mut accepted = false;
+                // Prefer peers without a known endpoint first, then remaining peers.
+                for pass in 0..2 {
+                    for idx in 0..peers.len() {
+                        if (pass == 0) != peers[idx].endpoint.is_none() {
+                            continue;
+                        }
+                        if process_peer_datagram(
+                            idx, src_addr, src_ip, datagram, tun_fd, peers, router, sockets, scratch, shared,
+                        ) {
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    if accepted {
                         break;
                     }
                 }
-                found
+                if !accepted {
+                    shared.rx_drops.fetch_add(1, Ordering::Relaxed);
+                }
             }
-        };
+        }
+    }
+}
 
-        let src_ip = src_addr.map(|s| s.ip());
-        let peer = &mut peers[target_idx];
-        let mut result = peer.tunn.decapsulate(src_ip, datagram, scratch);
-        loop {
-            match result {
-                TunnResult::WriteToNetwork(packet) => {
-                    if let Some(ep) = src_addr.or(peer.endpoint) {
-                        send_udp(sockets, ep, packet, shared);
-                    }
-                    // Drain any queued packets after handshake response
-                    result = peer.tunn.decapsulate(None, &[], scratch);
+enum PeerRoute {
+    Direct(usize),
+    ProbeHandshakeInit,
+    Drop,
+}
+
+fn peer_index_from_receiver(receiver_idx: u32, peer_count: usize) -> Option<usize> {
+    // Matches `tunn_index = ((idx + 1) << 2)` and boringtun's `index << 8` prefix.
+    let tunn_idx = receiver_idx >> 8;
+    if tunn_idx == 0 || (tunn_idx & 0x3) != 0 {
+        return None;
+    }
+    let idx = ((tunn_idx >> 2) - 1) as usize;
+    (idx < peer_count).then_some(idx)
+}
+
+fn resolve_multi_peer_target(
+    datagram: &[u8],
+    src_addr: Option<SocketAddr>,
+    peers: &[PeerRuntime],
+) -> PeerRoute {
+    match Tunn::parse_incoming_packet(datagram) {
+        Ok(Packet::HandshakeResponse(p)) => peer_index_from_receiver(p.receiver_idx, peers.len())
+            .map(PeerRoute::Direct)
+            .unwrap_or(PeerRoute::Drop),
+        Ok(Packet::PacketCookieReply(p)) => peer_index_from_receiver(p.receiver_idx, peers.len())
+            .map(PeerRoute::Direct)
+            .unwrap_or(PeerRoute::Drop),
+        Ok(Packet::PacketData(p)) => peer_index_from_receiver(p.receiver_idx, peers.len())
+            .map(PeerRoute::Direct)
+            .unwrap_or(PeerRoute::Drop),
+        Ok(Packet::HandshakeInit(_)) => {
+            if let Some(sa) = src_addr {
+                if let Some(i) = peers.iter().position(|p| p.endpoint == Some(sa)) {
+                    return PeerRoute::Direct(i);
                 }
-                TunnResult::WriteToTunnelV4(ip_pkt, _) | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
-                    // Cryptokey Routing: enforce source IP matches this peer's AllowedIPs!
-                    if !router.validate_inbound(target_idx, ip_pkt) {
-                        shared.rx_drops.fetch_add(1, Ordering::Relaxed);
-                        wg_warn!("dropped inbound packet failing Cryptokey Routing check for peer {}", target_idx);
+            }
+            PeerRoute::ProbeHandshakeInit
+        }
+        Err(_) => PeerRoute::Drop,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_peer_datagram(
+    target_idx: usize,
+    src_addr: Option<SocketAddr>,
+    src_ip: Option<IpAddr>,
+    datagram: &[u8],
+    tun_fd: RawFd,
+    peers: &mut [PeerRuntime],
+    router: &CryptokeyRouter,
+    sockets: &UdpSockets,
+    scratch: &mut [u8],
+    shared: &SharedState,
+) -> bool {
+    let peer = &mut peers[target_idx];
+    let mut result = peer.tunn.decapsulate(src_ip, datagram, scratch);
+    loop {
+        match result {
+            TunnResult::WriteToNetwork(packet) => {
+                if let Some(ep) = src_addr.or(peer.endpoint) {
+                    send_udp(sockets, ep, packet, shared);
+                }
+                // Drain any queued packets after handshake response
+                result = peer.tunn.decapsulate(None, &[], scratch);
+            }
+            TunnResult::WriteToTunnelV4(ip_pkt, _) | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
+                // Cryptokey Routing: enforce source IP matches this peer's AllowedIPs!
+                if !router.validate_inbound(target_idx, ip_pkt) {
+                    shared.rx_drops.fetch_add(1, Ordering::Relaxed);
+                    wg_warn!("dropped inbound packet failing Cryptokey Routing check for peer {}", target_idx);
+                } else {
+                    let written = unsafe {
+                        libc::write(
+                            tun_fd,
+                            ip_pkt.as_ptr() as *const libc::c_void,
+                            ip_pkt.len(),
+                        )
+                    };
+                    if written > 0 {
+                        shared.rx_bytes.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+                        shared.rx_packets.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        let written = unsafe {
-                            libc::write(
-                                tun_fd,
-                                ip_pkt.as_ptr() as *const libc::c_void,
-                                ip_pkt.len(),
-                            )
-                        };
-                        if written > 0 {
-                            shared.rx_bytes.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                            shared.rx_packets.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            shared.rx_drops.fetch_add(1, Ordering::Relaxed);
-                        }
+                        shared.rx_drops.fetch_add(1, Ordering::Relaxed);
                     }
-                    // Authenticated packet arrived -> check handshake update & update roaming endpoint
-                    if let Some(sa) = src_addr {
-                        peer.endpoint = Some(sa);
-                    }
-                    observe_handshake(target_idx, peer, shared);
-                    break;
                 }
-                TunnResult::Err(WireGuardError::NoCurrentSession) => {
-                    shared.decrypt_errors.fetch_add(1, Ordering::Relaxed);
-                    break;
+                // Authenticated packet arrived -> check handshake update & update roaming endpoint
+                if let Some(sa) = src_addr {
+                    peer.endpoint = Some(sa);
                 }
-                TunnResult::Err(e) => {
-                    shared.decrypt_errors.fetch_add(1, Ordering::Relaxed);
-                    wg_debug!("decapsulate error peer {}: {:?}", target_idx, e);
-                    break;
+                observe_handshake(target_idx, peer, shared);
+                return true;
+            }
+            TunnResult::Err(WireGuardError::NoCurrentSession) => {
+                shared.decrypt_errors.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            TunnResult::Err(e) => {
+                shared.decrypt_errors.fetch_add(1, Ordering::Relaxed);
+                wg_debug!("decapsulate error peer {}: {:?}", target_idx, e);
+                return false;
+            }
+            TunnResult::Done => {
+                // Handshake response / keepalive completed cleanly
+                if let Some(sa) = src_addr {
+                    peer.endpoint = Some(sa);
                 }
-                TunnResult::Done => {
-                    // Handshake response / keepalive completed cleanly
-                    observe_handshake(target_idx, peer, shared);
-                    break;
-                }
+                observe_handshake(target_idx, peer, shared);
+                return true;
             }
         }
     }

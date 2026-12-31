@@ -495,7 +495,11 @@ struct Index {
         value: '删除',
         fontColor: $r('app.color.status_failed'),
         action: async () => {
-          await appController.deleteProfile(id);
+          const deleted = await appController.deleteProfile(id);
+          if (!deleted) {
+            this.toast(this.store.telemetry.errorMessage || '当前正忙，请稍后重试');
+            return;
+          }
           if (this.detailProfileId === id) {
             this.detailProfileId = '';
           }

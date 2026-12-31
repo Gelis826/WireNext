@@ -332,6 +332,19 @@ export class NotificationKeepAlive {
     await this.publishIfStateChanged(snapshot);
   }
 
+  /**
+   * Clears the cached semantic state key and republishes the ongoing notification once
+   * (e.g. immediately after the user grants notification permission while a tunnel is active).
+   */
+  async forceRepublish(snapshot?: NotificationStatusSnapshot): Promise<void> {
+    const target = snapshot ?? this.lastSnapshot;
+    if (!target) {
+      return;
+    }
+    this.lastPublishedStateKey = '';
+    await this.start(target);
+  }
+
   private async publishIfStateChanged(snapshot: NotificationStatusSnapshot): Promise<void> {
     const targetId = this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
     const bucket = this.stateBucket(snapshot.state);

@@ -14,6 +14,7 @@ import { VpnClient } from './VpnClient';
 import { NotificationKeepAlive } from './NotificationKeepAlive';
 import { FormSyncHelper } from '../formability/FormSyncHelper';
 import { consentStore } from '../storage/ConsentStore';
+import { cleanupCachedConfFiles } from '../utils/ShareAndSaveHelper';
 import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
@@ -57,14 +58,20 @@ export class AppController {
   private pendingExternalAction: ExternalAction | null = null;
   private externalSeqCounter: number = 0;
   private externalActionListener: (() => void) | null = null;
+  private privacyAcceptedListener: (() => void) | null = null;
 
   setExternalActionListener(cb: (() => void) | null): void {
     this.externalActionListener = cb;
   }
 
+  setPrivacyAcceptedListener(cb: (() => void) | null): void {
+    this.privacyAcceptedListener = cb;
+  }
+
   init(context: common.UIAbilityContext): void {
     this.context = context;
     this.store.privacyAccepted = consentStore.hydrate(context);
+    cleanupCachedConfFiles(context).catch(() => {});
     const filesDir = context.getApplicationContext().filesDir;
     this.repo = new ProfileRepository(filesDir);
     this.vpnClient = new VpnClient(context);
@@ -85,6 +92,9 @@ export class AppController {
     }
     await consentStore.markAccepted(this.context);
     this.store.privacyAccepted = true;
+    if (this.privacyAcceptedListener) {
+      this.privacyAcceptedListener();
+    }
     await this.bootstrap();
     if (this.foreground) {
       this.onForeground();
@@ -162,15 +172,15 @@ export class AppController {
       enabled = false;
     }
     this.store.notificationEnabled = enabled;
-    // If permission was just granted while a tunnel is already connected, refresh keep-alive notification once
-    if (!prev && enabled && this.store.telemetry.state === TunnelState.CONNECTED && this.keepAlive) {
+    // If permission was just granted while a tunnel is already active, force-republish keep-alive notification once
+    if (!prev && enabled && this.isLiveState(this.store.telemetry.state) && this.keepAlive) {
       const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
-      await this.keepAlive.start({
+      await this.keepAlive.forceRepublish({
         tunnelName: prof?.name ?? 'WireGuard',
         state: this.store.telemetry.state,
       });
       this.store.keepAliveRunning = this.keepAlive.isRunning();
-      diagLogs.add('I', TAG, 'Notification permission enabled; refreshed keep-alive notification');
+      diagLogs.add('I', TAG, 'Notification permission enabled; republished keep-alive notification');
     }
     return enabled;
   }
@@ -198,6 +208,9 @@ export class AppController {
   onDestroy(): void {
     this.foreground = false;
     this.stopForegroundPolling();
+    if (this.context) {
+      cleanupCachedConfFiles(this.context).catch(() => {});
+    }
     this.vpnClient?.unbindOnly();
   }
 
@@ -313,7 +326,13 @@ export class AppController {
     try {
       const prof = this.getProfileById(activeId);
       diagLogs.add('I', TAG, `Disconnecting tunnel "${prof?.name ?? activeId}" from notification`);
-      await this.vpnClient?.stopTunnel();
+      const res = await this.vpnClient?.stopTunnel();
+      if (res && !res.ok) {
+        this.store.telemetry.errorMessage = res.error;
+        diagLogs.add('E', TAG, `Disconnect from notification failed: ${res.error}`);
+        this.pushFormSnapshot(true);
+        return;
+      }
       await this.repo?.setRunningHint(false);
       await this.keepAlive?.stop();
       this.store.keepAliveRunning = false;
@@ -386,15 +405,20 @@ export class AppController {
     // Sync first so we publish only ONE initial notification using the actual tunnel state
     await this.syncFromExtension(true);
     const curState = this.store.telemetry.state;
-    const initNotifState =
-      curState === TunnelState.CONNECTED ||
-      curState === TunnelState.RECONNECTING ||
-      curState === TunnelState.CONNECTING
-        ? curState
-        : TunnelState.CONNECTED;
+    if (curState === TunnelState.FAILED || curState === TunnelState.DISCONNECTED) {
+      const errMsg = this.store.telemetry.errorMessage || '隧道启动失败';
+      this.store.telemetry.state = TunnelState.FAILED;
+      this.store.telemetry.errorMessage = errMsg;
+      await this.repo.setRunningHint(false);
+      await this.keepAlive?.stop();
+      this.store.keepAliveRunning = false;
+      diagLogs.add('E', TAG, `Connect aborted after sync: ${errMsg}`);
+      this.pushFormSnapshot(true);
+      return errMsg;
+    }
     await this.keepAlive?.start({
       tunnelName: prof?.name ?? 'WireGuard',
-      state: initNotifState,
+      state: curState,
     });
     this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
     this.pushFormSnapshot(true);
@@ -418,7 +442,13 @@ export class AppController {
     try {
       if (shouldDisconnectOld) {
         diagLogs.add('I', TAG, `Switching tunnel "${oldProf?.name ?? oldId}" -> "${targetProf?.name ?? targetId}"`);
-        await this.vpnClient.stopTunnel();
+        const stopRes = await this.vpnClient.stopTunnel();
+        if (!stopRes.ok) {
+          this.store.telemetry.errorMessage = stopRes.error;
+          diagLogs.add('E', TAG, `Switch stop failed: ${stopRes.error}`);
+          this.pushFormSnapshot(true);
+          return stopRes.error;
+        }
         await this.repo.setRunningHint(false);
         await this.keepAlive?.stop();
         this.store.keepAliveRunning = false;
@@ -459,17 +489,29 @@ export class AppController {
       if (isThisActive) {
         diagLogs.add('I', TAG, `Disconnecting tunnel "${prof?.name ?? id}"`);
         const res = await this.vpnClient.stopTunnel();
+        if (!res.ok) {
+          this.store.telemetry.errorMessage = res.error;
+          diagLogs.add('E', TAG, `Disconnect failed: ${res.error}`);
+          this.pushFormSnapshot(true);
+          return res.error;
+        }
         await this.repo.setRunningHint(false);
         await this.keepAlive?.stop();
         this.store.keepAliveRunning = false;
         this.store.telemetry.resetToIdle();
         this.pushFormSnapshot(true);
-        return res.ok ? '' : res.error;
+        return '';
       } else {
         if (hasOtherActive) {
           const oldProf = this.getProfileById(this.store.telemetry.activeTunnelId);
           diagLogs.add('I', TAG, `Stopping previous tunnel "${oldProf?.name ?? this.store.telemetry.activeTunnelId}" before connecting "${prof?.name ?? id}"`);
-          await this.vpnClient.stopTunnel();
+          const stopRes = await this.vpnClient.stopTunnel();
+          if (!stopRes.ok) {
+            this.store.telemetry.errorMessage = stopRes.error;
+            diagLogs.add('E', TAG, `Stop previous tunnel failed: ${stopRes.error}`);
+            this.pushFormSnapshot(true);
+            return stopRes.error;
+          }
           await this.repo.setRunningHint(false);
           await this.keepAlive?.stop();
           this.store.keepAliveRunning = false;
@@ -561,33 +603,46 @@ export class AppController {
     return await this.repo.readDecryptedConfig(id);
   }
 
-  async deleteProfile(id: string): Promise<void> {
-    if (!this.repo) {
-      return;
+  async deleteProfile(id: string): Promise<boolean> {
+    if (!this.repo || this.store.actionBusy) {
+      return false;
     }
-    const prof = this.getProfileById(id);
-    if (this.store.telemetry.activeTunnelId === id) {
-      if (
-        this.store.telemetry.state !== TunnelState.DISCONNECTED &&
-        this.store.telemetry.state !== TunnelState.FAILED
-      ) {
-        await this.vpnClient?.stopTunnel();
-        await this.keepAlive?.stop();
-        this.store.keepAliveRunning = false;
+    this.store.actionBusy = true;
+    try {
+      const prof = this.getProfileById(id);
+      if (this.store.telemetry.activeTunnelId === id) {
+        if (
+          this.store.telemetry.state !== TunnelState.DISCONNECTED &&
+          this.store.telemetry.state !== TunnelState.FAILED
+        ) {
+          const stopRes = await this.vpnClient?.stopTunnel();
+          if (stopRes && !stopRes.ok) {
+            this.store.telemetry.errorMessage = stopRes.error;
+            diagLogs.add('E', TAG, `Delete aborted because stop failed: ${stopRes.error}`);
+            this.pushFormSnapshot(true);
+            return false;
+          }
+          await this.repo.setRunningHint(false);
+          await this.keepAlive?.stop();
+          this.store.keepAliveRunning = false;
+        }
+        this.store.telemetry.resetToIdle();
       }
-      this.store.telemetry.resetToIdle();
-    }
-    await this.repo.deleteProfile(id);
-    this.store.profiles = this.store.profiles.filter((p) => p.id !== id);
-    if (this.store.selectedId === id) {
-      const nextId = this.store.profiles.length > 0 ? this.store.profiles[0].id : '';
-      this.store.selectedId = nextId;
-      if (nextId) {
-        await this.repo.setActiveTunnelId(nextId, false);
+      await this.repo.deleteProfile(id);
+      this.store.profiles = this.store.profiles.filter((p) => p.id !== id);
+      if (this.store.selectedId === id) {
+        const nextId = this.store.profiles.length > 0 ? this.store.profiles[0].id : '';
+        this.store.selectedId = nextId;
+        if (nextId) {
+          await this.repo.setActiveTunnelId(nextId, false);
+        }
       }
+      diagLogs.add('I', TAG, `Deleted profile "${prof?.name ?? id}"`);
+      this.pushFormSnapshot(true);
+      return true;
+    } finally {
+      this.store.actionBusy = false;
     }
-    diagLogs.add('I', TAG, `Deleted profile "${prof?.name ?? id}"`);
-    this.pushFormSnapshot(true);
   }
 }
 

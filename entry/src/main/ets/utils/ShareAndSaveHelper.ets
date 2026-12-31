@@ -72,6 +72,28 @@ export async function savePngBytesToGallery(
 }
 
 /**
+ * Removes leftover plaintext `.conf` temporary share files from `context.cacheDir`.
+ */
+export async function cleanupCachedConfFiles(context: common.Context): Promise<void> {
+  const cacheDir = context.cacheDir;
+  if (!cacheDir) {
+    return;
+  }
+  try {
+    const names = await fs.listFile(cacheDir);
+    for (const name of names) {
+      if (name.toLowerCase().endsWith('.conf')) {
+        try {
+          await fs.unlink(`${cacheDir}/${name}`);
+        } catch (_) {}
+      }
+    }
+  } catch (err) {
+    hilog.debug(DOMAIN, TAG, 'cleanupCachedConfFiles skipped: %{public}s', JSON.stringify(err));
+  }
+}
+
+/**
  * Shares a WireGuard `.conf` payload via HarmonyOS Share Kit system panel.
  * Caller MUST obtain explicit user confirmation before invoking (contains plaintext PrivateKey/PSK).
  */
@@ -81,7 +103,7 @@ export async function shareConfViaSystemShare(
   confText: string
 ): Promise<boolean> {
   const safeName = tunnelName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
-  const tempPath = `${context.cacheDir}/${safeName}.conf`;
+  const tempPath = `${context.cacheDir}/${safeName}_${Date.now()}.conf`;
   const bytes = util.TextEncoder.create().encodeInto(confText);
   const file = await fs.open(tempPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
   try {
@@ -91,6 +113,19 @@ export async function shareConfViaSystemShare(
     await fs.close(file);
   }
 
+  let controller: systemShare.ShareController | null = null;
+  const cleanupTemp = (): void => {
+    fs.unlink(tempPath).catch(() => {});
+  };
+  const onDismiss = (): void => {
+    if (controller) {
+      try {
+        controller.off('dismiss', onDismiss);
+      } catch (_) {}
+    }
+    cleanupTemp();
+  };
+
   try {
     const uri = `file://${tempPath}`;
     const sharedData = new systemShare.SharedData({
@@ -99,13 +134,20 @@ export async function shareConfViaSystemShare(
       title: `${safeName}.conf`,
       description: 'WireGuard 配置文件',
     });
-    const controller = new systemShare.ShareController(sharedData);
+    controller = new systemShare.ShareController(sharedData);
+    controller.on('dismiss', onDismiss);
     await controller.show(context, {
       selectionMode: systemShare.SelectionMode.SINGLE,
       previewMode: systemShare.SharePreviewMode.DETAIL,
     });
     return true;
   } catch (err) {
+    if (controller) {
+      try {
+        controller.off('dismiss', onDismiss);
+      } catch (_) {}
+    }
+    cleanupTemp();
     hilog.warn(DOMAIN, TAG, 'systemShare unavailable: %{public}s', JSON.stringify(err));
     return false;
   }
@@ -130,7 +172,7 @@ export function registerKnockShare(
     const cb = (target: harmonyShare.SharableTarget): void => {
       getConfText().then(async (confText: string) => {
         const safeName = tunnelName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
-        const tempPath = `${context.cacheDir}/${safeName}_knock.conf`;
+        const tempPath = `${context.cacheDir}/${safeName}_${Date.now()}_knock.conf`;
         const bytes = util.TextEncoder.create().encodeInto(confText);
         const file = await fs.open(tempPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try {
@@ -139,13 +181,18 @@ export function registerKnockShare(
         } finally {
           await fs.close(file);
         }
-        const sharedData = new systemShare.SharedData({
-          utd: utd.UniformDataType.FILE_URI,
-          uri: `file://${tempPath}`,
-          title: `${safeName}.conf`,
-          description: 'WireGuard 配置文件',
-        });
-        target.share(sharedData);
+        try {
+          const sharedData = new systemShare.SharedData({
+            utd: utd.UniformDataType.FILE_URI,
+            uri: `file://${tempPath}`,
+            title: `${safeName}.conf`,
+            description: 'WireGuard 配置文件',
+          });
+          target.share(sharedData);
+        } catch (shareErr) {
+          fs.unlink(tempPath).catch(() => {});
+          throw shareErr instanceof Error ? shareErr : new Error(JSON.stringify(shareErr));
+        }
       }).catch((e: Error) => {
         hilog.warn(DOMAIN, TAG, 'knockShare send failed: %{public}s', e.message);
       });

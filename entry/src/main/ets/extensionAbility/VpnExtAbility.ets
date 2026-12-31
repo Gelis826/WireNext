@@ -402,10 +402,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
    *  Tier 3: Full tunnel rebuild if socket swap fails.
    */
   async recoverNetwork(reason: string): Promise<RpcActionResult> {
-    if (this.nativeHandle <= 0 || !this.activeSummary || !this.activeTunnelId) {
+    const release = await this.lock.acquire();
+    if (this.recovering || this.nativeHandle <= 0 || !this.activeSummary || !this.activeTunnelId) {
+      release();
       return { ok: false, error: '当前无活动隧道' };
     }
-    const release = await this.lock.acquire();
     this.recovering = true;
     try {
       const summary = this.activeSummary;
@@ -448,7 +449,16 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       hilog.warn(DOMAIN, TAG, 'Escalating to Tier-3 full tunnel rebuild');
       const id = this.activeTunnelId;
       await this.teardownLocked(false);
-      await this.bringUpLocked(id);
+      try {
+        await this.bringUpLocked(id);
+      } catch (rebuildErr) {
+        const rebuildMsg = rebuildErr instanceof Error ? rebuildErr.message : JSON.stringify(rebuildErr);
+        hilog.error(DOMAIN, TAG, 'Tier-3 rebuild failed: %{public}s', rebuildMsg);
+        this.lastError = rebuildMsg;
+        this.currentState = TunnelState.FAILED;
+        await this.teardownLocked(true);
+        return { ok: false, error: rebuildMsg };
+      }
       return { ok: true, error: '' };
     } catch (err) {
       const msg = err instanceof Error ? err.message : JSON.stringify(err);

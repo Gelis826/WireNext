@@ -151,7 +151,15 @@ export class SecretVault {
     try {
       const initRes = await huks.initSession(KEY_ALIAS, makeEncryptOptions(nonce));
       const handle = initRes.handle;
-      const finRes = await huks.finishSession(handle, makeEncryptOptions(nonce, plaintext));
+      let finRes: huks.HuksReturnResult;
+      try {
+        finRes = await huks.finishSession(handle, makeEncryptOptions(nonce, plaintext));
+      } catch (err) {
+        try {
+          await huks.abortSession(handle, { properties: [] });
+        } catch (_) {}
+        throw err as Error;
+      }
       const cipherWithTag = finRes.outData;
       if (!cipherWithTag || cipherWithTag.length < TAG_LEN) {
         throw new Error('HUKS encrypt returned invalid buffer');
@@ -182,7 +190,15 @@ export class SecretVault {
 
     const initRes = await huks.initSession(KEY_ALIAS, makeDecryptOptions(nonce, tag));
     const handle = initRes.handle;
-    const finRes = await huks.finishSession(handle, makeDecryptOptions(nonce, tag, cipherOnly));
+    let finRes: huks.HuksReturnResult;
+    try {
+      finRes = await huks.finishSession(handle, makeDecryptOptions(nonce, tag, cipherOnly));
+    } catch (err) {
+      try {
+        await huks.abortSession(handle, { properties: [] });
+      } catch (_) {}
+      throw err as Error;
+    }
     const plain = finRes.outData;
     if (!plain) {
       throw new Error('HUKS decrypt returned empty payload');

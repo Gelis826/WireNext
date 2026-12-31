@@ -137,15 +137,18 @@ fn decode_png_to_gray(bytes: &[u8]) -> Result<GrayImage, String> {
 
 fn decode_jpeg_to_gray(bytes: &[u8]) -> Result<GrayImage, String> {
     let mut decoder = zune_jpeg::JpegDecoder::new(Cursor::new(bytes));
-    let decoded = decoder
-        .decode()
-        .map_err(|e| format!("JPEG 解码失败: {}", e))?;
+    decoder
+        .decode_headers()
+        .map_err(|e| format!("JPEG 头部解析失败: {}", e))?;
     let (w, h) = decoder
         .dimensions()
         .ok_or_else(|| "JPEG 缺少尺寸信息".to_string())?;
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM as usize || h > MAX_IMAGE_DIM as usize {
         return Err("JPEG 图片尺寸超出限制".to_string());
     }
+    let decoded = decoder
+        .decode()
+        .map_err(|e| format!("JPEG 解码失败: {}", e))?;
     let pixels = w * h;
     let colorspace = decoder.output_colorspace();
     let mut luma = Vec::with_capacity(pixels);
