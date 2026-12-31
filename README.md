@@ -36,6 +36,8 @@
 
 **WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与 **Rust BoringTun 0.7** 构建的 HarmonyOS NEXT 原生 WireGuard® 客户端。无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
 
+> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=aef8c12da904ab994768d6cf75e838ac&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（版本 `1.0.0` / `1000000`，支持 HarmonyOS 手机 / 平板 / PC(2in1)）
+>
 > **相关文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [技术方案（docs/architecture.md）](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
 ---
@@ -101,7 +103,10 @@ flowchart LR
 
 ### 普通用户
 
-- **应用市场 / 邀请测试**：待华为应用市场审核上架后开放直接安装；当前可按下方步骤从源码自签构建安装。
+- **华为应用市场邀请测试（推荐）**：打开 [邀请测试链接](https://appgallery.huawei.com/link/invite-test-wap?taskId=aef8c12da904ab994768d6cf75e838ac&invitationCode=VjVBq8bDPn) 直接加入并从应用市场安装（无需编译或重签名）。
+  - 邀请码：`VjVBq8bDPn`
+  - 测试版本：`1.0.0`（`versionCode: 1000000`）
+  - 支持设备：HarmonyOS 手机 / 平板 / PC(2in1)
 
 ### 开发者本地构建（3 步）
 
