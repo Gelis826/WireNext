@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WireNext 用户协议</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f1f3f5;
+      --surface: #ffffff;
+      --text: #182431;
+      --text-secondary: #5a6774;
+      --text-tertiary: #8492a0;
+      --primary: #9e181b;
+      --border: rgba(24, 36, 49, 0.08);
+      --badge-bg: rgba(158, 24, 27, 0.09);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #000000;
+        --surface: #1c1c1e;
+        --text: #f3f6fa;
+        --text-secondary: #b0bac5;
+        --text-tertiary: #7f8a96;
+        --primary: #e05256;
+        --border: rgba(255, 255, 255, 0.1);
+        --badge-bg: rgba(224, 82, 86, 0.16);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+      padding: 32px 16px 64px;
+    }
+    .container { max-width: 780px; margin: 0 auto; }
+    header { margin-bottom: 24px; }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--primary);
+      background: var(--badge-bg);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+    .meta { margin: 0; font-size: 13px; color: var(--text-tertiary); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px 22px;
+      margin-bottom: 14px;
+    }
+    h2 { margin: 0 0 10px; font-size: 17px; color: var(--text); }
+    p, li { margin: 0 0 8px; font-size: 14px; color: var(--text-secondary); }
+    ol, ul { margin: 6px 0 0; padding-left: 20px; }
+    p:last-child, li:last-child { margin-bottom: 0; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    footer { text-align: center; font-size: 12px; color: var(--text-tertiary); margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <div class="badge">WireNext · 开源 WireGuard 协议原生客户端</div>
+      <h1>WireNext 用户协议</h1>
+      <p class="meta">版本 v1.0 · 生效日期：2026-12-31 · 应用版本：V 1.0.0 (Build 20261231) · 包名：dev.gelis.wglink · 开发者：Gelis.xu</p>
+    </header>
+
+    <section class="card">
+      <h2>一、服务说明</h2>
+      <p><strong>WireNext</strong>（包名：<code>dev.gelis.wglink</code>，开发者：Gelis.xu）是一款纯客户端开源协议工具，仅用于管理与连接您自有或获授权访问的 WireGuard 对端节点与私有内网。本应用不提供任何公共代理节点、账号订阅或流量中转服务。</p>
+    </section>
+
+    <section class="card">
+      <h2>二、合法合规使用义务</h2>
+      <ol>
+        <li>您需自行准备并合法维护所要连接的 WireGuard 对端节点与网络环境。</li>
+        <li>您承诺遵守所在国家或地区法律法规（包括《网络安全法》《数据安全法》等），仅将本应用用于合法的内网办公、家庭网络互联、开发测试与安全远程访问，不得利用本应用从事任何违法违规或危害网络安全的活动。</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>三、密钥保管与风险提示</h2>
+      <p>导出的 <code>.conf</code> 文件或分享的二维码可能包含明文私钥与预共享密钥。执行导出、保存二维码或分享前应用会进行二次确认，请妥善保管相关凭证，避免在不安全渠道传播。</p>
+    </section>
+
+    <section class="card">
+      <h2>四、知识产权与免责声明</h2>
+      <p>本应用客户端源码采用 MIT License 开源协议发布。WireGuard® 是 Jason A. Donenfeld 的注册商标，本应用为兼容 WireGuard 公开协议的独立开源客户端，与其官方无隶属或背书关系。</p>
+      <p>本应用按“现状”提供，开发者不对您自行配置的对端节点可用性、第三方网络质量或因配置不当导致的连接中断承担赔偿责任。</p>
+    </section>
+
+    <section class="card">
+      <h2>五、协议生效与联系我们</h2>
+      <p>您在首次启动时点击「同意并继续」即表示已阅读并接受本协议及<a href="privacy-policy.html">《WireNext 隐私政策》</a>；如不同意，可点击「不同意并退出」。本协议适用中华人民共和国法律法规。</p>
+      <p>联系邮箱：<a href="mailto:806938079@qq.com">806938079@qq.com</a></p>
+    </section>
+
+    <footer>
+      <p>© 2026 Gelis.xu · WireNext · <a href="privacy-policy.html">隐私政策</a> · <a href="open-source-licenses.html">开源许可声明</a></p>
+    </footer>
+  </main>
+</body>
+</html>

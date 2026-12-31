@@ -24,6 +24,7 @@ entry/.cxx/
 entry/libs/**/*.so
 entry/libs/**/*.a
 entry/src/main/cpp/prebuilt/
+dist/
 *.hap
 *.hsp
 *.app

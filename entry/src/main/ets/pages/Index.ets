@@ -16,6 +16,7 @@ import { ProfileRowCard } from '../components/ProfileRowCard';
 import { TunnelEditorSheet } from '../components/TunnelEditorSheet';
 import { TunnelDetailSheet } from '../components/TunnelDetailSheet';
 import { AboutDiagnosticsSheet } from '../components/AboutDiagnosticsSheet';
+import { PrivacyConsentGate } from '../components/PrivacyConsentGate';
 import {
   decodeQrFromImageUri,
   deriveQrTunnelName,
@@ -826,7 +827,20 @@ struct Index {
   }
 
   build() {
-    Column() {
+    if (!this.store.privacyAccepted) {
+      PrivacyConsentGate({
+        topInsetVp: this.store.topInsetVp,
+        bottomInsetVp: this.store.bottomInsetVp,
+        onAccept: () => {
+          appController.acceptPrivacy();
+        },
+        onDecline: () => {
+          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+          ctx.terminateSelf().catch(() => {});
+        },
+      })
+    } else {
+      Column() {
       if (this.store.isWideSplit) {
         // Multi-device tablet / foldable unfolded / 2in1 master-detail dual-pane
         Row() {
@@ -930,5 +944,6 @@ struct Index {
         }
       },
     })
+    }
   }
 }
