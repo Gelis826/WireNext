@@ -3,7 +3,7 @@
     {
       "shortcutId": "shortcut_toggle_default",
       "label": "$string:shortcut_toggle_label",
-      "icon": "$media:app_icon",
+      "icon": "$media:shortcut_toggle",
       "visible": true,
       "wants": [
         {
@@ -19,7 +19,7 @@
     {
       "shortcutId": "shortcut_scan_qr",
       "label": "$string:shortcut_scan_label",
-      "icon": "$media:app_icon",
+      "icon": "$media:shortcut_scan",
       "visible": true,
       "wants": [
         {
@@ -35,7 +35,7 @@
     {
       "shortcutId": "shortcut_import_qr_image",
       "label": "$string:shortcut_qr_image_label",
-      "icon": "$media:app_icon",
+      "icon": "$media:shortcut_qr_image",
       "visible": true,
       "wants": [
         {

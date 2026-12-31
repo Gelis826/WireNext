@@ -20,6 +20,14 @@
     { "name": "status_failed_soft", "value": "#32181A" },
     { "name": "status_idle", "value": "#8E95A2" },
     { "name": "status_idle_soft", "value": "#26272B" },
-    { "name": "icon_fg_on_brand", "value": "#FFFFFF" }
+    { "name": "icon_fg_on_brand", "value": "#FFFFFF" },
+    { "name": "widget_idle_start", "value": "#261D1F" },
+    { "name": "widget_idle_end", "value": "#161415" },
+    { "name": "widget_idle_border", "value": "#3A2B2E" },
+    { "name": "widget_sub_card", "value": "#2D2326" },
+    { "name": "widget_pill_idle_bg", "value": "#362629" },
+    { "name": "widget_btn_idle_bg", "value": "#B82529" },
+    { "name": "widget_btn_idle_fg", "value": "#FFFFFF" },
+    { "name": "widget_glow_idle", "value": "#24B82529" }
   ]
 }

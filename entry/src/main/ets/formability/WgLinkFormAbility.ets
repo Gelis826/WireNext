@@ -40,15 +40,19 @@ export default class WgLinkFormAbility extends FormExtensionAbility {
   }
 
   onUpdateForm(formId: string): void {
-    FormSyncHelper.loadSnapshot(this.context, '2*2').then((snap: WgLinkWidgetData) => {
-      formProvider.updateForm(formId, formBindingData.createFormBindingData(snap)).catch(() => {});
+    FormSyncHelper.getDimension(this.context, formId).then((dim: string) => {
+      FormSyncHelper.loadSnapshot(this.context, dim).then((snap: WgLinkWidgetData) => {
+        formProvider.updateForm(formId, formBindingData.createFormBindingData(snap)).catch(() => {});
+      }).catch(() => {});
     }).catch(() => {});
   }
 
   onFormEvent(formId: string, message: string): void {
     hilog.info(DOMAIN, TAG, 'onFormEvent id=%{public}s msg=%{public}s', formId, message);
-    FormSyncHelper.loadSnapshot(this.context, '2*2').then((snap: WgLinkWidgetData) => {
-      formProvider.updateForm(formId, formBindingData.createFormBindingData(snap)).catch(() => {});
+    FormSyncHelper.getDimension(this.context, formId).then((dim: string) => {
+      FormSyncHelper.loadSnapshot(this.context, dim).then((snap: WgLinkWidgetData) => {
+        formProvider.updateForm(formId, formBindingData.createFormBindingData(snap)).catch(() => {});
+      }).catch(() => {});
     }).catch(() => {});
   }
 

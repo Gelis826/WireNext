@@ -117,6 +117,12 @@ export class FormSyncHelper {
     await atomicWrite(FormSyncHelper.idsPath(ctx), JSON.stringify(next));
   }
 
+  static async getDimension(ctx: common.Context, formId: string): Promise<string> {
+    const list = await FormSyncHelper.readForms(ctx);
+    const found = list.find((it) => it.formId === formId);
+    return found?.dimension ?? '2*2';
+  }
+
   static async loadSnapshot(ctx: common.Context, dimension: string): Promise<WgLinkWidgetData> {
     const raw = await readJsonFile(FormSyncHelper.statePath(ctx));
     if (!raw) {
