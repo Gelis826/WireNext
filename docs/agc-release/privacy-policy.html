@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WireNext 隐私政策</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f1f3f5;
+      --surface: #ffffff;
+      --text: #182431;
+      --text-secondary: #5a6774;
+      --text-tertiary: #8492a0;
+      --primary: #9e181b;
+      --border: rgba(24, 36, 49, 0.08);
+      --badge-bg: rgba(158, 24, 27, 0.09);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #000000;
+        --surface: #1c1c1e;
+        --text: #f3f6fa;
+        --text-secondary: #b0bac5;
+        --text-tertiary: #7f8a96;
+        --primary: #e05256;
+        --border: rgba(255, 255, 255, 0.1);
+        --badge-bg: rgba(224, 82, 86, 0.16);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+      padding: 32px 16px 64px;
+    }
+    .container { max-width: 780px; margin: 0 auto; }
+    header { margin-bottom: 24px; }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--primary);
+      background: var(--badge-bg);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+    .meta { margin: 0; font-size: 13px; color: var(--text-tertiary); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px 22px;
+      margin-bottom: 14px;
+    }
+    h2 { margin: 0 0 10px; font-size: 17px; color: var(--text); }
+    p, li { margin: 0 0 8px; font-size: 14px; color: var(--text-secondary); }
+    ul { margin: 6px 0 0; padding-left: 20px; }
+    p:last-child, li:last-child { margin-bottom: 0; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-size: 13px; }
+    footer { text-align: center; font-size: 12px; color: var(--text-tertiary); margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <div class="badge">WireNext · 开源 WireGuard 协议原生客户端</div>
+      <h1>WireNext 隐私政策</h1>
+      <p class="meta">版本 v1.0 · 生效日期：2026-12-31 · 应用版本：V 1.0.0 (Build 20261231) · 包名：dev.gelis.wglink · 开发者：Gelis.xu</p>
+    </header>
+
+    <section class="card">
+      <h2>引言</h2>
+      <p><strong>WireNext</strong>（应用包名：<code>dev.gelis.wglink</code>，开发者：Gelis.xu）是一款基于开源 WireGuard 协议的 HarmonyOS 原生客户端与安全内网接入工具。</p>
+      <p>本应用无内置服务器、无用户账号系统、不接入任何第三方广告、统计或追踪 SDK。开发者不收集、不上传、不存储、不中转您的任何网络流量、配置文件、私钥或连接日志。</p>
+    </section>
+
+    <section class="card">
+      <h2>一、VPN 扩展能力与密钥安全</h2>
+      <ul>
+        <li><strong>VPN 扩展能力（VpnExtensionAbility）：</strong>仅在您主动点击「连接」并通过系统授权弹窗确认后启用，用于建立到您自行配置的 WireGuard 对端（Peer）的加密隧道，流量仅在您的设备与指定对端之间点对点传输。</li>
+        <li><strong>本地硬件加密存储：</strong>隧道私钥、预共享密钥及完整 <code>.conf</code> 配置仅存储在您的设备应用沙箱中，经 HarmonyOS 硬件级密钥库（HUKS AES-256-GCM）加密保护，不会通过 Want、IPC 或网络离开本机。</li>
+        <li><strong>脱敏运行日志：</strong>仅在内存中保留有限条数状态日志，不包含任何私钥或预共享密钥；未经您主动复制或导出，日志不会离开设备。</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>二、系统权限与安全控件</h2>
+      <p>本应用严格遵循权限最小化原则，不申请任何受限 ACL 权限，亦不申请相机、相册读写、位置、通讯录或麦克风权限：</p>
+      <ul>
+        <li><strong><code>ohos.permission.INTERNET</code>：</strong>仅用于连接您自行配置的 WireGuard 对端 UDP 地址与必要的域名解析。</li>
+        <li><strong><code>ohos.permission.GET_NETWORK_INFO</code>：</strong>用于识别 Wi-Fi / 蜂窝 / 以太网切换状态，辅助展示网络环境与隧道重连。</li>
+        <li><strong><code>ohos.permission.KEEP_BACKGROUND_RUNNING</code>：</strong>在隧道连接期间维持 <code>DATA_TRANSFER</code> 长时任务通知，保障后台连接稳定性。</li>
+        <li><strong>系统安全控件与选择器：</strong>扫码导入、相册二维码识别、文件导入导出、剪贴板读取及保存二维码均通过 ScanKit、DocumentViewPicker、PhotoViewPicker、PasteButton/SaveButton 等系统原生能力按需触发。</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>三、第三方 SDK 与数据共享</h2>
+      <p>WireNext 未集成任何第三方广告、统计分析、崩溃上报或用户画像 SDK，不会向任何第三方出售、出租或共享您的任何信息。应用内嵌的 <code>boringtun</code> 等开源组件均在本地离线运行，不发起任何外部遥测请求。</p>
+    </section>
+
+    <section class="card">
+      <h2>四、数据管理与删除</h2>
+      <ul>
+        <li>在隧道详情页可随时删除任意隧道配置，对应的 HUKS 加密文件将同步清除；</li>
+        <li>在系统设置中清除应用数据或卸载本应用，即可彻底删除所有本地配置与缓存。</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>五、政策更新与联系我们</h2>
+      <p>若本隐私政策发生重大变更，我们将在应用内通过更新版本号重新提示并征得您的同意。</p>
+      <p>联系邮箱：<a href="mailto:806938079@qq.com">806938079@qq.com</a> · 开源仓库：<a href="https://github.com/Gelis826/wglink">github.com/Gelis826/wglink</a></p>
+    </section>
+
+    <footer>
+      <p>© 2026 Gelis.xu · WireNext · <a href="user-agreement.html">用户协议</a> · <a href="open-source-licenses.html">开源许可声明</a></p>
+    </footer>
+  </main>
+</body>
+</html>

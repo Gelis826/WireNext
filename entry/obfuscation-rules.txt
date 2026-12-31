@@ -1,0 +1,13 @@
+# Define project specific obfuscation rules here.
+# Currently obfuscation is disabled in entry/build-profile.json5 (enable: false).
+# Keep native NAPI exports and serialized DTO property names if enabled in future.
+
+-enable-property-obfuscation
+-enable-toplevel-obfuscation
+-enable-filename-obfuscation
+-enable-export-obfuscation
+
+-keep
+./src/main/ets/entryability/EntryAbility.ets
+./src/main/ets/extensionAbility/VpnExtAbility.ets
+./src/main/ets/formability/WgLinkFormAbility.ets

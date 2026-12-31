@@ -1,0 +1,18 @@
+{
+  "debug": {
+    "keystoreFile": "C:/path/to/debug.p12",
+    "keystorePwd": "<keystore-password>",
+    "keyAlias": "<debug-key-alias>",
+    "keyPwd": "<key-password>",
+    "appCertFile": "C:/path/to/debug.cer",
+    "profileFile": "wirenext-debug.p7b"
+  },
+  "release": {
+    "keystoreFile": "C:/path/to/release.p12",
+    "keystorePwd": "<keystore-password>",
+    "keyAlias": "<release-key-alias>",
+    "keyPwd": "<key-password>",
+    "appCertFile": "C:/path/to/release.cer",
+    "profileFile": "wirenext-release.p7b"
+  }
+}

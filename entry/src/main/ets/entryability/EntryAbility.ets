@@ -22,6 +22,12 @@ export default class EntryAbility extends UIAbility {
 
     this.captureIncomingWant(want);
 
+    if (appController.store.privacyAccepted) {
+      this.registerKillWatcher();
+    }
+  }
+
+  private registerKillWatcher(): void {
     // Crash/kill watcher absorbed from tljk/FlClash-ohos
     try {
       hiAppEvent.addWatcher({
@@ -85,7 +91,9 @@ export default class EntryAbility extends UIAbility {
         this.mainWindow = win;
         this.setupImmersiveWindow(win);
         this.syncSystemBarColors(win, appController.store.isDarkMode);
-        appController.bootstrap();
+        if (appController.store.privacyAccepted) {
+          appController.bootstrap();
+        }
       }).catch((e: Error) => {
         hilog.warn(DOMAIN, TAG, 'getMainWindow err: %{public}s', e.message);
       });

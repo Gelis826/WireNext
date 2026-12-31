@@ -13,6 +13,7 @@ import { buildConfFromDraft, extractDraftFromConf, ProfileRepository } from '../
 import { VpnClient } from './VpnClient';
 import { NotificationKeepAlive } from './NotificationKeepAlive';
 import { FormSyncHelper } from '../formability/FormSyncHelper';
+import { consentStore } from '../storage/ConsentStore';
 import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
@@ -40,6 +41,7 @@ export class AppStore {
   @Trace notificationEnabled: boolean = false;
   @Trace foregroundEpoch: number = 0;
   @Trace externalActionSeq: number = 0;
+  @Trace privacyAccepted: boolean = false;
   readonly telemetry: LiveTelemetryVM = new LiveTelemetryVM();
 }
 
@@ -63,6 +65,7 @@ export class AppController {
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
+    this.store.privacyAccepted = consentStore.hydrate(context);
     const filesDir = context.getApplicationContext().filesDir;
     this.repo = new ProfileRepository(filesDir);
     this.vpnClient = new VpnClient(context);
@@ -72,6 +75,18 @@ export class AppController {
       hilog.warn(DOMAIN, TAG, 'VPN RPC disconnected; will auto-reconnect on foreground');
       diagLogs.add('W', TAG, 'VPN RPC disconnected');
     });
+  }
+
+  async acceptPrivacy(): Promise<void> {
+    if (!this.context) {
+      return;
+    }
+    await consentStore.markAccepted(this.context);
+    this.store.privacyAccepted = true;
+    await this.bootstrap();
+    if (this.foreground) {
+      this.onForeground();
+    }
   }
 
   queueExternalAction(action: string, payload: string = ''): void {
@@ -94,7 +109,7 @@ export class AppController {
   }
 
   async bootstrap(): Promise<void> {
-    if (!this.repo) {
+    if (!this.repo || !this.store.privacyAccepted) {
       return;
     }
     this.store.loading = true;
@@ -158,6 +173,9 @@ export class AppController {
 
   async onForeground(): Promise<void> {
     this.foreground = true;
+    if (!this.store.privacyAccepted) {
+      return;
+    }
     this.store.foregroundEpoch += 1;
     this.refreshNotificationPermission();
     const shouldReconnect = this.vpnClient?.isBound() === true || (await this.repo?.getRunningHint()) === true;

@@ -12,8 +12,16 @@ import {
 import { diagLogs } from '../utils/LogBuffer';
 import { writeClipboardText } from '../utils/ShareAndSaveHelper';
 
-const APP_VERSION_DISPLAY: string = 'V 1.0.0 (Build 20261231)';
-const REPO_URL: string = 'https://github.com/Gelis826/wglink';
+import {
+  APP_ICP_FILING_NO,
+  APP_VERSION_DISPLAY,
+  DEVELOPER_NAME,
+  MIIT_BEIAN_URL,
+  REPO_URL,
+  SUPPORT_EMAIL,
+} from '../constants/AppBrandConfig';
+import { LegalDocumentKind } from '../model/LegalDocuments';
+import { LegalDocumentSheet } from './LegalDocumentSheet';
 
 @ComponentV2
 export struct AboutDiagnosticsSheet {
@@ -25,6 +33,8 @@ export struct AboutDiagnosticsSheet {
   @Local kernelVer: string = '';
   @Local logText: string = '';
   @Local showDonateModal: boolean = false;
+  @Local showLegalSheet: boolean = false;
+  @Local legalDocKind: LegalDocumentKind = 'privacy';
 
   aboutToAppear(): void {
     this.kernelVer = wg.getVersion();
@@ -161,6 +171,50 @@ export struct AboutDiagnosticsSheet {
       await writeClipboardText(REPO_URL);
       this.toast('已复制项目地址');
     } catch (_) {}
+  }
+
+  private async copySupportEmail(): Promise<void> {
+    try {
+      await writeClipboardText(SUPPORT_EMAIL);
+      this.toast('已复制联系邮箱');
+    } catch (_) {}
+  }
+
+  private openLegal(kind: LegalDocumentKind): void {
+    this.legalDocKind = kind;
+    this.showLegalSheet = true;
+  }
+
+  private legalTitle(): string {
+    if (this.legalDocKind === 'terms') {
+      return '用户协议';
+    }
+    if (this.legalDocKind === 'licenses') {
+      return '开源许可声明';
+    }
+    return '隐私政策';
+  }
+
+  private openBeianWebsite(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      ctx.startAbility({
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: MIIT_BEIAN_URL,
+      }).catch(() => {
+        this.toast('请前往浏览器访问 beian.miit.gov.cn');
+      });
+    } catch (_) {
+      this.toast('当前设备不支持打开浏览器');
+    }
+  }
+
+  @Builder
+  private legalSheetBuilder() {
+    LegalDocumentSheet({
+      docKind: this.legalDocKind,
+    })
   }
 
   @Builder
@@ -485,7 +539,116 @@ export struct AboutDiagnosticsSheet {
         .borderRadius(20)
         .backgroundColor($r('app.color.surface_sheet_card'))
 
-        // Card 4: Minimal 3-line import guide
+        // Card 4: Legal, Contact & Optional MIIT ICP Filing
+        Column() {
+          Row({ space: 10 }) {
+            Text('隐私政策')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(15)
+              .fontColor([$r('app.color.text_tertiary')])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.openLegal('privacy'); })
+
+          Divider().color($r('app.color.divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
+
+          Row({ space: 10 }) {
+            Text('用户协议')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(15)
+              .fontColor([$r('app.color.text_tertiary')])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.openLegal('terms'); })
+
+          Divider().color($r('app.color.divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
+
+          Row({ space: 10 }) {
+            Text('开源许可声明')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(15)
+              .fontColor([$r('app.color.text_tertiary')])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.openLegal('licenses'); })
+
+          Divider().color($r('app.color.divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
+
+          Row({ space: 10 }) {
+            Text('开发者联系邮箱')
+              .fontSize(14)
+              .fontColor($r('app.color.text_secondary'))
+            Text(`${DEVELOPER_NAME} · ${SUPPORT_EMAIL}`)
+              .fontSize(13)
+              .fontColor($r('app.color.brand'))
+              .layoutWeight(1)
+              .textAlign(TextAlign.End)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.copySupportEmail(); })
+
+          if (APP_ICP_FILING_NO.length > 0) {
+            Divider().color($r('app.color.divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
+            Row({ space: 10 }) {
+              Text('APP 备案号')
+                .fontSize(14)
+                .fontColor($r('app.color.text_secondary'))
+              Text(APP_ICP_FILING_NO)
+                .fontSize(13)
+                .fontColor($r('app.color.brand'))
+                .layoutWeight(1)
+                .textAlign(TextAlign.End)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => { this.openBeianWebsite(); })
+          }
+        }
+        .width('100%')
+        .borderRadius(20)
+        .backgroundColor($r('app.color.surface_sheet_card'))
+        .bindSheet($$this.showLegalSheet, this.legalSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          preferType:
+            appController.store.breakPoint === 'md' || appController.store.breakPoint === 'lg'
+              ? SheetType.CENTER
+              : SheetType.BOTTOM,
+          showClose: true,
+          dragBar: true,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: this.legalTitle() },
+          onWillDismiss: (action: DismissSheetAction) => {
+            action.dismiss();
+          },
+        })
+
+        // Card 5: Minimal 3-line import guide
         Column() {
           this.guideLine($r('sys.symbol.doc_text'), '文件导入：支持直接打开或选择 .conf')
           this.guideLine($r('sys.symbol.qrcode'), '扫码与图片：相册二维码离线识别')
