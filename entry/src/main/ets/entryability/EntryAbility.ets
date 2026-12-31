@@ -144,8 +144,8 @@ export default class EntryAbility extends UIAbility {
     try {
       win.setWindowBackgroundColor(isDark ? '#000000' : '#F1F3F5');
       win.setWindowSystemBarProperties({
-        statusBarContentColor: isDark ? '#FFFFFF' : '#181B20',
-        navigationBarContentColor: isDark ? '#FFFFFF' : '#181B20',
+        statusBarContentColor: isDark ? '#FFFFFF' : '#191919',
+        navigationBarContentColor: isDark ? '#FFFFFF' : '#191919',
         isStatusBarLightIcon: isDark,
       });
     } catch (err) {

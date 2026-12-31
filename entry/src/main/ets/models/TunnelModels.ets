@@ -172,6 +172,16 @@ export class TunnelProfileVM {
   }
 }
 
+const SPARKLINE_SAMPLES: number = 24;
+
+export function createEmptyTrafficHistory(): number[] {
+  const arr: number[] = [];
+  for (let i = 0; i < SPARKLINE_SAMPLES; i++) {
+    arr.push(0);
+  }
+  return arr;
+}
+
 @ObservedV2
 export class LiveTelemetryVM {
   @Trace state: number = TunnelState.DISCONNECTED;
@@ -191,16 +201,20 @@ export class LiveTelemetryVM {
   @Trace txRateBps: number = 0;
   @Trace endpointResolved: string = '';
   @Trace rttMs: number = -1;
+  @Trace trafficHistory: number[] = createEmptyTrafficHistory();
+  @Trace trafficVersion: number = 0;
 
   private prevSampleMs: number = 0;
   private prevRxBytes: number = 0;
   private prevTxBytes: number = 0;
+  private hasTrafficSamples: boolean = false;
 
   applySnapshot(snap: TunnelStatsPayload): void {
     const nowMs = Date.now();
+    const sameActive = snap.activeTunnelId === this.activeTunnelId;
     if (
       snap.state === TunnelState.CONNECTED &&
-      snap.activeTunnelId === this.activeTunnelId &&
+      sameActive &&
       this.prevSampleMs > 0 &&
       nowMs > this.prevSampleMs
     ) {
@@ -216,6 +230,18 @@ export class LiveTelemetryVM {
     this.prevSampleMs = nowMs;
     this.prevRxBytes = snap.rxBytes;
     this.prevTxBytes = snap.txBytes;
+
+    if (snap.state === TunnelState.CONNECTED) {
+      const base = sameActive ? this.trafficHistory.slice(1) : createEmptyTrafficHistory().slice(1);
+      base.push(Math.max(0, this.rxRateBps + this.txRateBps));
+      this.trafficHistory = base;
+      this.hasTrafficSamples = true;
+      this.trafficVersion += 1;
+    } else if (this.hasTrafficSamples) {
+      this.trafficHistory = createEmptyTrafficHistory();
+      this.hasTrafficSamples = false;
+      this.trafficVersion += 1;
+    }
 
     this.state = snap.state;
     this.activeTunnelId = snap.activeTunnelId;
@@ -241,7 +267,13 @@ export class LiveTelemetryVM {
     this.rxRateBps = 0;
     this.txRateBps = 0;
     this.uptimeSec = 0;
+    this.rttMs = -1;
     this.prevSampleMs = 0;
+    if (this.hasTrafficSamples) {
+      this.trafficHistory = createEmptyTrafficHistory();
+      this.hasTrafficSamples = false;
+      this.trafficVersion += 1;
+    }
   }
 }
 
@@ -365,6 +397,25 @@ export function formatDuration(seconds: number): string {
     return `${pad(h)}:${pad(m)}:${pad(s)}`;
   }
   return `${pad(m)}:${pad(s)}`;
+}
+
+export function formatDurationHms(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+export function isFullTunnel(allowedIps: string[]): boolean {
+  for (let i = 0; i < allowedIps.length; i++) {
+    const cidr = allowedIps[i].trim();
+    if (cidr === '0.0.0.0/0' || cidr === '::/0') {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function formatHandshakeAgo(lastHandshakeSec: number): string {

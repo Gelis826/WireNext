@@ -599,19 +599,20 @@ struct Index {
       Text('WireNext')
         .fontSize(26)
         .fontWeight(FontWeight.Bold)
+        .letterSpacing(-0.4)
         .fontColor($r('app.color.text_primary'))
         .layoutWeight(1)
 
       Button() {
         SymbolGlyph($r('sys.symbol.info_circle'))
-          .fontSize(21)
+          .fontSize(18)
           .fontColor([$r('app.color.text_primary')])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
       .type(ButtonType.Circle)
-      .width(40)
-      .height(40)
-      .backgroundColor($r('app.color.surface_card'))
+      .width(34)
+      .height(34)
+      .backgroundColor($r('app.color.nav_btn_bg'))
       .accessibilityText('关于与诊断')
       .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.showAboutSheet = true; })
@@ -630,14 +631,14 @@ struct Index {
 
       Button() {
         SymbolGlyph($r('sys.symbol.plus'))
-          .fontSize(22)
+          .fontSize(18)
           .fontColor([$r('app.color.text_primary')])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
       .type(ButtonType.Circle)
-      .width(40)
-      .height(40)
-      .backgroundColor($r('app.color.surface_card'))
+      .width(34)
+      .height(34)
+      .backgroundColor($r('app.color.nav_btn_bg'))
       .accessibilityText('添加隧道')
       .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.showImportSheet = true; })
@@ -662,7 +663,7 @@ struct Index {
       left: 20,
       right: 20,
       top: this.store.topInsetVp + 10,
-      bottom: 12,
+      bottom: 14,
     })
     .backgroundEffect(
       this.useHdsGlass
@@ -678,7 +679,7 @@ struct Index {
 
   @Builder
   private tunnelListView() {
-    List({ space: 14 }) {
+    List({ space: 0 }) {
       if (this.heroProfile) {
         ListItem() {
           HeroTunnelCard({
@@ -688,7 +689,11 @@ struct Index {
             errorMessage: this.store.telemetry.errorMessage,
             rxRateBps: this.store.telemetry.rxRateBps,
             txRateBps: this.store.telemetry.txRateBps,
+            rttMs: this.store.telemetry.rttMs,
             uptimeSec: this.store.telemetry.uptimeSec,
+            trafficHistory: this.store.telemetry.trafficHistory,
+            trafficVersion: this.store.telemetry.trafficVersion,
+            isDarkMode: this.store.isDarkMode,
             actionBusy: this.store.actionBusy,
             powerBtnScale: this.powerBtnScale,
             onOpenDetail: (id: string) => {
@@ -703,55 +708,60 @@ struct Index {
             },
           })
         }
+
         ListItem() {
           Row() {
-            Text('全部隧道')
-              .fontSize(13)
+            Text('隧道配置')
+              .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_secondary'))
               .layoutWeight(1)
             Text(`${this.store.profiles.length}`)
-              .fontSize(13)
-              .fontColor($r('app.color.text_tertiary'))
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_secondary'))
               .fontFeature("'tnum' 1")
           }
           .width('100%')
-          .padding({ left: 6, right: 6, top: 8 })
+          .padding({ left: 8, right: 8, top: 20, bottom: 8 })
+        }
+
+        ListItem() {
+          Column() {
+            Repeat<TunnelProfileVM>(this.store.profiles)
+              .each((ri: RepeatItem<TunnelProfileVM>) => {
+                ProfileRowCard({
+                  profile: ri.item,
+                  isSelected: this.store.selectedId === ri.item.id,
+                  activeTunnelId: this.store.telemetry.activeTunnelId,
+                  activeState: this.store.telemetry.state,
+                  showTopDivider: ri.index > 0,
+                  onSelect: (id: string) => {
+                    appController.selectProfile(id);
+                    this.detailProfileId = id;
+                  },
+                  onOpenDetail: (id: string) => {
+                    appController.selectProfile(id);
+                    this.detailProfileId = id;
+                    if (!this.store.isWideSplit) {
+                      this.bindKnockShareForProfile(id);
+                      this.showDetailSheet = true;
+                    }
+                  },
+                })
+              })
+              .key((item: TunnelProfileVM) => item.id)
+          }
+          .width('100%')
+          .borderRadius(22)
+          .backgroundColor($r('app.color.surface_card'))
+          .clip(true)
         }
       } else if (!this.store.loading && this.store.profiles.length === 0) {
         ListItem() {
           this.emptyCard()
         }
       }
-
-      Repeat<TunnelProfileVM>(this.store.profiles)
-        .each((ri: RepeatItem<TunnelProfileVM>) => {
-          ListItem() {
-            ProfileRowCard({
-              profile: ri.item,
-              isSelected: this.store.selectedId === ri.item.id,
-              activeTunnelId: this.store.telemetry.activeTunnelId,
-              activeState: this.store.telemetry.state,
-              onSelect: (id: string) => {
-                appController.selectProfile(id);
-                this.detailProfileId = id;
-              },
-              onOpenDetail: (id: string) => {
-                appController.selectProfile(id);
-                this.detailProfileId = id;
-                if (!this.store.isWideSplit) {
-                  this.bindKnockShareForProfile(id);
-                  this.showDetailSheet = true;
-                }
-              },
-              onToggle: (id: string) => {
-                this.handleToggle(id);
-              },
-            })
-          }
-        })
-        .key((item: TunnelProfileVM) => item.id)
-        .virtualScroll()
     }
     .layoutWeight(1)
     .width('100%')

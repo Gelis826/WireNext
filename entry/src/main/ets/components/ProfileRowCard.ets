@@ -1,5 +1,5 @@
 import {
-  getStateColor,
+  getStateLabel,
   isBusyState,
   TunnelProfileVM,
   TunnelState,
@@ -11,14 +11,9 @@ export struct ProfileRowCard {
   @Param isSelected: boolean = false;
   @Param activeTunnelId: string = '';
   @Param activeState: number = TunnelState.DISCONNECTED;
+  @Param showTopDivider: boolean = false;
   @Event onSelect: (id: string) => void = () => {};
   @Event onOpenDetail: (id: string) => void = () => {};
-  @Event onToggle: (id: string) => void = () => {};
-
-  @Computed
-  get isThisActive(): boolean {
-    return this.activeTunnelId === this.profile.id && this.activeState !== TunnelState.DISCONNECTED;
-  }
 
   @Computed
   get isThisConnected(): boolean {
@@ -31,9 +26,26 @@ export struct ProfileRowCard {
   }
 
   @Computed
-  get dotColor(): Resource {
-    if (this.isThisActive) {
-      return getStateColor(this.activeState);
+  get radioFillColor(): ResourceColor {
+    if (this.isThisConnected) {
+      return $r('app.color.status_connected');
+    }
+    if (this.isThisBusy) {
+      return $r('app.color.status_pending');
+    }
+    if (this.isSelected) {
+      return $r('app.color.brand');
+    }
+    return Color.Transparent;
+  }
+
+  @Computed
+  get radioBorderColor(): ResourceColor {
+    if (this.isThisConnected) {
+      return $r('app.color.status_connected');
+    }
+    if (this.isThisBusy) {
+      return $r('app.color.status_pending');
     }
     if (this.isSelected) {
       return $r('app.color.brand');
@@ -42,104 +54,116 @@ export struct ProfileRowCard {
   }
 
   @Computed
-  get cardBorderColor(): ResourceColor {
-    if (!this.isSelected) {
-      return Color.Transparent;
-    }
-    if (this.isThisActive) {
-      return getStateColor(this.activeState);
-    }
-    return $r('app.color.brand');
+  get subtitleText(): string {
+    const ip = this.profile.addresses.length > 0 ? this.profile.addresses.join(', ') : '—';
+    const routes = this.profile.allowedIps.length > 0 ? this.profile.allowedIps.join(', ') : '—';
+    const psk = this.profile.hasPresharedKey ? ' · PSK' : '';
+    return `${ip} · ${routes}${psk}`;
   }
 
   build() {
-    Row({ space: 10 }) {
-      Circle()
-        .width(10)
-        .height(10)
-        .fill(this.dotColor)
-
-      Column({ space: 3 }) {
-        Row({ space: 6 }) {
-          Text(this.profile.name)
-            .fontSize(16)
-            .fontWeight(this.isSelected ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.profile.hasPresharedKey) {
-            Text('PSK')
-              .fontSize(10)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.brand'))
-              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-              .borderRadius(4)
-              .backgroundColor($r('app.color.brand_soft'))
-          }
-        }
-        Text(`${this.profile.addresses.join(', ')}${this.profile.endpoint ? ' · ' + this.profile.endpoint : ''}`)
-          .fontSize(12)
-          .fontColor($r('app.color.text_secondary'))
-          .fontFeature("'tnum' 1")
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+    Column() {
+      if (this.showTopDivider) {
+        Divider()
+          .strokeWidth(0.5)
+          .color($r('app.color.divider'))
+          .margin({ left: 44, right: 16 })
       }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
 
-      Row({ space: 4 }) {
-        Button() {
-          if (this.isThisBusy) {
-            LoadingProgress()
-              .width(16)
-              .height(16)
-              .color($r('app.color.status_pending'))
-          } else {
-            SymbolGlyph($r('sys.symbol.power'))
-              .fontSize(16)
-              .fontColor([
-                this.isThisConnected
-                  ? $r('app.color.icon_fg_on_brand')
-                  : $r('app.color.text_secondary')
-              ])
+      Row() {
+        Row({ space: 12 }) {
+          // Native 18vp circular radio indicator
+          Stack({ alignContent: Alignment.Center }) {
+            Circle()
+              .width(18)
+              .height(18)
+              .fill(this.radioFillColor)
+              .stroke(this.radioBorderColor)
+              .strokeWidth(1.5)
+
+            if (this.isThisBusy) {
+              LoadingProgress()
+                .width(11)
+                .height(11)
+                .color('#FFFFFF')
+            } else if (this.isThisConnected || this.isSelected) {
+              Polyline({ width: 10, height: 10 })
+                .points([[1.8, 5.2], [4.1, 7.5], [8.3, 2.7]])
+                .fill(Color.Transparent)
+                .stroke('#FFFFFF')
+                .strokeWidth(1.8)
+                .strokeLineCap(LineCapStyle.Round)
+                .strokeLineJoin(LineJoinStyle.Round)
+            }
+          }
+          .width(18)
+          .height(18)
+
+          Column({ space: 2 }) {
+            Text(this.profile.name)
+              .fontSize(15)
+              .fontWeight(this.isSelected ? 600 : FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.subtitleText)
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .fontFeature("'tnum' 1")
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: 4 }) {
+          if (this.isThisConnected) {
+            Text('已连接')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_connected'))
+          } else if (this.isThisBusy) {
+            Text(getStateLabel(this.activeState))
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_pending'))
+          }
+
+          Button() {
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(15)
+              .fontColor([$r('app.color.text_secondary')])
+              .opacity(0.65)
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
+          .type(ButtonType.Circle)
+          .width(28)
+          .height(28)
+          .backgroundColor(Color.Transparent)
+          .accessibilityText('隧道详情')
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.onOpenDetail(this.profile.id); })
         }
-        .type(ButtonType.Circle)
-        .width(34)
-        .height(34)
-        .backgroundColor(
-          this.isThisConnected
-            ? $r('app.color.brand')
-            : (this.isThisBusy
-                ? $r('app.color.status_pending_soft')
-                : $r('app.color.surface_subtle'))
-        )
-        .accessibilityText(this.isThisConnected ? '断开连接' : '连接隧道')
-        .hoverEffect(HoverEffect.Highlight)
-        .onClick(() => { this.onToggle(this.profile.id); })
-
-        Button() {
-          SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(16)
-            .fontColor([$r('app.color.text_tertiary')])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        }
-        .type(ButtonType.Circle)
-        .width(30)
-        .height(34)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText('隧道详情')
-        .hoverEffect(HoverEffect.Highlight)
-        .onClick(() => { this.onOpenDetail(this.profile.id); })
+        .margin({ left: 8 })
+        .alignItems(VerticalAlign.Center)
       }
+      .width('100%')
+      .padding({ left: 16, right: 12, top: 13, bottom: 13 })
+      .alignItems(VerticalAlign.Center)
+      .stateStyles({
+        normal: {
+          .backgroundColor(Color.Transparent)
+        },
+        pressed: {
+          .backgroundColor($r('app.color.surface_subtle'))
+        },
+      })
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => { this.onSelect(this.profile.id); })
     }
     .width('100%')
-    .padding({ left: 16, right: 8, top: 13, bottom: 13 })
-    .borderRadius(18)
-    .backgroundColor($r('app.color.surface_card'))
-    .border({ width: 1.5, color: this.cardBorderColor })
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick(() => { this.onSelect(this.profile.id); })
   }
 }
