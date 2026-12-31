@@ -1,60 +1,142 @@
-# WireNext
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.png" />
+    <img src="./docs/assets/logo-light.png" width="116" height="116" alt="WireNext Logo" />
+  </picture>
 
-面向 HarmonyOS NEXT 的原生 WireGuard® 客户端，采用 ArkTS / ArkUI V2 界面、Rust BoringTun 隧道核心、NAPI 桥接与 HUKS 硬件级密钥保护。
+  <h1>WireNext</h1>
+
+  <p><strong>面向 HarmonyOS NEXT 的纯血原生 WireGuard® 客户端</strong><br />Rust BoringTun 内核 · 手机 / 平板 / 二合一</p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Version-V_1.0.0-9E181B?style=flat-square" alt="Version V 1.0.0" />
+    <img src="https://img.shields.io/badge/HarmonyOS_NEXT-API_23%2B-16A34A?style=flat-square" alt="HarmonyOS NEXT API 23+" />
+    <img src="https://img.shields.io/badge/Rust-BoringTun_0.7-DEA584?style=flat-square" alt="Rust BoringTun 0.7" />
+    <img src="https://img.shields.io/badge/Permissions-Zero_ACL-0A59F7?style=flat-square" alt="Zero ACL Permissions" />
+    <img src="https://img.shields.io/badge/Devices-Phone_%7C_Tablet_%7C_2in1-6366F1?style=flat-square" alt="Phone Tablet 2in1" />
+    <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
+  </p>
+
+  <p>
+    <strong>简体中文</strong> | <a href="./README.en.md">English</a>
+  </p>
+
+  <p>
+    <a href="#界面预览harmonyos-next">界面预览</a> ·
+    <a href="#核心特性">核心特性</a> ·
+    <a href="#权限与安全">权限与安全</a> ·
+    <a href="#技术架构">技术架构</a> ·
+    <a href="#安装与构建">安装与构建</a> ·
+    <a href="#support--donate">赞赏与支持</a>
+  </p>
+</div>
+
+---
+
+**WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与 **Rust BoringTun 0.7** 构建的 HarmonyOS NEXT 原生 WireGuard® 客户端。无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
+
+> **相关文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [技术方案（docs/architecture.md）](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
+
+---
+
+## 界面预览（HarmonyOS NEXT）
+
+<table>
+  <tr>
+    <td align="center"><img src="./docs/agc-release/screenshots/02_home_connected.jpeg" width="205" alt="已连接首页（浅色）" /><br /><sub>已连接首页（浅色）</sub></td>
+    <td align="center"><img src="./docs/assets/home-dark.jpg" width="205" alt="深色首页（圆圈 i 详情）" /><br /><sub>深色首页（圆圈 i 详情）</sub></td>
+    <td align="center"><img src="./docs/agc-release/screenshots/04_import_options.jpeg" width="205" alt="五种零权限导入" /><br /><sub>五种零权限导入</sub></td>
+    <td align="center"><img src="./docs/agc-release/screenshots/03_about_diagnostics.jpeg" width="205" alt="关于与诊断" /><br /><sub>关于与诊断</sub></td>
+  </tr>
+</table>
+
+---
 
 ## 核心特性
 
-- **原生隧道引擎**：基于 Rust + BoringTun 0.7（`aarch64-unknown-linux-ohos`），单线程 `poll` 事件循环，支持 Cryptokey Routing 与网络切换自动恢复（重握手 / 双阶段 Socket 热替换 / 全量重建）。
-- **本地安全存储**：配置文件与私钥经 HUKS AES-256-GCM 加密保存在应用沙箱内，UI 与 `VpnExtensionAbility` 同 UID 解密，零明文云端传输。
-- **多种导入方式**：支持 `.conf` 文件导入、相机扫码、相册二维码离线识别（纯 Rust 解码）、剪贴板零权限 `PasteButton` 导入与手动编辑。
-- **系统原生体验**：纯 ArkUI V2 界面与深浅色自适应、实时流量曲线、2×2 / 2×4 桌面服务卡片、快捷方式、系统分享与碰一碰分享、静默单卡片常驻通知栏（支持一键断开）。
-- **多端适配与合规**：支持手机 / 折叠屏 / 平板 / 2in1 断点布局，内置首启隐私政策同意门控、用户协议与开源许可声明页。
+- **Rust BoringTun 内核**：基于 `boringtun 0.7`（`aarch64` / `x86_64-unknown-linux-ohos`），无 Go 魔改运行时；单线程 `poll` 事件循环、Cryptokey Routing 与网络切换三级自动恢复。
+- **HUKS 硬件级加密**：私钥、PSK 与配置经 `HUKS AES-256-GCM` 加密保存，UI 与 `VpnExtensionAbility` 同 UID 解密；敏感参数不经 `Want` / RPC 明文传输，Rust 侧使用 `zeroize` 擦除内存。
+- **5 种零权限导入**：`.conf` 文件选择器、系统相机扫码（`ScanKit`）、相册二维码离线识别（纯 Rust 解码）、剪贴板 `PasteButton` 安全控件导入与手动创建/编辑。
+- **鸿蒙原生全家桶**：2×2 / 2×4 桌面服务卡片、桌面长按快捷方式、系统分享与碰一碰分享、单卡片静默常驻通知（支持一键断开）、实时流量曲线与浅/深色自适应。
+- **解耦交互与切换确认**：列表右侧采用原生圆圈 `i` 独立详情入口，浏览详情不打断当前选中主卡；已连接其他隧道时切换弹出原生确认窗并顺序断开重连。
+- **多端一多与合规门控**：覆盖手机 / 折叠屏 / 平板 / 二合一断点布局（宽屏双栏），内置首启《用户协议与隐私政策》门控及脱敏运行日志。
+
+---
+
+## 权限与安全
+
+仅申请 **3 项常规权限**，**0 项受限 ACL 权限**，无广告、统计或遥测 SDK：
+
+| 权限名称 | 用途说明 | 类型 |
+| :--- | :--- | :--- |
+| `ohos.permission.INTERNET` | 与你自配的 WireGuard 对端建立 UDP 加密隧道 | 常规权限 |
+| `ohos.permission.GET_NETWORK_INFO` | 监听网络切换事件，触发自动重握手或热迁移 | 常规权限 |
+| `ohos.permission.KEEP_BACKGROUND_RUNNING` | 维持 VPN 隧道后台长生命周期运行与状态通知 | 常规权限 |
+
+- **零敏感媒体/剪贴板权限**：剪贴板读取走官方 `PasteButton` 安全控件；文件与图片导入导出走系统选择器；二维码保存走相册创建确认弹窗。
+- **本地沙箱边界**：不运营账号或中转服务器，所有配置、密钥与诊断日志仅保留在本机沙箱；完整条款见[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html)。
+
+---
 
 ## 技术架构
 
-```text
-ArkUI V2 (EntryAbility / Index / Service Widgets)
-  ├── AppController + NotificationKeepAlive + ConsentStore
-  ├── SecretVault (HUKS AES-256-GCM)
-  └── VpnClient ── IPC/RPC ── VpnExtAbility (VpnExtensionAbility)
-                                  └── NAPI (entry/src/main/cpp)
-                                        └── libwgcore.a (Rust: boringtun / qr / config / engine)
+```mermaid
+flowchart LR
+  UI["EntryAbility (ArkUI V2 / Service Widgets)"] <-->|"RPC (UID 校验 · 仅传 tunnelId)"| EXT["VpnExtAbility (VpnExtensionAbility)"]
+  EXT <-->|"C++ NAPI (异步 Promise)"| CORE["libwgcore.a (Rust BoringTun 0.7)"]
+  UI --- VAULT["SecretVault (HUKS AES-256-GCM)"]
+  EXT --- VAULT
+  CORE --- LOOP["poll(tun_fd / udp_fd / eventfd) + LPM 路由"]
 ```
 
-- **UI 层**：`entry/src/main/ets/`（ArkUI V2 状态管理、原生 `bindSheet`、语义化深浅色资源令牌）
-- **VPN 扩展层**：`entry/src/main/ets/extensionAbility/VpnExtAbility.ets`（独立长生命周期隧道管理与网络监听）
-- **Rust 核心层**：`rust/src/`（配置解析校验、隧道引擎、Cryptokey Routing、纯 Rust 二维码编解码）
-- **发布与工具**：`scripts/build-rust.ps1`、`scripts/build-signed.ps1`、`docs/agc-release/`
+- `entry/src/main/ets/` — ArkUI V2 界面、状态管理、服务卡片、原生 `bindSheet` 与语义化深浅色令牌。
+- `entry/src/main/ets/extensionAbility/` — `VpnExtAbility.ets` 长生命周期 VPN 扩展与网络变化恢复。
+- `rust/src/` — `boringtun 0.7` 隧道引擎、统一配置解析校验、Cryptokey Routing 与纯 Rust 二维码编解码。
+- `scripts/` — `build-rust.ps1`、`build-hap.ps1`、`build-signed.ps1` 与双签验签流程。
 
-## 本地构建与双签
+---
 
-环境依赖：Rust（含 `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos` target）、HarmonyOS Command Line Tools（`hvigorw` / `ohpm` / `hap-sign-tool` / `app_packing_tool`）与 JDK 17/21。
+## 安装与构建
 
-1. 编译 Rust 核心静态库（产物写入 `entry/src/main/cpp/prebuilt/`）：
+### 普通用户
+
+- **应用市场 / 邀请测试**：待华为应用市场审核上架后开放直接安装；当前可按下方步骤从源码自签构建安装。
+
+### 开发者本地构建（3 步）
+
+环境依赖：Rust（含 `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos`）、HarmonyOS Command Line Tools（`hvigorw` / `ohpm` / `hap-sign-tool`）与 JDK 17/21。
+
+1. 编译 Rust 核心静态库（输出至 `entry/src/main/cpp/prebuilt/`）：
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\build-rust.ps1 -Profile release -Arch all
    ```
 
-2. 准备本地签名配置：将 `scripts/signing.local.example.json` 复制为 `signing/signing.local.json`，填入本地 `.p12` / `.cer` / `.p7b` 路径与密码（`signing/` 已被 `.gitignore` 忽略，请勿提交）。
+2. 配置本地签名：将 `scripts/signing.local.example.json` 复制为 `signing/signing.local.json` 并填入本地证书路径与密码（`signing/` 已被 `.gitignore` 忽略）。
 
-3. 构建并验证 Debug `.hap`、Release `.hap` 与 Release `.app`（含内嵌 HAP `-signCode 1` 双签）：
+3. 构建、双签并验签 Debug `.hap`、Release `.hap` 与 Release `.app`（产物输出至 `dist/`）：
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\build-signed.ps1 -Mode both -SkipRust
    ```
 
-   产物输出至 `dist/`，脚本会自动执行 `hap-sign-tool verify-app` 验签。
+---
 
-## 相关文档
+## 相关文档、许可与免责声明
 
-- [隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html)
-- [用户协议](https://gelis826.github.io/WireNext/user-agreement.html)
-- [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html)
-- [问题反馈](https://github.com/Gelis826/WireNext/issues)
+- **在线文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [Issues 反馈](https://github.com/Gelis826/WireNext/issues)
+- **开源协议**：本项目基于 [MIT License](./LICENSE) 开源；第三方依赖（含 `boringtun` BSD-3-Clause 等）遵循各自协议。
+- **商标声明**："WireGuard" 为 Jason A. Donenfeld 的注册商标，WireNext 为独立开源客户端项目，与 WireGuard 官方无隶属或背书关系。
 
-## 开源许可
+---
 
-本项目基于 [MIT License](./LICENSE) 开源。第三方组件（如 BoringTun 等）遵循其各自许可协议，详见应用内「关于与诊断 → 开源许可声明」或上述在线页面。
+<a id="support--donate"></a>
 
-> "WireGuard" 为 Jason A. Donenfeld 的注册商标，WireNext 为独立开源客户端项目。
+## 赞赏与支持
+
+如果 **WireNext** 对你有所帮助，欢迎微信扫码请作者喝杯咖啡，支持持续维护与功能迭代。
+
+<p align="left">
+  <img src="./entry/src/main/resources/base/media/wechat_donate.png" width="220" alt="微信赞赏码" />
+</p>
