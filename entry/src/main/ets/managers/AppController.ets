@@ -229,7 +229,7 @@ export class AppController {
     }
     const meta = await this.repo.createProfile(name, confText);
     const vm = TunnelProfileVM.fromMeta(meta);
-    this.store.profiles.unshift(vm);
+    this.store.profiles = [vm, ...this.store.profiles];
     if (!this.store.selectedId) {
       this.store.selectedId = vm.id;
       await this.repo.setActiveTunnelId(vm.id);

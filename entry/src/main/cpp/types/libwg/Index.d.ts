@@ -11,3 +11,5 @@ export const abortNetworkUpdate: (handle: number) => number;
 export const triggerHandshake: (handle: number) => number;
 export const getStats: (handle: number) => string;
 export const stopTunnel: (handle: number) => Promise<number>;
+export const decodeQrImage: (imageBytes: ArrayBuffer) => Promise<string>;
+export const decodeQrRgba: (rgbaBytes: ArrayBuffer, width: number, height: number) => Promise<string>;

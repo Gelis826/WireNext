@@ -17,8 +17,14 @@ import {
   TunnelState,
 } from '../models/TunnelModels';
 import { ImportSheetContent } from '../components/ImportSheet';
+import { ProfileRowCard } from '../components/ProfileRowCard';
 import { TunnelEditorSheet } from '../components/TunnelEditorSheet';
 import { TunnelDetailSheet } from '../components/TunnelDetailSheet';
+import {
+  decodeQrFromImageUri,
+  deriveQrTunnelName,
+  pickQrImageUri,
+} from '../utils/QrImageImporter';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'IndexPage';
@@ -126,13 +132,24 @@ struct Index {
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.select({
         maxSelectNumber: 1,
-        fileSuffixFilters: ['.conf', '.txt'],
+        fileSuffixFilters: ['.conf', '.txt', '.png', '.jpg', '.jpeg', '.webp', '.bmp'],
       });
       if (!uris || uris.length === 0) {
         return;
       }
       const uri = uris[0];
       hilog.info(DOMAIN, TAG, 'Picker selected uri=%{public}s', uri);
+      const lowerUri = uri.toLowerCase();
+      if (
+        lowerUri.endsWith('.png') ||
+        lowerUri.endsWith('.jpg') ||
+        lowerUri.endsWith('.jpeg') ||
+        lowerUri.endsWith('.webp') ||
+        lowerUri.endsWith('.bmp')
+      ) {
+        await this.importFromQrImageUri(uri);
+        return;
+      }
       const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
       let content = '';
       try {
@@ -157,6 +174,36 @@ struct Index {
       const msg = err instanceof Error ? err.message : JSON.stringify(err);
       hilog.warn(DOMAIN, TAG, 'import file failed: %{public}s', msg);
       this.toast(err instanceof Error ? err.message : '导入失败');
+    }
+  }
+
+  private async importFromQrImageUri(uri: string): Promise<void> {
+    const raw = (await decodeQrFromImageUri(uri)).trim();
+    if (!raw.includes('[Interface]') || !raw.includes('[Peer]')) {
+      this.toast('图片中的二维码不是有效的 WireGuard 配置');
+      return;
+    }
+    const tunnelName = deriveQrTunnelName(uri, this.store.profiles);
+    await appController.importConfigText(tunnelName, raw);
+    hilog.info(DOMAIN, TAG, 'Imported QR profile name=%{public}s', tunnelName);
+    this.toast(`已导入「${tunnelName}」`);
+  }
+
+  private async handlePickQrImage(): Promise<void> {
+    this.showImportSheet = false;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const uri = await pickQrImageUri(ctx);
+      if (!uri) {
+        return;
+      }
+      hilog.info(DOMAIN, TAG, 'QR image selected uri=%{public}s', uri);
+      await this.importFromQrImageUri(uri);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '识别图片二维码失败';
+      hilog.warn(DOMAIN, TAG, 'import qr image failed: %{public}s',
+        err instanceof Error ? err.message : JSON.stringify(err));
+      this.toast(msg);
     }
   }
 
@@ -287,6 +334,7 @@ struct Index {
   private importSheetBuilder() {
     ImportSheetContent({
       onPickFile: () => { this.handlePickConfFile(); },
+      onPickQrImage: () => { this.handlePickQrImage(); },
       onScanQr: () => { this.handleScanQr(); },
       onCreateManual: () => { this.openNewEditor(); },
     })
@@ -525,78 +573,6 @@ struct Index {
     .alignItems(HorizontalAlign.Center)
   }
 
-  @Builder
-  private profileRow(prof: TunnelProfileVM) {
-    Row({ space: 12 }) {
-      Circle()
-        .width(10)
-        .height(10)
-        .fill(
-          this.store.telemetry.activeTunnelId === prof.id
-            ? getStateColor(this.store.telemetry.state)
-            : $r('app.color.status_idle')
-        )
-
-      Column({ space: 3 }) {
-        Row({ space: 6 }) {
-          Text(prof.name)
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (prof.hasPresharedKey) {
-            Text('PSK')
-              .fontSize(10)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.brand'))
-              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-              .borderRadius(4)
-              .backgroundColor($r('app.color.brand_soft'))
-          }
-        }
-        Text(`${prof.endpoint || '无 Endpoint'} · ${prof.addresses.join(', ')}`)
-          .fontSize(13)
-          .fontColor($r('app.color.text_secondary'))
-          .fontFeature("'tnum' 1")
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      Button() {
-        SymbolGlyph($r('sys.symbol.power'))
-          .fontSize(16)
-          .fontColor([
-            this.store.telemetry.activeTunnelId === prof.id && this.store.telemetry.state === TunnelState.CONNECTED
-              ? $r('app.color.icon_fg_on_brand')
-              : $r('app.color.text_secondary')
-          ])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-      }
-      .type(ButtonType.Circle)
-      .width(34)
-      .height(34)
-      .backgroundColor(
-        this.store.telemetry.activeTunnelId === prof.id && this.store.telemetry.state === TunnelState.CONNECTED
-          ? $r('app.color.brand')
-          : $r('app.color.surface_subtle')
-      )
-      .accessibilityText('切换连接')
-      .onClick(() => { this.handleToggle(prof.id); })
-    }
-    .width('100%')
-    .padding({ left: 16, right: 14, top: 14, bottom: 14 })
-    .borderRadius(18)
-    .backgroundColor($r('app.color.surface_card'))
-    .onClick(() => {
-      appController.selectProfile(prof.id);
-      this.detailProfileId = prof.id;
-      this.showDetailSheet = true;
-    })
-  }
-
   build() {
     Column() {
       // Top header bar
@@ -677,7 +653,19 @@ struct Index {
         Repeat<TunnelProfileVM>(this.store.profiles)
           .each((ri: RepeatItem<TunnelProfileVM>) => {
             ListItem() {
-              this.profileRow(ri.item)
+              ProfileRowCard({
+                profile: ri.item,
+                activeTunnelId: this.store.telemetry.activeTunnelId,
+                activeState: this.store.telemetry.state,
+                onSelect: (id: string) => {
+                  appController.selectProfile(id);
+                  this.detailProfileId = id;
+                  this.showDetailSheet = true;
+                },
+                onToggle: (id: string) => {
+                  this.handleToggle(id);
+                },
+              })
             }
           })
           .key((item: TunnelProfileVM) => item.id)

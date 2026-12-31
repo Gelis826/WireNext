@@ -3,9 +3,11 @@
 #include <hilog/log.h>
 #include <napi/native_api.h>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -293,6 +295,75 @@ napi_value StopTunnel(napi_env env, napi_callback_info info) {
     });
 }
 
+bool ReadBytesArg(napi_env env, napi_value val, std::vector<uint8_t>& out) {
+    bool isArrayBuffer = false;
+    if (napi_is_arraybuffer(env, val, &isArrayBuffer) == napi_ok && isArrayBuffer) {
+        void* data = nullptr;
+        size_t len = 0;
+        if (napi_get_arraybuffer_info(env, val, &data, &len) != napi_ok || data == nullptr) {
+            return false;
+        }
+        out.resize(len);
+        if (len > 0) {
+            std::memcpy(out.data(), data, len);
+        }
+        return true;
+    }
+    bool isTypedArray = false;
+    if (napi_is_typedarray(env, val, &isTypedArray) == napi_ok && isTypedArray) {
+        napi_typedarray_type type;
+        size_t len = 0;
+        void* data = nullptr;
+        napi_value buf = nullptr;
+        size_t offset = 0;
+        if (napi_get_typedarray_info(env, val, &type, &len, &data, &buf, &offset) != napi_ok || data == nullptr) {
+            return false;
+        }
+        out.resize(len);
+        if (len > 0) {
+            std::memcpy(out.data(), data, len);
+        }
+        return true;
+    }
+    return false;
+}
+
+napi_value DecodeQrImage(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::vector<uint8_t> bytes;
+    if (argc < 1 || !ReadBytesArg(env, args[0], bytes) || bytes.empty()) {
+        return RunAsyncString(env, "wg_qr_img_err", []() {
+            return std::string("{\"ok\":false,\"text\":\"\",\"error\":\"图片数据为空\"}");
+        });
+    }
+    return RunAsyncString(env, "wg_decode_qr_image", [bytes = std::move(bytes)]() {
+        return wglink::TakeOwnedString(wg_decode_qr_image(bytes.data(), bytes.size()));
+    });
+}
+
+napi_value DecodeQrRgba(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::vector<uint8_t> bytes;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    if (argc < 3 ||
+        !ReadBytesArg(env, args[0], bytes) ||
+        napi_get_value_uint32(env, args[1], &width) != napi_ok ||
+        napi_get_value_uint32(env, args[2], &height) != napi_ok ||
+        bytes.empty()) {
+        return RunAsyncString(env, "wg_qr_rgba_err", []() {
+            return std::string("{\"ok\":false,\"text\":\"\",\"error\":\"像素参数无效\"}");
+        });
+    }
+    return RunAsyncString(env, "wg_decode_qr_rgba", [bytes = std::move(bytes), width, height]() {
+        return wglink::TakeOwnedString(wg_decode_qr_rgba(bytes.data(), bytes.size(), width, height));
+    });
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -312,6 +383,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"triggerHandshake", nullptr, TriggerHandshake, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStats", nullptr, GetStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopTunnel", nullptr, StopTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"decodeQrImage", nullptr, DecodeQrImage, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"decodeQrRgba", nullptr, DecodeQrRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

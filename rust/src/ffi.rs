@@ -397,3 +397,70 @@ pub extern "C" fn wg_stop_tunnel(handle: u64) -> c_int {
     })
     .unwrap_or(-1)
 }
+
+/// Offline QR code decoder from raw PNG/JPEG bytes.
+/// Returns JSON `{ ok, text, error }`. Never logs decoded content (may contain secrets).
+#[no_mangle]
+pub unsafe extern "C" fn wg_decode_qr_image(ptr: *const u8, len: usize) -> *mut c_char {
+    #[derive(Serialize)]
+    struct Resp {
+        ok: bool,
+        text: String,
+        error: String,
+    }
+    catch_unwind(|| {
+        if ptr.is_null() || len == 0 {
+            return err_json("图片数据为空");
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        match crate::qr::decode_qr_from_image_bytes(slice) {
+            Ok(text) => to_c_json(&Resp {
+                ok: true,
+                text,
+                error: String::new(),
+            }),
+            Err(e) => to_c_json(&Resp {
+                ok: false,
+                text: String::new(),
+                error: e,
+            }),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in decode_qr_image"))
+}
+
+/// Offline QR code decoder from raw RGBA8888 pixels.
+/// Returns JSON `{ ok, text, error }`. Never logs decoded content (may contain secrets).
+#[no_mangle]
+pub unsafe extern "C" fn wg_decode_qr_rgba(
+    ptr: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+) -> *mut c_char {
+    #[derive(Serialize)]
+    struct Resp {
+        ok: bool,
+        text: String,
+        error: String,
+    }
+    catch_unwind(|| {
+        if ptr.is_null() || len == 0 {
+            return err_json("像素数据为空");
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        match crate::qr::decode_qr_from_rgba(slice, width, height) {
+            Ok(text) => to_c_json(&Resp {
+                ok: true,
+                text,
+                error: String::new(),
+            }),
+            Err(e) => to_c_json(&Resp {
+                ok: false,
+                text: String::new(),
+                error: e,
+            }),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in decode_qr_rgba"))
+}

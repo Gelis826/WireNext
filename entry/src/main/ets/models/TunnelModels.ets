@@ -56,6 +56,12 @@ export interface BasicNativeResponse {
   error: string;
 }
 
+export interface DecodeQrResponse {
+  ok: boolean;
+  text: string;
+  error: string;
+}
+
 export interface ResolvedEndpoint {
   peerIndex: number;
   ip: string;

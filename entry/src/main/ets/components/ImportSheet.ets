@@ -1,6 +1,7 @@
 @ComponentV2
 export struct ImportSheetContent {
   @Event onPickFile: () => void = () => {};
+  @Event onPickQrImage: () => void = () => {};
   @Event onScanQr: () => void = () => {};
   @Event onCreateManual: () => void = () => {};
 
@@ -66,8 +67,20 @@ export struct ImportSheetContent {
           $r('app.color.brand_soft'),
           $r('app.color.brand'),
           '从文件导入',
-          '选择 .conf 配置文件',
+          '选择 .conf 或二维码图片',
           () => this.onPickFile()
+        )
+        Divider()
+          .color($r('app.color.divider'))
+          .strokeWidth(0.5)
+          .margin({ left: 72, right: 16 })
+        this.actionRow(
+          $r('sys.symbol.picture'),
+          $r('app.color.brand_soft'),
+          $r('app.color.brand'),
+          '从图片识别二维码',
+          '从相册选择二维码图片',
+          () => this.onPickQrImage()
         )
         Divider()
           .color($r('app.color.divider'))

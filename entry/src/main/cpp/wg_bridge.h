@@ -22,6 +22,8 @@ int32_t wg_abort_network_update(uint64_t handle);
 int32_t wg_trigger_handshake(uint64_t handle);
 char* wg_get_stats(uint64_t handle);
 int32_t wg_stop_tunnel(uint64_t handle);
+char* wg_decode_qr_image(const uint8_t* ptr, size_t len);
+char* wg_decode_qr_rgba(const uint8_t* ptr, size_t len, uint32_t width, uint32_t height);
 }
 
 namespace wglink {
