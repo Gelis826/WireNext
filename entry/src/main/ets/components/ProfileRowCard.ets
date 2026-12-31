@@ -117,7 +117,18 @@ export struct ProfileRowCard {
           .alignItems(HorizontalAlign.Start)
         }
         .layoutWeight(1)
+        .padding({ left: 16, right: 6, top: 13, bottom: 13 })
         .alignItems(VerticalAlign.Center)
+        .stateStyles({
+          normal: {
+            .backgroundColor(Color.Transparent)
+          },
+          pressed: {
+            .backgroundColor($r('app.color.surface_subtle'))
+          },
+        })
+        .hoverEffect(HoverEffect.Highlight)
+        .onClick(() => { this.onSelect(this.profile.id); })
 
         Row({ space: 4 }) {
           if (this.isThisConnected) {
@@ -133,36 +144,25 @@ export struct ProfileRowCard {
           }
 
           Button() {
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(15)
+            SymbolGlyph($r('sys.symbol.info_circle'))
+              .fontSize(17)
               .fontColor([$r('app.color.text_secondary')])
-              .opacity(0.65)
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
           .type(ButtonType.Circle)
-          .width(28)
-          .height(28)
-          .backgroundColor(Color.Transparent)
+          .width(36)
+          .height(36)
+          .responseRegion({ x: -2, y: -2, width: 40, height: 40 })
+          .backgroundColor($r('app.color.nav_btn_bg'))
           .accessibilityText('隧道详情')
           .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.onOpenDetail(this.profile.id); })
         }
-        .margin({ left: 8 })
+        .padding({ left: 4, right: 12 })
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: 16, right: 12, top: 13, bottom: 13 })
       .alignItems(VerticalAlign.Center)
-      .stateStyles({
-        normal: {
-          .backgroundColor(Color.Transparent)
-        },
-        pressed: {
-          .backgroundColor($r('app.color.surface_subtle'))
-        },
-      })
-      .hoverEffect(HoverEffect.Highlight)
-      .onClick(() => { this.onSelect(this.profile.id); })
     }
     .width('100%')
   }

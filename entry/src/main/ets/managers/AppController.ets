@@ -235,6 +235,9 @@ export class AppController {
     if (!this.vpnClient) {
       return;
     }
+    if (!tryReconnect && this.store.actionBusy) {
+      return;
+    }
     const snap = await this.vpnClient.getStats(tryReconnect);
     if (!snap) {
       return;
@@ -310,6 +313,23 @@ export class AppController {
     return this.store.profiles.find((p) => p.id === id);
   }
 
+  private isLiveState(state: number): boolean {
+    return (
+      state === TunnelState.CONNECTED ||
+      state === TunnelState.CONNECTING ||
+      state === TunnelState.PREPARING ||
+      state === TunnelState.RECONNECTING
+    );
+  }
+
+  getActiveLiveTunnel(): TunnelProfileVM | undefined {
+    const activeId = this.store.telemetry.activeTunnelId;
+    if (!activeId || !this.isLiveState(this.store.telemetry.state)) {
+      return undefined;
+    }
+    return this.getProfileById(activeId);
+  }
+
   async selectProfile(id: string): Promise<void> {
     this.store.selectedId = id;
     const isTunnelLive =
@@ -322,6 +342,84 @@ export class AppController {
     this.pushFormSnapshot(true);
   }
 
+  private async connectLocked(id: string, prof?: TunnelProfileVM): Promise<string> {
+    if (!this.vpnClient || !this.repo) {
+      return '服务尚未初始化';
+    }
+    this.store.selectedId = id;
+    hilog.info(DOMAIN, TAG, 'connectLocked connecting id=%{public}s', id);
+    diagLogs.add('I', TAG, `Connecting tunnel "${prof?.name ?? id}"`);
+    await this.repo.setActiveTunnelId(id, false);
+    this.store.telemetry.activeTunnelId = id;
+    this.store.telemetry.state = TunnelState.PREPARING;
+    this.store.telemetry.errorMessage = '';
+    this.pushFormSnapshot(true);
+
+    const res = await this.vpnClient.startTunnel(id);
+    hilog.info(DOMAIN, TAG, 'vpnClient.startTunnel returned ok=%{public}s err=%{public}s', String(res.ok), res.error);
+    if (!res.ok) {
+      this.store.telemetry.state = TunnelState.FAILED;
+      this.store.telemetry.errorMessage = res.error;
+      diagLogs.add('E', TAG, `Connect failed: ${res.error}`);
+      this.pushFormSnapshot(true);
+      return res.error;
+    }
+    await this.repo.setRunningHint(true);
+    // Sync first so we publish only ONE initial notification using the actual tunnel state
+    await this.syncFromExtension(true);
+    const curState = this.store.telemetry.state;
+    const initNotifState =
+      curState === TunnelState.CONNECTED ||
+      curState === TunnelState.RECONNECTING ||
+      curState === TunnelState.CONNECTING
+        ? curState
+        : TunnelState.CONNECTED;
+    await this.keepAlive?.start({
+      tunnelName: prof?.name ?? 'WireGuard',
+      state: initNotifState,
+    });
+    this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
+    this.pushFormSnapshot(true);
+    return '';
+  }
+
+  async switchAndConnectTunnel(targetId: string): Promise<string> {
+    if (!this.vpnClient || !this.repo) {
+      return '服务尚未初始化';
+    }
+    if (this.store.actionBusy) {
+      return '';
+    }
+    const targetProf = this.getProfileById(targetId);
+    const oldId = this.store.telemetry.activeTunnelId;
+    const oldProf = oldId ? this.getProfileById(oldId) : undefined;
+    const shouldDisconnectOld =
+      oldId.length > 0 && oldId !== targetId && this.isLiveState(this.store.telemetry.state);
+
+    this.store.actionBusy = true;
+    try {
+      if (shouldDisconnectOld) {
+        diagLogs.add('I', TAG, `Switching tunnel "${oldProf?.name ?? oldId}" -> "${targetProf?.name ?? targetId}"`);
+        await this.vpnClient.stopTunnel();
+        await this.repo.setRunningHint(false);
+        await this.keepAlive?.stop();
+        this.store.keepAliveRunning = false;
+        this.store.telemetry.resetToIdle();
+        this.pushFormSnapshot(true);
+      }
+      return await this.connectLocked(targetId, targetProf);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      this.store.telemetry.state = TunnelState.FAILED;
+      this.store.telemetry.errorMessage = msg;
+      diagLogs.add('E', TAG, `Switch connect exception: ${msg}`);
+      this.pushFormSnapshot(true);
+      return msg;
+    } finally {
+      this.store.actionBusy = false;
+    }
+  }
+
   async toggleTunnel(id: string): Promise<string> {
     if (!this.vpnClient || !this.repo) {
       return '服务尚未初始化';
@@ -332,10 +430,11 @@ export class AppController {
     const prof = this.getProfileById(id);
     const isThisActive =
       this.store.telemetry.activeTunnelId === id &&
-      (this.store.telemetry.state === TunnelState.CONNECTED ||
-        this.store.telemetry.state === TunnelState.CONNECTING ||
-        this.store.telemetry.state === TunnelState.PREPARING ||
-        this.store.telemetry.state === TunnelState.RECONNECTING);
+      this.isLiveState(this.store.telemetry.state);
+    const hasOtherActive =
+      this.store.telemetry.activeTunnelId.length > 0 &&
+      this.store.telemetry.activeTunnelId !== id &&
+      this.isLiveState(this.store.telemetry.state);
 
     this.store.actionBusy = true;
     try {
@@ -349,41 +448,16 @@ export class AppController {
         this.pushFormSnapshot(true);
         return res.ok ? '' : res.error;
       } else {
-        this.store.selectedId = id;
-        hilog.info(DOMAIN, TAG, 'toggleTunnel connecting id=%{public}s', id);
-        diagLogs.add('I', TAG, `Connecting tunnel "${prof?.name ?? id}"`);
-        await this.repo.setActiveTunnelId(id, false);
-        this.store.telemetry.activeTunnelId = id;
-        this.store.telemetry.state = TunnelState.PREPARING;
-        this.store.telemetry.errorMessage = '';
-        this.pushFormSnapshot(true);
-
-        const res = await this.vpnClient.startTunnel(id);
-        hilog.info(DOMAIN, TAG, 'vpnClient.startTunnel returned ok=%{public}s err=%{public}s', String(res.ok), res.error);
-        if (!res.ok) {
-          this.store.telemetry.state = TunnelState.FAILED;
-          this.store.telemetry.errorMessage = res.error;
-          diagLogs.add('E', TAG, `Connect failed: ${res.error}`);
-          this.pushFormSnapshot(true);
-          return res.error;
+        if (hasOtherActive) {
+          const oldProf = this.getProfileById(this.store.telemetry.activeTunnelId);
+          diagLogs.add('I', TAG, `Stopping previous tunnel "${oldProf?.name ?? this.store.telemetry.activeTunnelId}" before connecting "${prof?.name ?? id}"`);
+          await this.vpnClient.stopTunnel();
+          await this.repo.setRunningHint(false);
+          await this.keepAlive?.stop();
+          this.store.keepAliveRunning = false;
+          this.store.telemetry.resetToIdle();
         }
-        await this.repo.setRunningHint(true);
-        // Sync first so we publish only ONE initial notification using the actual tunnel state
-        await this.syncFromExtension(true);
-        const curState = this.store.telemetry.state;
-        const initNotifState =
-          curState === TunnelState.CONNECTED ||
-          curState === TunnelState.RECONNECTING ||
-          curState === TunnelState.CONNECTING
-            ? curState
-            : TunnelState.CONNECTED;
-        await this.keepAlive?.start({
-          tunnelName: prof?.name ?? 'WireGuard',
-          state: initNotifState,
-        });
-        this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
-        this.pushFormSnapshot(true);
-        return '';
+        return await this.connectLocked(id, prof);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : JSON.stringify(err);

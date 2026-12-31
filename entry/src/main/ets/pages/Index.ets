@@ -167,7 +167,59 @@ struct Index {
     }, 90);
   }
 
+  private confirmSwitchTunnel(
+    activeTunnel: TunnelProfileVM,
+    target: TunnelProfileVM,
+    closeDetail: boolean
+  ): void {
+    this.getUIContext().showAlertDialog({
+      title: '切换隧道',
+      message: `当前已连接「${activeTunnel.name}」，是否断开并重新连接到「${target.name}」？`,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '断开并切换',
+        fontColor: $r('app.color.brand'),
+        action: async () => {
+          if (closeDetail && !this.store.isWideSplit) {
+            this.showDetailSheet = false;
+          }
+          this.detailProfileId = target.id;
+          this.animatePowerPress();
+          const err = await appController.switchAndConnectTunnel(target.id);
+          if (err) {
+            this.toast(err);
+          }
+        },
+      },
+    });
+  }
+
+  private handleSelectRow(id: string): void {
+    if (this.store.actionBusy) {
+      return;
+    }
+    const activeTunnel = appController.getActiveLiveTunnel();
+    const target = appController.getProfileById(id);
+    if (activeTunnel && target && activeTunnel.id !== id) {
+      this.confirmSwitchTunnel(activeTunnel, target, false);
+      return;
+    }
+    appController.selectProfile(id);
+    this.detailProfileId = id;
+  }
+
   private async handleToggle(id: string): Promise<void> {
+    if (this.store.actionBusy) {
+      return;
+    }
+    const activeTunnel = appController.getActiveLiveTunnel();
+    const target = appController.getProfileById(id);
+    if (activeTunnel && target && activeTunnel.id !== id) {
+      this.confirmSwitchTunnel(activeTunnel, target, this.showDetailSheet);
+      return;
+    }
     this.animatePowerPress();
     const err = await appController.toggleTunnel(id);
     if (err) {
@@ -443,6 +495,9 @@ struct Index {
         fontColor: $r('app.color.status_failed'),
         action: async () => {
           await appController.deleteProfile(id);
+          if (this.detailProfileId === id) {
+            this.detailProfileId = '';
+          }
           this.showDetailSheet = false;
           this.toast('已删除');
         },
@@ -739,11 +794,9 @@ struct Index {
                   activeState: this.store.telemetry.state,
                   showTopDivider: ri.index > 0,
                   onSelect: (id: string) => {
-                    appController.selectProfile(id);
-                    this.detailProfileId = id;
+                    this.handleSelectRow(id);
                   },
                   onOpenDetail: (id: string) => {
-                    appController.selectProfile(id);
                     this.detailProfileId = id;
                     if (!this.store.isWideSplit) {
                       this.bindKnockShareForProfile(id);
