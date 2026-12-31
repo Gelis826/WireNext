@@ -11,9 +11,17 @@ import {
 import { buildConfFromDraft, extractDraftFromConf, ProfileRepository } from '../storage/ProfileRepository';
 import { VpnClient } from './VpnClient';
 import { NotificationKeepAlive } from './NotificationKeepAlive';
+import { FormSyncHelper } from '../formability/FormSyncHelper';
+import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'AppCtrl';
+
+export interface ExternalAction {
+  action: string;
+  payload: string;
+  seq: number;
+}
 
 @ObservedV2
 export class AppStore {
@@ -23,9 +31,12 @@ export class AppStore {
   @Trace actionBusy: boolean = false;
   @Trace isDarkMode: boolean = false;
   @Trace breakPoint: string = 'sm';
+  @Trace isWideSplit: boolean = false;
   @Trace topInsetVp: number = 0;
   @Trace bottomInsetVp: number = 0;
   @Trace lastCrashed: boolean = false;
+  @Trace keepAliveRunning: boolean = false;
+  @Trace externalActionSeq: number = 0;
   readonly telemetry: LiveTelemetryVM = new LiveTelemetryVM();
 }
 
@@ -38,6 +49,14 @@ export class AppController {
   private pollTimer: number = -1;
   private foreground: boolean = false;
   private lastNotifUpdateMs: number = 0;
+  private lastFormUpdateMs: number = 0;
+  private pendingExternalAction: ExternalAction | null = null;
+  private externalSeqCounter: number = 0;
+  private externalActionListener: (() => void) | null = null;
+
+  setExternalActionListener(cb: (() => void) | null): void {
+    this.externalActionListener = cb;
+  }
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
@@ -48,7 +67,27 @@ export class AppController {
 
     this.vpnClient.setOnDisconnect(() => {
       hilog.warn(DOMAIN, TAG, 'VPN RPC disconnected; will auto-reconnect on foreground');
+      diagLogs.add('W', TAG, 'VPN RPC disconnected');
     });
+  }
+
+  queueExternalAction(action: string, payload: string = ''): void {
+    this.externalSeqCounter += 1;
+    this.pendingExternalAction = {
+      action: action,
+      payload: payload,
+      seq: this.externalSeqCounter,
+    };
+    this.store.externalActionSeq = this.externalSeqCounter;
+    if (this.externalActionListener) {
+      this.externalActionListener();
+    }
+  }
+
+  consumeExternalAction(): ExternalAction | null {
+    const item = this.pendingExternalAction;
+    this.pendingExternalAction = null;
+    return item;
   }
 
   async bootstrap(): Promise<void> {
@@ -59,9 +98,12 @@ export class AppController {
     try {
       // Phase 0 smoke check: verify BoringTun Tunn create/destroy x10 on device
       wg.selftestTunn(10).then((rc: number) => {
-        hilog.info(DOMAIN, TAG, 'wg.selftestTunn(10) rc=%{public}d ver=%{public}s', rc, wg.getVersion());
+        const ver = wg.getVersion();
+        hilog.info(DOMAIN, TAG, 'wg.selftestTunn(10) rc=%{public}d ver=%{public}s', rc, ver);
+        diagLogs.add('I', TAG, `Core ready (${ver}), selftest rc=${rc}`);
       }).catch((e: Error) => {
         hilog.error(DOMAIN, TAG, 'wg.selftestTunn failed: %{public}s', e.message);
+        diagLogs.add('E', TAG, `Core selftest failed: ${e.message}`);
       });
       const list = await this.repo.list();
       this.store.profiles = list.map((m: StoredProfileMeta) => TunnelProfileVM.fromMeta(m));
@@ -76,8 +118,12 @@ export class AppController {
       if (shouldReconnect) {
         await this.syncFromExtension(true);
       }
+      this.pushFormSnapshot(true);
     } finally {
       this.store.loading = false;
+      if (this.pendingExternalAction && this.externalActionListener) {
+        this.externalActionListener();
+      }
     }
   }
 
@@ -120,6 +166,36 @@ export class AppController {
     }
   }
 
+  private pushFormSnapshot(force: boolean = false): void {
+    if (!this.context) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - this.lastFormUpdateMs < 5000) {
+      return;
+    }
+    this.lastFormUpdateMs = now;
+    const targetId =
+      this.store.telemetry.activeTunnelId && this.store.telemetry.state !== TunnelState.DISCONNECTED
+        ? this.store.telemetry.activeTunnelId
+        : this.store.selectedId;
+    const prof = this.getProfileById(targetId) ?? this.store.profiles[0];
+    const effectiveState =
+      prof && this.store.telemetry.activeTunnelId === prof.id
+        ? this.store.telemetry.state
+        : TunnelState.DISCONNECTED;
+    FormSyncHelper.publishState(
+      this.context,
+      prof?.id ?? '',
+      prof?.name ?? '未选择隧道',
+      effectiveState,
+      prof?.endpoint ?? '',
+      prof?.addresses.join(', ') ?? '',
+      effectiveState === TunnelState.CONNECTED ? this.store.telemetry.rxRateBps : 0,
+      effectiveState === TunnelState.CONNECTED ? this.store.telemetry.txRateBps : 0
+    ).catch(() => {});
+  }
+
   async syncFromExtension(tryReconnect: boolean): Promise<void> {
     if (!this.vpnClient) {
       return;
@@ -128,13 +204,28 @@ export class AppController {
     if (!snap) {
       return;
     }
+    const prevState = this.store.telemetry.state;
     this.store.telemetry.applySnapshot(snap);
-    if (snap.activeTunnelId) {
-      this.store.selectedId = snap.activeTunnelId;
+    const snapLive =
+      snap.state === TunnelState.PREPARING ||
+      snap.state === TunnelState.CONNECTING ||
+      snap.state === TunnelState.CONNECTED ||
+      snap.state === TunnelState.RECONNECTING;
+    if (snap.activeTunnelId && (!this.store.selectedId || (tryReconnect && snapLive))) {
+      if (this.store.profiles.some((p) => p.id === snap.activeTunnelId)) {
+        this.store.selectedId = snap.activeTunnelId;
+      }
+    }
+    if (prevState !== snap.state) {
+      diagLogs.add('I', TAG, `Tunnel state ${prevState} -> ${snap.state}`);
+      this.pushFormSnapshot(true);
+    } else if (snap.state === TunnelState.CONNECTED) {
+      this.pushFormSnapshot(false);
     }
 
     // Keep DATA_TRANSFER continuous task notification fresh (~every 30s) when connected
     if (snap.state === TunnelState.CONNECTED && this.keepAlive) {
+      this.store.keepAliveRunning = this.keepAlive.isRunning();
       const now = Date.now();
       if (now - this.lastNotifUpdateMs > 30000) {
         this.lastNotifUpdateMs = now;
@@ -147,6 +238,7 @@ export class AppController {
     ) {
       this.repo?.setRunningHint(false);
       this.keepAlive.stop();
+      this.store.keepAliveRunning = false;
     }
   }
 
@@ -156,7 +248,14 @@ export class AppController {
 
   async selectProfile(id: string): Promise<void> {
     this.store.selectedId = id;
-    await this.repo?.setActiveTunnelId(id);
+    const isTunnelLive =
+      this.store.telemetry.activeTunnelId.length > 0 &&
+      this.store.telemetry.state !== TunnelState.DISCONNECTED &&
+      this.store.telemetry.state !== TunnelState.FAILED;
+    if (!isTunnelLive) {
+      await this.repo?.setActiveTunnelId(id);
+    }
+    this.pushFormSnapshot(true);
   }
 
   async toggleTunnel(id: string): Promise<string> {
@@ -166,6 +265,7 @@ export class AppController {
     if (this.store.actionBusy) {
       return '';
     }
+    const prof = this.getProfileById(id);
     const isThisActive =
       this.store.telemetry.activeTunnelId === id &&
       (this.store.telemetry.state === TunnelState.CONNECTED ||
@@ -176,38 +276,47 @@ export class AppController {
     this.store.actionBusy = true;
     try {
       if (isThisActive) {
+        diagLogs.add('I', TAG, `Disconnecting tunnel "${prof?.name ?? id}"`);
         const res = await this.vpnClient.stopTunnel();
         await this.repo.setRunningHint(false);
         await this.keepAlive?.stop();
+        this.store.keepAliveRunning = false;
         this.store.telemetry.resetToIdle();
+        this.pushFormSnapshot(true);
         return res.ok ? '' : res.error;
       } else {
         this.store.selectedId = id;
         hilog.info(DOMAIN, TAG, 'toggleTunnel connecting id=%{public}s', id);
+        diagLogs.add('I', TAG, `Connecting tunnel "${prof?.name ?? id}"`);
         await this.repo.setActiveTunnelId(id, false);
-        hilog.info(DOMAIN, TAG, 'setActiveTunnelId done, calling vpnClient.startTunnel');
         this.store.telemetry.activeTunnelId = id;
         this.store.telemetry.state = TunnelState.PREPARING;
         this.store.telemetry.errorMessage = '';
+        this.pushFormSnapshot(true);
 
         const res = await this.vpnClient.startTunnel(id);
         hilog.info(DOMAIN, TAG, 'vpnClient.startTunnel returned ok=%{public}s err=%{public}s', String(res.ok), res.error);
         if (!res.ok) {
           this.store.telemetry.state = TunnelState.FAILED;
           this.store.telemetry.errorMessage = res.error;
+          diagLogs.add('E', TAG, `Connect failed: ${res.error}`);
+          this.pushFormSnapshot(true);
           return res.error;
         }
         await this.repo.setRunningHint(true);
-        const prof = this.getProfileById(id);
         await this.keepAlive?.start(prof?.name ?? 'WireGuard');
+        this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
         this.lastNotifUpdateMs = Date.now();
         await this.syncFromExtension(true);
+        this.pushFormSnapshot(true);
         return '';
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : JSON.stringify(err);
       this.store.telemetry.state = TunnelState.FAILED;
       this.store.telemetry.errorMessage = msg;
+      diagLogs.add('E', TAG, `Connect exception: ${msg}`);
+      this.pushFormSnapshot(true);
       return msg;
     } finally {
       this.store.actionBusy = false;
@@ -218,6 +327,7 @@ export class AppController {
     if (!this.vpnClient) {
       return '服务未就绪';
     }
+    diagLogs.add('I', TAG, 'Manual reconnect requested');
     const res = await this.vpnClient.triggerReconnect();
     await this.syncFromExtension(true);
     return res.ok ? '' : res.error;
@@ -234,6 +344,8 @@ export class AppController {
       this.store.selectedId = vm.id;
       await this.repo.setActiveTunnelId(vm.id);
     }
+    diagLogs.add('I', TAG, `Imported profile "${meta.name}" (peers=${meta.peerCount}, psk=${meta.hasPresharedKey})`);
+    this.pushFormSnapshot(true);
     return vm;
   }
 
@@ -257,6 +369,8 @@ export class AppController {
         existing.hasPresharedKey = meta.hasPresharedKey;
         existing.persistentKeepalive = meta.persistentKeepalive ?? 0;
         existing.updatedAt = meta.updatedAt;
+        this.pushFormSnapshot(true);
+        diagLogs.add('I', TAG, `Updated profile "${meta.name}"`);
         return existing;
       }
       return TunnelProfileVM.fromMeta(meta);
@@ -285,16 +399,29 @@ export class AppController {
     if (!this.repo) {
       return;
     }
-    if (this.store.telemetry.activeTunnelId === id && this.store.telemetry.state !== TunnelState.DISCONNECTED) {
-      await this.vpnClient?.stopTunnel();
-      await this.keepAlive?.stop();
+    const prof = this.getProfileById(id);
+    if (this.store.telemetry.activeTunnelId === id) {
+      if (
+        this.store.telemetry.state !== TunnelState.DISCONNECTED &&
+        this.store.telemetry.state !== TunnelState.FAILED
+      ) {
+        await this.vpnClient?.stopTunnel();
+        await this.keepAlive?.stop();
+        this.store.keepAliveRunning = false;
+      }
       this.store.telemetry.resetToIdle();
     }
     await this.repo.deleteProfile(id);
     this.store.profiles = this.store.profiles.filter((p) => p.id !== id);
     if (this.store.selectedId === id) {
-      this.store.selectedId = this.store.profiles.length > 0 ? this.store.profiles[0].id : '';
+      const nextId = this.store.profiles.length > 0 ? this.store.profiles[0].id : '';
+      this.store.selectedId = nextId;
+      if (nextId) {
+        await this.repo.setActiveTunnelId(nextId, false);
+      }
     }
+    diagLogs.add('I', TAG, `Deleted profile "${prof?.name ?? id}"`);
+    this.pushFormSnapshot(true);
   }
 }
 

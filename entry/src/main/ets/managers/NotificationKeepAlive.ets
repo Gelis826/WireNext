@@ -31,6 +31,10 @@ export class NotificationKeepAlive {
     this.context = context;
   }
 
+  isRunning(): boolean {
+    return this.continuousRunning;
+  }
+
   private async buildWantAgent(): Promise<WantAgent> {
     const info: wantAgent.WantAgentInfo = {
       wants: [{

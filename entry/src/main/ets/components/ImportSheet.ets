@@ -3,6 +3,7 @@ export struct ImportSheetContent {
   @Event onPickFile: () => void = () => {};
   @Event onPickQrImage: () => void = () => {};
   @Event onScanQr: () => void = () => {};
+  @Event onPasteConfig: () => void = () => {};
   @Event onCreateManual: () => void = () => {};
 
   @Builder
@@ -48,6 +49,7 @@ export struct ImportSheetContent {
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+    .hoverEffect(HoverEffect.Highlight)
     .stateStyles({
       pressed: {
         .backgroundColor($r('app.color.surface_pressed'))
@@ -61,6 +63,56 @@ export struct ImportSheetContent {
 
   build() {
     Column({ space: 12 }) {
+      // Zero-permission system PasteButton bar (unoccluded, full opacity, alpha=0xFF)
+      Row({ space: 12 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.doc_text'))
+            .fontSize(20)
+            .fontColor([$r('app.color.brand')])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        }
+        .width(42)
+        .height(42)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.brand_soft'))
+        .justifyContent(FlexAlign.Center)
+
+        Column({ space: 2 }) {
+          Text('粘贴配置')
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+          Text('一键读取剪贴板 .conf 内容')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        PasteButton({
+          icon: PasteIconStyle.LINES,
+          text: PasteDescription.PASTE,
+          buttonType: ButtonType.Capsule,
+        })
+          .height(36)
+          .padding({ left: 14, right: 14 })
+          .fontSize(13)
+          .fontColor('#FFFFFF')
+          .iconColor('#FFFFFF')
+          .backgroundColor($r('app.color.brand'))
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+            if (result === PasteButtonOnClickResult.SUCCESS) {
+              this.onPasteConfig();
+            }
+          })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+      .borderRadius(20)
+      .backgroundColor($r('app.color.surface_sheet_card'))
+
       Column() {
         this.actionRow(
           $r('sys.symbol.doc_text'),

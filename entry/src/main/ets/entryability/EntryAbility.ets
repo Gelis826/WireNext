@@ -1,7 +1,9 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hiAppEvent, hilog } from '@kit.PerformanceAnalysisKit';
 import { appController } from '../managers/AppController';
+import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'EntryAbility';
@@ -9,13 +11,16 @@ const TAG: string = 'EntryAbility';
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
 
-  onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
+    diagLogs.add('I', TAG, 'EntryAbility onCreate');
     appController.init(this.context);
 
     // Sync initial color mode flag
     const cm = this.context.config.colorMode;
     appController.store.isDarkMode = cm === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+
+    this.captureIncomingWant(want);
 
     // Crash/kill watcher absorbed from tljk/FlClash-ohos
     try {
@@ -32,6 +37,7 @@ export default class EntryAbility extends UIAbility {
               if (reason === 'JsError' || reason === 'CppCrash') {
                 appController.store.lastCrashed = true;
                 hilog.warn(DOMAIN, TAG, 'Previous run terminated by %{public}s', reason);
+                diagLogs.add('W', TAG, `Previous run terminated by ${reason}`);
               }
             }
           }
@@ -39,6 +45,33 @@ export default class EntryAbility extends UIAbility {
       });
     } catch (err) {
       hilog.debug(DOMAIN, TAG, 'hiAppEvent watcher skipped: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    hilog.info(DOMAIN, TAG, 'EntryAbility onNewWant');
+    this.captureIncomingWant(want);
+  }
+
+  private captureIncomingWant(want: Want | undefined): void {
+    if (!want) {
+      return;
+    }
+    const params = want.parameters;
+    if (params) {
+      const actionVal = params['shortcutAction'];
+      const tunnelIdVal = params['tunnelId'];
+      if (typeof actionVal === 'string' && actionVal.length > 0 && actionVal !== 'open_home') {
+        const tid = typeof tunnelIdVal === 'string' ? tunnelIdVal : '';
+        diagLogs.add('I', TAG, `Incoming shortcut action=${actionVal}`);
+        appController.queueExternalAction(actionVal, tid);
+        return;
+      }
+    }
+    const uri = want.uri;
+    if (typeof uri === 'string' && uri.length > 0) {
+      diagLogs.add('I', TAG, 'Incoming external file URI');
+      appController.queueExternalAction('open_conf_uri', uri);
     }
   }
 
@@ -88,7 +121,9 @@ export default class EntryAbility extends UIAbility {
   private updateBreakpoint(win: window.Window): void {
     try {
       const props = win.getWindowProperties();
-      const widthVp = win.getUIContext().px2vp(props.windowRect.width);
+      const uiCtx = win.getUIContext();
+      const widthVp = uiCtx.px2vp(props.windowRect.width);
+      const heightVp = uiCtx.px2vp(props.windowRect.height);
       if (widthVp <= 320) {
         appController.store.breakPoint = 'xs';
       } else if (widthVp < 600) {
@@ -98,6 +133,10 @@ export default class EntryAbility extends UIAbility {
       } else {
         appController.store.breakPoint = 'lg';
       }
+      // Guard against landscape phone trap: require tablet/2in1 OR tall enough viewport (>=500vp)
+      const devType = deviceInfo.deviceType;
+      const largeForm = devType === 'tablet' || devType === '2in1';
+      appController.store.isWideSplit = widthVp >= 600 && (largeForm || heightVp >= 500);
     } catch (_) {}
   }
 

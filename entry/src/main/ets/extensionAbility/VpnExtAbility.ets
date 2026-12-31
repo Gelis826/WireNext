@@ -24,6 +24,7 @@ const DOMAIN: number = 0x2026;
 const TAG: string = 'WgVpnExt';
 const DEFAULT_MTU: number = 1420;
 const NET_CHANGE_DEBOUNCE_MS: number = 1800;
+const NET_WATCH_STARTUP_GRACE_MS: number = 1500;
 
 interface ParsedNetAddr {
   ip: string;
@@ -110,6 +111,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private lastResolvedKey: string = '';
   private netConn: connection.NetConnection | null = null;
   private lastNetEventAt: number = 0;
+  private watchStartedAt: number = 0;
   private netBearers: Map<number, number[]> = new Map<number, number[]>();
   private lastError: string = '';
   private currentState: number = TunnelState.DISCONNECTED;
@@ -339,6 +341,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         }
         this.scheduleRecovery('netLost');
       });
+      this.watchStartedAt = Date.now();
+      this.lastNetEventAt = 0;
       nc.register((err: BusinessError) => {
         if (err) {
           hilog.warn(DOMAIN, TAG, 'netConnection register warn: %{public}s', err.message);
@@ -379,6 +383,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     const now = Date.now();
+    // Ignore the initial sticky netAvailable/capabilities snapshot fired right after register()
+    if (reason !== 'netLost' && this.watchStartedAt > 0 && now - this.watchStartedAt < NET_WATCH_STARTUP_GRACE_MS) {
+      hilog.debug(DOMAIN, TAG, 'Ignoring initial sticky network event (%{public}s)', reason);
+      return;
+    }
     if (now - this.lastNetEventAt < NET_CHANGE_DEBOUNCE_MS) {
       return;
     }

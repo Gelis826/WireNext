@@ -11,6 +11,38 @@
     {
       "name": "vpn_ext_desc",
       "value": "WgLink WireGuard Tunnel Service"
+    },
+    {
+      "name": "form_ext_desc",
+      "value": "WgLink 桌面状态卡片"
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "WgLink 快捷开关"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "显示当前隧道状态、速率并一键连接"
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "WgLink 隧道详情"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "显示隧道状态、对端地址、速率并一键连接"
+    },
+    {
+      "name": "shortcut_toggle_label",
+      "value": "连接 / 断开隧道"
+    },
+    {
+      "name": "shortcut_scan_label",
+      "value": "扫码导入"
+    },
+    {
+      "name": "shortcut_qr_image_label",
+      "value": "识别图片二维码"
     }
   ]
 }

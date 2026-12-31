@@ -1,3 +1,4 @@
+import { QrShareSheet } from './QrShareSheet';
 import {
   formatBytes,
   formatDuration,
@@ -17,11 +18,56 @@ import {
 export struct TunnelDetailSheet {
   @Param profile: TunnelProfileVM = new TunnelProfileVM();
   @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
+  @Param isInlinePanel: boolean = false;
   @Event onToggle: (id: string) => void = () => {};
   @Event onReconnect: () => void = () => {};
+  @Event onLoadConfText: (id: string) => Promise<string> = async () => '';
+  @Event onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => void = () => {};
+  @Event onShare: (id: string) => void = () => {};
   @Event onEdit: (id: string) => void = () => {};
   @Event onExport: (id: string) => void = () => {};
   @Event onDelete: (id: string) => void = () => {};
+
+  @Local showQrSheet: boolean = false;
+  @Local qrConfText: string = '';
+
+  private confirmOpenQr(): void {
+    this.getUIContext().showAlertDialog({
+      title: '查看配置二维码',
+      message: '二维码包含明文私钥与预共享密钥，请确保周围无人偷窥或录屏。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '继续查看',
+        fontColor: $r('app.color.brand'),
+        action: async () => {
+          try {
+            const text = await this.onLoadConfText(this.profile.id);
+            if (!text) {
+              return;
+            }
+            this.qrConfText = text;
+            this.showQrSheet = true;
+          } catch (_) {}
+        },
+      },
+    });
+  }
+
+  @Builder
+  private qrSheetBuilder() {
+    QrShareSheet({
+      tunnelName: this.profile.name,
+      confText: this.qrConfText,
+      onSavePng: (pngBytes: ArrayBuffer, name: string) => {
+        this.onSaveQrPng(pngBytes, name);
+      },
+      onSystemShare: () => {
+        this.onShare(this.profile.id);
+      },
+    })
+  }
 
   @Computed
   get effectiveState(): number {
@@ -94,6 +140,20 @@ export struct TunnelDetailSheet {
   build() {
     Scroll() {
       Column({ space: 14 }) {
+        if (this.isInlinePanel) {
+          Row() {
+            Text(this.profile.name)
+              .fontSize(22)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: 4, right: 4, top: 4 })
+        }
+
         // Status & primary control card
         Column({ space: 14 }) {
           Row({ space: 12 }) {
@@ -132,6 +192,7 @@ export struct TunnelDetailSheet {
               .height(42)
               .backgroundColor($r('app.color.surface_subtle'))
               .accessibilityText('重新握手')
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => this.onReconnect())
             }
 
@@ -152,6 +213,7 @@ export struct TunnelDetailSheet {
                   : (this.isBusy ? $r('app.color.status_pending_soft') : $r('app.color.brand'))
               )
               .enabled(!this.isBusy)
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => this.onToggle(this.profile.id))
           }
           .width('100%')
@@ -187,7 +249,7 @@ export struct TunnelDetailSheet {
         .width('100%')
         .padding(16)
         .borderRadius(20)
-        .backgroundColor($r('app.color.surface_sheet_card'))
+        .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
 
         // Safe config summary card (no secrets)
         Column() {
@@ -207,9 +269,66 @@ export struct TunnelDetailSheet {
         }
         .width('100%')
         .borderRadius(20)
-        .backgroundColor($r('app.color.surface_sheet_card'))
+        .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
 
-        // Actions
+        // Share & QR row
+        Row({ space: 10 }) {
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.qrcode'))
+                .fontSize(16)
+                .fontColor([$r('app.color.brand')])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              Text('查看二维码')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.brand'))
+            }
+          }
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(22)
+          .backgroundColor($r('app.color.brand_soft'))
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => this.confirmOpenQr())
+          .bindSheet($$this.showQrSheet, this.qrSheetBuilder(), {
+            detents: [SheetSize.FIT_CONTENT],
+            preferType: SheetType.CENTER,
+            showClose: true,
+            dragBar: false,
+            scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
+            backgroundColor: $r('app.color.surface_sheet'),
+            title: { title: '配置二维码' },
+            onDisappear: () => {
+              this.qrConfText = '';
+            },
+            onWillDismiss: (action: DismissSheetAction) => {
+              action.dismiss();
+            },
+          })
+
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.share'))
+                .fontSize(16)
+                .fontColor([$r('app.color.text_primary')])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              Text('分享配置')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+            }
+          }
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(22)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => this.onShare(this.profile.id))
+        }
+        .width('100%')
+
+        // Management actions
         Row({ space: 10 }) {
           Button('编辑')
             .layoutWeight(1)
@@ -217,8 +336,9 @@ export struct TunnelDetailSheet {
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
-            .backgroundColor($r('app.color.surface_sheet_card'))
+            .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
             .borderRadius(22)
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => this.onEdit(this.profile.id))
 
           Button('导出')
@@ -227,8 +347,9 @@ export struct TunnelDetailSheet {
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
-            .backgroundColor($r('app.color.surface_sheet_card'))
+            .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
             .borderRadius(22)
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => this.onExport(this.profile.id))
 
           Button('删除')
@@ -239,6 +360,7 @@ export struct TunnelDetailSheet {
             .fontColor($r('app.color.status_failed'))
             .backgroundColor($r('app.color.status_failed_soft'))
             .borderRadius(22)
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => this.onDelete(this.profile.id))
         }
         .width('100%')
@@ -248,11 +370,13 @@ export struct TunnelDetailSheet {
       .padding({ left: 16, right: 16, top: 4, bottom: 8 })
     }
     .width('100%')
+    .height(this.isInlinePanel ? '100%' : undefined)
     .align(Alignment.TopStart)
     .scrollBar(BarState.Off)
-    .nestedScroll({
-      scrollForward: NestedScrollMode.PARENT_FIRST,
-      scrollBackward: NestedScrollMode.SELF_FIRST,
-    })
+    .nestedScroll(
+      this.isInlinePanel
+        ? { scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY }
+        : { scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST }
+    )
   }
 }

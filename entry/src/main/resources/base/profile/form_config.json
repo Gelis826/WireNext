@@ -1,0 +1,42 @@
+{
+  "forms": [
+    {
+      "name": "wglink_widget_2x2",
+      "displayName": "$string:widget_2x2_name",
+      "description": "$string:widget_2x2_desc",
+      "src": "./ets/widget/pages/WgLinkCard.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "isDefault": true,
+      "updateEnabled": true,
+      "scheduledUpdateTime": "08:30",
+      "updateDuration": 1,
+      "defaultDimension": "2*2",
+      "supportDimensions": [
+        "2*2"
+      ]
+    },
+    {
+      "name": "wglink_widget_2x4",
+      "displayName": "$string:widget_2x4_name",
+      "description": "$string:widget_2x4_desc",
+      "src": "./ets/widget/pages/WgLinkCard.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "isDefault": false,
+      "updateEnabled": true,
+      "scheduledUpdateTime": "08:30",
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": [
+        "2*4"
+      ]
+    }
+  ]
+}

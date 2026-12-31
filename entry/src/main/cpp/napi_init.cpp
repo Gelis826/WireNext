@@ -364,6 +364,29 @@ napi_value DecodeQrRgba(napi_env env, napi_callback_info info) {
     });
 }
 
+napi_value EncodeQrPng(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string text;
+    uint32_t modulePx = 8;
+    uint32_t quiet = 4;
+    if (argc < 1 || !ReadUtf8Arg(env, args[0], text) || text.empty()) {
+        return RunAsyncString(env, "wg_qr_enc_err", []() {
+            return std::string("{\"ok\":false,\"pngBase64\":\"\",\"error\":\"二维码内容为空\"}");
+        });
+    }
+    if (argc >= 2) {
+        napi_get_value_uint32(env, args[1], &modulePx);
+    }
+    if (argc >= 3) {
+        napi_get_value_uint32(env, args[2], &quiet);
+    }
+    return RunAsyncString(env, "wg_encode_qr_png", [text = std::move(text), modulePx, quiet]() {
+        return wglink::TakeOwnedString(wg_encode_qr_png(text.c_str(), modulePx, quiet));
+    });
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -385,6 +408,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"stopTunnel", nullptr, StopTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"decodeQrImage", nullptr, DecodeQrImage, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"decodeQrRgba", nullptr, DecodeQrRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"encodeQrPng", nullptr, EncodeQrPng, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

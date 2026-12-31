@@ -464,3 +464,40 @@ pub unsafe extern "C" fn wg_decode_qr_rgba(
     })
     .unwrap_or_else(|_| err_json("panic in decode_qr_rgba"))
 }
+
+/// Pure-Rust offline QR PNG generator returning JSON `{ ok, pngBase64, error }`.
+/// Never logs input content (may contain WireGuard secrets).
+#[no_mangle]
+pub unsafe extern "C" fn wg_encode_qr_png(
+    text: *const c_char,
+    module_px: u32,
+    quiet: u32,
+) -> *mut c_char {
+    use base64::Engine;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Resp {
+        ok: bool,
+        png_base64: String,
+        error: String,
+    }
+    catch_unwind(|| {
+        let content = match read_cstr(text) {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        match crate::qr::encode_qr_png(content, module_px, quiet) {
+            Ok(bytes) => to_c_json(&Resp {
+                ok: true,
+                png_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                error: String::new(),
+            }),
+            Err(e) => to_c_json(&Resp {
+                ok: false,
+                png_base64: String::new(),
+                error: e,
+            }),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in encode_qr_png"))
+}

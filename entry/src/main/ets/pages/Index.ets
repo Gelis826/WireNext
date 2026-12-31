@@ -6,25 +6,30 @@ import { curves } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { appController, AppStore } from '../managers/AppController';
 import {
-  formatDuration,
-  formatRate,
-  getStateColor,
-  getStateLabel,
-  getStateSoftColor,
-  isBusyState,
   ManualTunnelDraft,
   TunnelProfileVM,
   TunnelState,
 } from '../models/TunnelModels';
 import { ImportSheetContent } from '../components/ImportSheet';
+import { HeroTunnelCard } from '../components/HeroTunnelCard';
 import { ProfileRowCard } from '../components/ProfileRowCard';
 import { TunnelEditorSheet } from '../components/TunnelEditorSheet';
 import { TunnelDetailSheet } from '../components/TunnelDetailSheet';
+import { AboutDiagnosticsSheet } from '../components/AboutDiagnosticsSheet';
 import {
   decodeQrFromImageUri,
   deriveQrTunnelName,
   pickQrImageUri,
 } from '../utils/QrImageImporter';
+import {
+  readClipboardConfText,
+  registerKnockShare,
+  savePngBytesToGallery,
+  shareConfViaSystemShare,
+  unregisterKnockShare,
+} from '../utils/ShareAndSaveHelper';
+import { supportsImmersiveMaterial } from '../utils/HdsMaterialHelper';
+import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'IndexPage';
@@ -51,26 +56,41 @@ struct Index {
   @Local showImportSheet: boolean = false;
   @Local showEditorSheet: boolean = false;
   @Local showDetailSheet: boolean = false;
+  @Local showAboutSheet: boolean = false;
   @Local editingId: string = '';
   @Local editorDraft: ManualTunnelDraft = emptyDraft();
   @Local editorDirty: boolean = false;
   @Local detailProfileId: string = '';
   @Local pendingSheetAction: string = '';
   @Local powerBtnScale: number = 1.0;
+  @Local useHdsGlass: boolean = false;
+
+  aboutToAppear(): void {
+    this.useHdsGlass = supportsImmersiveMaterial();
+    appController.setExternalActionListener(() => {
+      this.processPendingExternalAction();
+    });
+    this.processPendingExternalAction();
+  }
+
+  aboutToDisappear(): void {
+    appController.setExternalActionListener(null);
+    unregisterKnockShare();
+  }
 
   @Computed
   get heroProfile(): TunnelProfileVM | undefined {
+    if (this.store.selectedId) {
+      const sel = this.store.profiles.find((p) => p.id === this.store.selectedId);
+      if (sel) {
+        return sel;
+      }
+    }
     const activeId = this.store.telemetry.activeTunnelId;
     if (activeId) {
       const active = this.store.profiles.find((p) => p.id === activeId);
       if (active) {
         return active;
-      }
-    }
-    if (this.store.selectedId) {
-      const sel = this.store.profiles.find((p) => p.id === this.store.selectedId);
-      if (sel) {
-        return sel;
       }
     }
     return this.store.profiles.length > 0 ? this.store.profiles[0] : undefined;
@@ -90,7 +110,7 @@ struct Index {
 
   @Computed
   get detailProfile(): TunnelProfileVM | undefined {
-    return this.store.profiles.find((p) => p.id === this.detailProfileId);
+    return this.store.profiles.find((p) => p.id === this.detailProfileId) ?? this.heroProfile;
   }
 
   @Computed
@@ -104,6 +124,34 @@ struct Index {
     try {
       this.getUIContext().getPromptAction().openToast({ message: msg, duration: 2400 });
     } catch (_) {}
+  }
+
+  private async processPendingExternalAction(): Promise<void> {
+    if (this.store.loading) {
+      return;
+    }
+    const item = appController.consumeExternalAction();
+    if (!item) {
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'Processing external action=%{public}s', item.action);
+    if (item.action === 'toggle_default') {
+      const targetId =
+        item.payload && this.store.profiles.some((p) => p.id === item.payload)
+          ? item.payload
+          : (this.heroProfile?.id ?? '');
+      if (targetId) {
+        await this.handleToggle(targetId);
+      } else {
+        this.showImportSheet = true;
+      }
+    } else if (item.action === 'scan_qr') {
+      await this.handleScanQr();
+    } else if (item.action === 'import_qr_image') {
+      await this.handlePickQrImage();
+    } else if (item.action === 'open_conf_uri' && item.payload) {
+      await this.importFromFileUri(item.payload);
+    }
   }
 
   private animatePowerPress(): void {
@@ -125,20 +173,8 @@ struct Index {
     }
   }
 
-  private async handlePickConfFile(): Promise<void> {
-    this.showImportSheet = false;
+  private async importFromFileUri(uri: string): Promise<void> {
     try {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const docPicker = new picker.DocumentViewPicker(ctx);
-      const uris = await docPicker.select({
-        maxSelectNumber: 1,
-        fileSuffixFilters: ['.conf', '.txt', '.png', '.jpg', '.jpeg', '.webp', '.bmp'],
-      });
-      if (!uris || uris.length === 0) {
-        return;
-      }
-      const uri = uris[0];
-      hilog.info(DOMAIN, TAG, 'Picker selected uri=%{public}s', uri);
       const lowerUri = uri.toLowerCase();
       if (
         lowerUri.endsWith('.png') ||
@@ -171,9 +207,52 @@ struct Index {
       await appController.importConfigText(tunnelName, content);
       this.toast(`已导入「${tunnelName}」`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      const msg = err instanceof Error ? err.message : '导入失败';
       hilog.warn(DOMAIN, TAG, 'import file failed: %{public}s', msg);
-      this.toast(err instanceof Error ? err.message : '导入失败');
+      diagLogs.add('W', TAG, `Import file failed: ${msg}`);
+      this.toast(msg);
+    }
+  }
+
+  private async handlePickConfFile(): Promise<void> {
+    this.showImportSheet = false;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const uris = await docPicker.select({
+        maxSelectNumber: 1,
+        fileSuffixFilters: ['.conf', '.txt', '.png', '.jpg', '.jpeg', '.webp', '.bmp'],
+      });
+      if (!uris || uris.length === 0) {
+        return;
+      }
+      await this.importFromFileUri(uris[0]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '导入失败';
+      hilog.warn(DOMAIN, TAG, 'pick file failed: %{public}s', msg);
+      this.toast(msg);
+    }
+  }
+
+  private async handlePasteConfig(): Promise<void> {
+    this.showImportSheet = false;
+    try {
+      const text = await readClipboardConfText();
+      if (!text) {
+        this.toast('剪贴板为空');
+        return;
+      }
+      if (!text.includes('[Interface]') || !text.includes('[Peer]')) {
+        this.toast('剪贴板内容不是有效的 WireGuard 配置');
+        return;
+      }
+      const defaultName = `剪贴板隧道 ${this.store.profiles.length + 1}`;
+      await appController.importConfigText(defaultName, text);
+      this.toast(`已导入「${defaultName}」`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '读取剪贴板失败';
+      hilog.warn(DOMAIN, TAG, 'paste config failed: %{public}s', msg);
+      this.toast(msg);
     }
   }
 
@@ -201,8 +280,7 @@ struct Index {
       await this.importFromQrImageUri(uri);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '识别图片二维码失败';
-      hilog.warn(DOMAIN, TAG, 'import qr image failed: %{public}s',
-        err instanceof Error ? err.message : JSON.stringify(err));
+      hilog.warn(DOMAIN, TAG, 'import qr image failed: %{public}s', msg);
       this.toast(msg);
     }
   }
@@ -230,7 +308,7 @@ struct Index {
       this.toast(`已导入「${defaultName}」`);
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'scan qr unavailable: %{public}s', JSON.stringify(err));
-      this.toast('当前设备不支持扫码，请改用文件导入或手动创建');
+      this.toast('当前设备不支持扫码，请改用图片识别或粘贴配置');
     }
   }
 
@@ -248,10 +326,56 @@ struct Index {
       this.editingId = id;
       this.editorDraft = draft;
       this.editorDirty = false;
-      this.pendingSheetAction = 'openEditor';
-      this.showDetailSheet = false;
+      if (this.store.isWideSplit && !this.showDetailSheet) {
+        this.showEditorSheet = true;
+      } else {
+        this.pendingSheetAction = 'openEditor';
+        this.showDetailSheet = false;
+      }
     } catch (err) {
       this.toast(err instanceof Error ? err.message : '读取配置失败');
+    }
+  }
+
+  private confirmShare(id: string): void {
+    const prof = appController.getProfileById(id);
+    if (!prof) {
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '分享配置文件',
+      message: '将通过系统分享面板发送包含明文私钥的 .conf 文件，请确认接收方安全可信。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '继续分享',
+        fontColor: $r('app.color.brand'),
+        action: async () => {
+          try {
+            const confText = await appController.exportConfigText(id);
+            const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+            const ok = await shareConfViaSystemShare(ctx, prof.name, confText);
+            if (!ok) {
+              this.toast('当前设备暂不支持系统分享面板，可改用导出 .conf');
+            }
+          } catch (err) {
+            this.toast(err instanceof Error ? err.message : '分享失败');
+          }
+        },
+      },
+    });
+  }
+
+  private async handleSaveQrPng(pngBytes: ArrayBuffer, name: string): Promise<void> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await savePngBytesToGallery(ctx, pngBytes, `${name}_wg`);
+      this.toast('二维码已保存到相册');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存失败';
+      hilog.warn(DOMAIN, TAG, 'save qr png failed: %{public}s', msg);
+      this.toast('保存失败，当前设备可能不支持相册写入');
     }
   }
 
@@ -265,10 +389,7 @@ struct Index {
       message: '导出的 .conf 文件包含明文私钥与预共享密钥，请妥善保管并避免在不安全渠道传输。',
       autoCancel: true,
       alignment: DialogAlignment.Center,
-      primaryButton: {
-        value: '取消',
-        action: () => {},
-      },
+      primaryButton: { value: '取消', action: () => {} },
       secondaryButton: {
         value: '继续导出',
         fontColor: $r('app.color.brand'),
@@ -314,10 +435,7 @@ struct Index {
       message: `确定删除「${prof.name}」吗？相关加密密钥将一并清除。`,
       autoCancel: true,
       alignment: DialogAlignment.Center,
-      primaryButton: {
-        value: '取消',
-        action: () => {},
-      },
+      primaryButton: { value: '取消', action: () => {} },
       secondaryButton: {
         value: '删除',
         fontColor: $r('app.color.status_failed'),
@@ -330,12 +448,30 @@ struct Index {
     });
   }
 
+  private openPendingSheet(): void {
+    const next = this.pendingSheetAction;
+    this.pendingSheetAction = '';
+    if (next === 'openEditor') {
+      this.showEditorSheet = true;
+    }
+  }
+
+  private bindKnockShareForProfile(id: string): void {
+    const prof = appController.getProfileById(id);
+    if (!prof) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    registerKnockShare(ctx, prof.name, () => appController.exportConfigText(id));
+  }
+
   @Builder
   private importSheetBuilder() {
     ImportSheetContent({
       onPickFile: () => { this.handlePickConfFile(); },
       onPickQrImage: () => { this.handlePickQrImage(); },
       onScanQr: () => { this.handleScanQr(); },
+      onPasteConfig: () => { this.handlePasteConfig(); },
       onCreateManual: () => { this.openNewEditor(); },
     })
   }
@@ -365,170 +501,51 @@ struct Index {
   }
 
   @Builder
-  private detailSheetBuilder() {
-    if (this.detailProfile) {
-      TunnelDetailSheet({
-        profile: this.detailProfile,
-        telemetry: this.store.telemetry,
-        onToggle: (id: string) => { this.handleToggle(id); },
-        onReconnect: async () => {
-          const err = await appController.reconnectActive();
-          if (err) {
-            this.toast(err);
-          } else {
-            this.toast('已发起重连');
-          }
-        },
-        onEdit: (id: string) => { this.openEditFromDetail(id); },
-        onExport: (id: string) => { this.confirmExport(id); },
-        onDelete: (id: string) => { this.confirmDelete(id); },
-      })
-    }
+  private aboutSheetBuilder() {
+    AboutDiagnosticsSheet({
+      telemetry: this.store.telemetry,
+      keepAliveRunning: this.store.keepAliveRunning,
+    })
   }
 
   @Builder
-  private heroCard(prof: TunnelProfileVM) {
-    Column({ space: 18 }) {
-      Row({ space: 14 }) {
-        Column({ space: 8 }) {
-          Row({ space: 6 }) {
-            Circle()
-              .width(8)
-              .height(8)
-              .fill(getStateColor(this.heroState))
-            Text(getStateLabel(this.heroState))
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(getStateColor(this.heroState))
-          }
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-          .borderRadius(999)
-          .backgroundColor(getStateSoftColor(this.heroState))
-
-          Text(prof.name)
-            .fontSize(24)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-          Text(prof.endpoint || prof.addresses.join(', '))
-            .fontSize(13)
-            .fontColor($r('app.color.text_secondary'))
-            .fontFeature("'tnum' 1")
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+  private detailContentBuilder(prof: TunnelProfileVM, inlineMode: boolean) {
+    TunnelDetailSheet({
+      profile: prof,
+      telemetry: this.store.telemetry,
+      isInlinePanel: inlineMode,
+      onToggle: (id: string) => { this.handleToggle(id); },
+      onReconnect: async () => {
+        const err = await appController.reconnectActive();
+        if (err) {
+          this.toast(err);
+        } else {
+          this.toast('已发起重连');
         }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        .onClick(() => {
-          this.detailProfileId = prof.id;
-          this.showDetailSheet = true;
-        })
-
-        // Primary one-tap power button
-        Button() {
-          if (isBusyState(this.heroState)) {
-            LoadingProgress()
-              .width(28)
-              .height(28)
-              .color($r('app.color.status_pending'))
-          } else {
-            SymbolGlyph($r('sys.symbol.power'))
-              .fontSize(28)
-              .fontColor([
-                this.heroState === TunnelState.CONNECTED
-                  ? $r('app.color.icon_fg_on_brand')
-                  : $r('app.color.brand')
-              ])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          }
+      },
+      onLoadConfText: async (id: string): Promise<string> => {
+        try {
+          return await appController.exportConfigText(id);
+        } catch (err) {
+          this.toast(err instanceof Error ? err.message : '读取配置失败');
+          return '';
         }
-        .type(ButtonType.Circle)
-        .width(66)
-        .height(66)
-        .backgroundColor(
-          this.heroState === TunnelState.CONNECTED
-            ? $r('app.color.brand')
-            : (isBusyState(this.heroState)
-                ? $r('app.color.status_pending_soft')
-                : $r('app.color.brand_soft'))
-        )
-        .scale({ x: this.powerBtnScale, y: this.powerBtnScale })
-        .accessibilityText(this.heroState === TunnelState.CONNECTED ? '断开连接' : '连接隧道')
-        .enabled(!this.store.actionBusy)
-        .onClick(() => { this.handleToggle(prof.id); })
-      }
-      .width('100%')
+      },
+      onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
+        this.handleSaveQrPng(pngBytes, name);
+      },
+      onShare: (id: string) => { this.confirmShare(id); },
+      onEdit: (id: string) => { this.openEditFromDetail(id); },
+      onExport: (id: string) => { this.confirmExport(id); },
+      onDelete: (id: string) => { this.confirmDelete(id); },
+    })
+  }
 
-      if (this.heroState === TunnelState.CONNECTED && this.store.telemetry.activeTunnelId === prof.id) {
-        Divider()
-          .color($r('app.color.divider'))
-          .strokeWidth(0.5)
-        Row() {
-          Column({ space: 2 }) {
-            Text('下行')
-              .fontSize(12)
-              .fontColor($r('app.color.text_tertiary'))
-            Text(formatRate(this.store.telemetry.rxRateBps))
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-              .fontFeature("'tnum' 1")
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-
-          Column({ space: 2 }) {
-            Text('上行')
-              .fontSize(12)
-              .fontColor($r('app.color.text_tertiary'))
-            Text(formatRate(this.store.telemetry.txRateBps))
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-              .fontFeature("'tnum' 1")
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Center)
-
-          Column({ space: 2 }) {
-            Text('时长')
-              .fontSize(12)
-              .fontColor($r('app.color.text_tertiary'))
-            Text(formatDuration(this.store.telemetry.uptimeSec))
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-              .fontFeature("'tnum' 1")
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.End)
-        }
-        .width('100%')
-      } else if (this.heroState === TunnelState.FAILED && this.store.telemetry.errorMessage.length > 0) {
-        Row({ space: 6 }) {
-          SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
-            .fontSize(15)
-            .fontColor([$r('app.color.status_failed')])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          Text(this.store.telemetry.errorMessage)
-            .fontSize(13)
-            .fontColor($r('app.color.status_failed'))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-        .borderRadius(12)
-        .backgroundColor($r('app.color.status_failed_soft'))
-      }
+  @Builder
+  private detailSheetBuilder() {
+    if (this.detailProfile) {
+      this.detailContentBuilder(this.detailProfile, false)
     }
-    .width('100%')
-    .padding(20)
-    .borderRadius(24)
-    .backgroundColor($r('app.color.surface_card'))
   }
 
   @Builder
@@ -551,7 +568,7 @@ struct Index {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
 
-      Text('导入 .conf 文件或扫描二维码即可连接')
+      Text('导入 .conf、二维码或粘贴配置即可连接')
         .fontSize(14)
         .fontColor($r('app.color.text_secondary'))
 
@@ -564,6 +581,7 @@ struct Index {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.icon_fg_on_brand'))
         .backgroundColor($r('app.color.brand'))
+        .hoverEffect(HoverEffect.Highlight)
         .onClick(() => { this.showImportSheet = true; })
     }
     .width('100%')
@@ -573,128 +591,240 @@ struct Index {
     .alignItems(HorizontalAlign.Center)
   }
 
-  build() {
-    Column() {
-      // Top header bar
-      Row() {
-        Text('WgLink')
-          .fontSize(26)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-          .layoutWeight(1)
+  @Builder
+  private topHeaderBar() {
+    Row({ space: 10 }) {
+      Text('WgLink')
+        .fontSize(26)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .layoutWeight(1)
 
-        Button() {
-          SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(22)
-            .fontColor([$r('app.color.text_primary')])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        }
-        .type(ButtonType.Circle)
-        .width(40)
-        .height(40)
-        .backgroundColor($r('app.color.surface_card'))
-        .accessibilityText('添加隧道')
-        .onClick(() => { this.showImportSheet = true; })
-        .bindSheet($$this.showImportSheet, this.importSheetBuilder(), {
-          detents: [SheetSize.FIT_CONTENT],
-          preferType: this.sheetPreferType,
-          showClose: true,
-          dragBar: false,
-          scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
-          backgroundColor: $r('app.color.surface_sheet'),
-          title: { title: '添加隧道' },
-          onDisappear: () => {
-            if (this.pendingSheetAction === 'openEditor') {
-              this.pendingSheetAction = '';
-              this.showEditorSheet = true;
-            }
-          },
-          onWillDismiss: (action: DismissSheetAction) => {
-            action.dismiss();
-          },
-        })
+      Button() {
+        SymbolGlyph($r('sys.symbol.info_circle'))
+          .fontSize(21)
+          .fontColor([$r('app.color.text_primary')])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
-      .width('100%')
-      .constraintSize({ maxWidth: 680 })
-      .padding({
-        left: 20,
-        right: 20,
-        top: this.store.topInsetVp + 10,
-        bottom: 12,
-      })
-
-      // Main scrollable content
-      List({ space: 14 }) {
-        if (!this.store.loading && this.heroProfile) {
-          ListItem() {
-            this.heroCard(this.heroProfile!)
-          }
-          ListItem() {
-            Row() {
-              Text('全部隧道')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_secondary'))
-                .layoutWeight(1)
-              Text(`${this.store.profiles.length}`)
-                .fontSize(13)
-                .fontColor($r('app.color.text_tertiary'))
-                .fontFeature("'tnum' 1")
-            }
-            .width('100%')
-            .padding({ left: 6, right: 6, top: 8 })
-          }
-        } else if (!this.store.loading && this.store.profiles.length === 0) {
-          ListItem() {
-            this.emptyCard()
-          }
-        }
-
-        Repeat<TunnelProfileVM>(this.store.profiles)
-          .each((ri: RepeatItem<TunnelProfileVM>) => {
-            ListItem() {
-              ProfileRowCard({
-                profile: ri.item,
-                activeTunnelId: this.store.telemetry.activeTunnelId,
-                activeState: this.store.telemetry.state,
-                onSelect: (id: string) => {
-                  appController.selectProfile(id);
-                  this.detailProfileId = id;
-                  this.showDetailSheet = true;
-                },
-                onToggle: (id: string) => {
-                  this.handleToggle(id);
-                },
-              })
-            }
-          })
-          .key((item: TunnelProfileVM) => item.id)
-          .virtualScroll()
-      }
-      .layoutWeight(1)
-      .width('100%')
-      .constraintSize({ maxWidth: 680 })
-      .padding({ left: 16, right: 16, bottom: this.store.bottomInsetVp + 24 })
-      .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring)
-      .bindSheet($$this.showDetailSheet, this.detailSheetBuilder(), {
+      .type(ButtonType.Circle)
+      .width(40)
+      .height(40)
+      .backgroundColor($r('app.color.surface_card'))
+      .accessibilityText('关于与诊断')
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => { this.showAboutSheet = true; })
+      .bindSheet($$this.showAboutSheet, this.aboutSheetBuilder(), {
         detents: [SheetSize.MEDIUM, SheetSize.LARGE],
         preferType: this.sheetPreferType,
         showClose: true,
         dragBar: true,
         scrollSizeMode: ScrollSizeMode.CONTINUOUS,
         backgroundColor: $r('app.color.surface_sheet'),
-        title: { title: this.detailProfile?.name ?? '隧道详情' },
+        title: { title: '关于与诊断' },
+        onWillDismiss: (action: DismissSheetAction) => {
+          action.dismiss();
+        },
+      })
+
+      Button() {
+        SymbolGlyph($r('sys.symbol.plus'))
+          .fontSize(22)
+          .fontColor([$r('app.color.text_primary')])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .type(ButtonType.Circle)
+      .width(40)
+      .height(40)
+      .backgroundColor($r('app.color.surface_card'))
+      .accessibilityText('添加隧道')
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => { this.showImportSheet = true; })
+      .bindSheet($$this.showImportSheet, this.importSheetBuilder(), {
+        detents: [SheetSize.FIT_CONTENT],
+        preferType: this.sheetPreferType,
+        showClose: true,
+        dragBar: false,
+        scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
+        backgroundColor: $r('app.color.surface_sheet'),
+        title: { title: '添加隧道' },
         onDisappear: () => {
-          if (this.pendingSheetAction === 'openEditor') {
-            this.pendingSheetAction = '';
-            this.showEditorSheet = true;
-          }
+          this.openPendingSheet();
         },
         onWillDismiss: (action: DismissSheetAction) => {
           action.dismiss();
         },
       })
+    }
+    .width('100%')
+    .padding({
+      left: 20,
+      right: 20,
+      top: this.store.topInsetVp + 10,
+      bottom: 12,
+    })
+    .backgroundEffect(
+      this.useHdsGlass
+        ? {
+            radius: 24,
+            saturation: 1.2,
+            brightness: 1.0,
+            color: this.store.isDarkMode ? '#CC000000' : '#CCF1F3F5',
+          }
+        : undefined
+    )
+  }
+
+  @Builder
+  private tunnelListView() {
+    List({ space: 14 }) {
+      if (this.heroProfile) {
+        ListItem() {
+          HeroTunnelCard({
+            profile: this.heroProfile,
+            heroState: this.heroState,
+            activeTunnelId: this.store.telemetry.activeTunnelId,
+            errorMessage: this.store.telemetry.errorMessage,
+            rxRateBps: this.store.telemetry.rxRateBps,
+            txRateBps: this.store.telemetry.txRateBps,
+            uptimeSec: this.store.telemetry.uptimeSec,
+            actionBusy: this.store.actionBusy,
+            powerBtnScale: this.powerBtnScale,
+            onOpenDetail: (id: string) => {
+              this.detailProfileId = id;
+              if (!this.store.isWideSplit) {
+                this.bindKnockShareForProfile(id);
+                this.showDetailSheet = true;
+              }
+            },
+            onToggle: (id: string) => {
+              this.handleToggle(id);
+            },
+          })
+        }
+        ListItem() {
+          Row() {
+            Text('全部隧道')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+            Text(`${this.store.profiles.length}`)
+              .fontSize(13)
+              .fontColor($r('app.color.text_tertiary'))
+              .fontFeature("'tnum' 1")
+          }
+          .width('100%')
+          .padding({ left: 6, right: 6, top: 8 })
+        }
+      } else if (!this.store.loading && this.store.profiles.length === 0) {
+        ListItem() {
+          this.emptyCard()
+        }
+      }
+
+      Repeat<TunnelProfileVM>(this.store.profiles)
+        .each((ri: RepeatItem<TunnelProfileVM>) => {
+          ListItem() {
+            ProfileRowCard({
+              profile: ri.item,
+              isSelected: this.store.selectedId === ri.item.id,
+              activeTunnelId: this.store.telemetry.activeTunnelId,
+              activeState: this.store.telemetry.state,
+              onSelect: (id: string) => {
+                appController.selectProfile(id);
+                this.detailProfileId = id;
+              },
+              onOpenDetail: (id: string) => {
+                appController.selectProfile(id);
+                this.detailProfileId = id;
+                if (!this.store.isWideSplit) {
+                  this.bindKnockShareForProfile(id);
+                  this.showDetailSheet = true;
+                }
+              },
+              onToggle: (id: string) => {
+                this.handleToggle(id);
+              },
+            })
+          }
+        })
+        .key((item: TunnelProfileVM) => item.id)
+        .virtualScroll()
+    }
+    .layoutWeight(1)
+    .width('100%')
+    .padding({ left: 16, right: 16, bottom: this.store.bottomInsetVp + 24 })
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+  }
+
+  build() {
+    Column() {
+      if (this.store.isWideSplit) {
+        // Multi-device tablet / foldable unfolded / 2in1 master-detail dual-pane
+        Row() {
+          Column() {
+            this.topHeaderBar()
+            this.tunnelListView()
+          }
+          .width(376)
+          .height('100%')
+
+          Divider()
+            .vertical(true)
+            .strokeWidth(0.5)
+            .color($r('app.color.divider'))
+
+          Column() {
+            if (this.detailProfile) {
+              this.detailContentBuilder(this.detailProfile, true)
+            } else {
+              Column({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.checkmark_shield'))
+                  .fontSize(36)
+                  .fontColor([$r('app.color.text_tertiary')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text('选择左侧隧道查看详情')
+                  .fontSize(14)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            }
+          }
+          .layoutWeight(1)
+          .height('100%')
+          .padding({ top: this.store.topInsetVp + 14, bottom: this.store.bottomInsetVp + 12 })
+        }
+        .width('100%')
+        .height('100%')
+      } else {
+        // Phone single-column layout (also guards against landscape phone false split)
+        Column() {
+          this.topHeaderBar()
+          this.tunnelListView()
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 680 })
+        .height('100%')
+        .bindSheet($$this.showDetailSheet, this.detailSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: true,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: this.detailProfile?.name ?? '隧道详情' },
+          onDisappear: () => {
+            unregisterKnockShare();
+            this.openPendingSheet();
+          },
+          onWillDismiss: (action: DismissSheetAction) => {
+            action.dismiss();
+          },
+        })
+      }
     }
     .width('100%')
     .height('100%')
@@ -717,10 +847,7 @@ struct Index {
             message: '返回将丢失当前填写的隧道参数。',
             autoCancel: true,
             alignment: DialogAlignment.Center,
-            primaryButton: {
-              value: '继续编辑',
-              action: () => {},
-            },
+            primaryButton: { value: '继续编辑', action: () => {} },
             secondaryButton: {
               value: '放弃',
               fontColor: $r('app.color.status_failed'),

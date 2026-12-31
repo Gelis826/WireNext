@@ -13,3 +13,4 @@ export const getStats: (handle: number) => string;
 export const stopTunnel: (handle: number) => Promise<number>;
 export const decodeQrImage: (imageBytes: ArrayBuffer) => Promise<string>;
 export const decodeQrRgba: (rgbaBytes: ArrayBuffer, width: number, height: number) => Promise<string>;
+export const encodeQrPng: (text: string, modulePx?: number, quiet?: number) => Promise<string>;

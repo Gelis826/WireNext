@@ -1,0 +1,52 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "shortcut_toggle_default",
+      "label": "$string:shortcut_toggle_label",
+      "icon": "$media:app_icon",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "dev.gelis.wglink",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "shortcutAction": "toggle_default"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_scan_qr",
+      "label": "$string:shortcut_scan_label",
+      "icon": "$media:app_icon",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "dev.gelis.wglink",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "shortcutAction": "scan_qr"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_import_qr_image",
+      "label": "$string:shortcut_qr_image_label",
+      "icon": "$media:app_icon",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "dev.gelis.wglink",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "shortcutAction": "import_qr_image"
+          }
+        }
+      ]
+    }
+  ]
+}

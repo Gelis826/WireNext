@@ -24,6 +24,7 @@ char* wg_get_stats(uint64_t handle);
 int32_t wg_stop_tunnel(uint64_t handle);
 char* wg_decode_qr_image(const uint8_t* ptr, size_t len);
 char* wg_decode_qr_rgba(const uint8_t* ptr, size_t len, uint32_t width, uint32_t height);
+char* wg_encode_qr_png(const char* text, uint32_t module_px, uint32_t quiet);
 }
 
 namespace wglink {

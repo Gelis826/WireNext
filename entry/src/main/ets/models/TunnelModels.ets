@@ -236,6 +236,7 @@ export class LiveTelemetryVM {
 
   resetToIdle(): void {
     this.state = TunnelState.DISCONNECTED;
+    this.activeTunnelId = '';
     this.errorMessage = '';
     this.rxRateBps = 0;
     this.txRateBps = 0;

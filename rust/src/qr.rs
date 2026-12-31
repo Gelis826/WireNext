@@ -297,6 +297,58 @@ pub fn decode_qr_from_gray(gray: &GrayImage) -> Result<String, String> {
     Err("未在图片中识别到有效二维码".to_string())
 }
 
+/// Encode text into a crisp black-on-white RGB PNG QR code (pure Rust, zero C deps).
+/// Uses EcLevel::M for reliable scanning while keeping WireGuard configs compact.
+pub fn encode_qr_png(content: &str, module_px: u32, quiet: u32) -> Result<Vec<u8>, String> {
+    if content.trim().is_empty() {
+        return Err("二维码内容为空".to_string());
+    }
+    if content.len() > 2900 {
+        return Err("配置内容过长，无法生成二维码".to_string());
+    }
+    let scale = module_px.clamp(4, 16) as usize;
+    let pad = quiet.clamp(2, 8) as usize;
+    let code = qrcode::QrCode::with_error_correction_level(content.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| format!("生成二维码失败: {}", e))?;
+    let modules = code.width();
+    let total = modules + pad * 2;
+    let w = total * scale;
+    let h = total * scale;
+
+    let mut raw = vec![255u8; w * h * 3];
+    for my in 0..modules {
+        for mx in 0..modules {
+            if code[(mx, my)] == qrcode::Color::Dark {
+                let y0 = (my + pad) * scale;
+                let x0 = (mx + pad) * scale;
+                for dy in 0..scale {
+                    let row_off = (y0 + dy) * w * 3;
+                    for dx in 0..scale {
+                        let i = row_off + (x0 + dx) * 3;
+                        raw[i] = 18;
+                        raw[i + 1] = 21;
+                        raw[i + 2] = 26;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| format!("PNG 编码失败: {}", e))?;
+        writer
+            .write_image_data(&raw)
+            .map_err(|e| format!("PNG 写入失败: {}", e))?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +469,15 @@ mod tests {
             }
         }
         let decoded = decode_qr_from_rgba(&rgba, w as u32, w as u32).unwrap();
+        assert_eq!(decoded, conf);
+    }
+
+    #[test]
+    fn encode_and_decode_synthetic_qr_roundtrip() {
+        let conf = make_synthetic_wg_conf();
+        let png_bytes = super::encode_qr_png(&conf, 8, 4).unwrap();
+        assert!(png_bytes.len() > 200);
+        let decoded = decode_qr_from_image_bytes(&png_bytes).unwrap();
         assert_eq!(decoded, conf);
     }
 
