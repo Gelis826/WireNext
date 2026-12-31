@@ -345,7 +345,7 @@ export struct AboutDiagnosticsSheet {
             Text('作者')
               .fontSize(14)
               .fontColor($r('app.color.text_secondary'))
-            Text('Gelis · github.com/Gelis826/wglink')
+            Text('Gelis · github.com/Gelis826/WireNext')
               .fontSize(13)
               .fontColor($r('app.color.brand'))
               .layoutWeight(1)

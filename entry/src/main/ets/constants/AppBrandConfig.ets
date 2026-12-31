@@ -15,14 +15,14 @@ export const APP_LICENSE_NAME: string = 'MIT License';
 export const DEVELOPER_NAME: string = 'Gelis.xu';
 export const SUPPORT_EMAIL: string = '806938079@qq.com';
 
-export const REPO_NAME: string = 'Gelis826/wglink';
-export const REPO_URL: string = 'https://github.com/Gelis826/wglink';
-export const ISSUES_URL: string = 'https://github.com/Gelis826/wglink/issues';
+export const REPO_NAME: string = 'Gelis826/WireNext';
+export const REPO_URL: string = 'https://github.com/Gelis826/WireNext';
+export const ISSUES_URL: string = 'https://github.com/Gelis826/WireNext/issues';
 
 /** Public HTTPS legal page URLs (for AGC submission & optional reference) */
-export const PRIVACY_POLICY_URL: string = 'https://gelis-x.xyz/wirenext/privacy-policy.html';
-export const USER_AGREEMENT_URL: string = 'https://gelis-x.xyz/wirenext/user-agreement.html';
-export const OPEN_SOURCE_URL: string = 'https://gelis-x.xyz/wirenext/open-source-licenses.html';
+export const PRIVACY_POLICY_URL: string = 'https://gelis826.github.io/WireNext/privacy-policy.html';
+export const USER_AGREEMENT_URL: string = 'https://gelis826.github.io/WireNext/user-agreement.html';
+export const OPEN_SOURCE_URL: string = 'https://gelis826.github.io/WireNext/open-source-licenses.html';
 
 /** MIIT APP ICP filing number reservation (hidden while empty) */
 export const APP_ICP_FILING_NO: string = '';

@@ -15,9 +15,10 @@
 | 收费模式 | 免费、无广告、无内购 | Free, no ads, no IAP |
 | 开发者 | `Gelis.xu` | `Gelis.xu` |
 | 联系邮箱 | `806938079@qq.com` | `806938079@qq.com` |
-| 开源仓库 | `https://github.com/Gelis826/wglink` | `https://github.com/Gelis826/wglink` |
-| 隐私政策 URL（待托管） | `https://gelis-x.xyz/wirenext/privacy-policy.html` | `https://gelis-x.xyz/wirenext/privacy-policy.html` |
-| 用户协议 URL（待托管） | `https://gelis-x.xyz/wirenext/user-agreement.html` | `https://gelis-x.xyz/wirenext/user-agreement.html` |
+| 开源仓库 | `https://github.com/Gelis826/WireNext` | `https://github.com/Gelis826/WireNext` |
+| 隐私政策 URL | `https://gelis826.github.io/WireNext/privacy-policy.html` | `https://gelis826.github.io/WireNext/privacy-policy.html` |
+| 用户协议 URL | `https://gelis826.github.io/WireNext/user-agreement.html` | `https://gelis826.github.io/WireNext/user-agreement.html` |
+| 开源许可声明 URL | `https://gelis826.github.io/WireNext/open-source-licenses.html` | `https://gelis826.github.io/WireNext/open-source-licenses.html` |
 | 关键词 | `WireGuard,内网穿透,私有网络,远程办公,安全隧道,网络工具,开源` | `WireGuard,intranet,private network,remote access,tunnel,open source` |
 
 ---
