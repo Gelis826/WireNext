@@ -147,17 +147,12 @@ export class AppController {
       enabled = false;
     }
     this.store.notificationEnabled = enabled;
-    // If permission was just granted while a tunnel is already connected, refresh keep-alive notification immediately
+    // If permission was just granted while a tunnel is already connected, refresh keep-alive notification once
     if (!prev && enabled && this.store.telemetry.state === TunnelState.CONNECTED && this.keepAlive) {
       const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
       await this.keepAlive.start({
         tunnelName: prof?.name ?? 'WireGuard',
         state: this.store.telemetry.state,
-        rxRateBps: this.store.telemetry.rxRateBps,
-        txRateBps: this.store.telemetry.txRateBps,
-        rxBytes: this.store.telemetry.rxBytes,
-        txBytes: this.store.telemetry.txBytes,
-        uptimeSec: this.store.telemetry.uptimeSec,
       });
       this.store.keepAliveRunning = this.keepAlive.isRunning();
       diagLogs.add('I', TAG, 'Notification permission enabled; refreshed keep-alive notification');
@@ -180,20 +175,6 @@ export class AppController {
     this.foreground = false;
     // Save battery & follow arkts-performance redlines: stop UI polling in background
     this.stopForegroundPolling();
-    // Switch notification text to calm cumulative summary so rate never looks frozen in shade
-    if (this.store.telemetry.state === TunnelState.CONNECTED && this.keepAlive) {
-      const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
-      this.keepAlive.update({
-        tunnelName: prof?.name ?? 'WireGuard',
-        state: TunnelState.CONNECTED,
-        rxRateBps: 0,
-        txRateBps: 0,
-        rxBytes: this.store.telemetry.rxBytes,
-        txBytes: this.store.telemetry.txBytes,
-        uptimeSec: this.store.telemetry.uptimeSec,
-        preferSummary: true,
-      }, true);
-    }
   }
 
   onDestroy(): void {
@@ -277,21 +258,16 @@ export class AppController {
       this.pushFormSnapshot(false);
     }
 
-    // Update single ongoing notification cleanly with internal throttling
+    // Update single silent notification strictly on semantic state change (zero periodic vibration!)
     if (snapLive && this.keepAlive) {
       this.store.keepAliveRunning = this.keepAlive.isRunning();
-      const prof = this.getProfileById(snap.activeTunnelId);
-      const stateChanged = prevState !== snap.state;
-      this.keepAlive.update({
-        tunnelName: prof?.name ?? 'WireGuard',
-        state: snap.state,
-        rxRateBps: this.store.telemetry.rxRateBps,
-        txRateBps: this.store.telemetry.txRateBps,
-        rxBytes: snap.rxBytes,
-        txBytes: snap.txBytes,
-        uptimeSec: snap.uptimeSec,
-        preferSummary: !this.foreground,
-      }, stateChanged);
+      if (prevState !== snap.state) {
+        const prof = this.getProfileById(snap.activeTunnelId);
+        this.keepAlive.updateState({
+          tunnelName: prof?.name ?? 'WireGuard',
+          state: snap.state,
+        });
+      }
     } else if (
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&
       this.keepAlive
@@ -392,17 +368,20 @@ export class AppController {
           return res.error;
         }
         await this.repo.setRunningHint(true);
+        // Sync first so we publish only ONE initial notification using the actual tunnel state
+        await this.syncFromExtension(true);
+        const curState = this.store.telemetry.state;
+        const initNotifState =
+          curState === TunnelState.CONNECTED ||
+          curState === TunnelState.RECONNECTING ||
+          curState === TunnelState.CONNECTING
+            ? curState
+            : TunnelState.CONNECTED;
         await this.keepAlive?.start({
           tunnelName: prof?.name ?? 'WireGuard',
-          state: TunnelState.CONNECTING,
-          rxRateBps: 0,
-          txRateBps: 0,
-          rxBytes: 0,
-          txBytes: 0,
-          uptimeSec: 0,
+          state: initNotifState,
         });
         this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
-        await this.syncFromExtension(true);
         this.pushFormSnapshot(true);
         return '';
       }

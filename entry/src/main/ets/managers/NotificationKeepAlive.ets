@@ -3,7 +3,7 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { formatBytes, formatDurationHms, formatRate, TunnelState } from '../models/TunnelModels';
+import { TunnelState } from '../models/TunnelModels';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'KeepAlive';
@@ -11,34 +11,25 @@ const FALLBACK_NOTIFICATION_ID: number = 9001;
 const DISCONNECT_ACTION_EVENT: string = 'dev.gelis.wglink.ACTION_DISCONNECT';
 const REQ_CODE_OPEN_APP: number = 1001;
 const REQ_CODE_DISCONNECT: number = 1002;
-const UPDATE_THROTTLE_MS: number = 2500;
-const HEARTBEAT_INTERVAL_MS: number = 60000;
+const REACQUIRE_DEBOUNCE_MS: number = 15000;
+const MAX_REACQUIRE_ATTEMPTS: number = 3;
 
 export interface NotificationStatusSnapshot {
   tunnelName: string;
   state: number;
-  rxRateBps: number;
-  txRateBps: number;
-  rxBytes: number;
-  txBytes: number;
-  uptimeSec: number;
-  preferSummary?: boolean;
 }
 
 /**
- * Clean, single-notification background retention coordinator for HarmonyOS API 26.
- * Zero-ACL compliance: uses normal `ohos.permission.KEEP_BACKGROUND_RUNNING` + `dataTransfer`
- * continuous task, and strictly avoids restricted `TASK_KEEPING` permissions.
+ * Silent, single-notification background retention coordinator for HarmonyOS API 26.
  *
- * Key guarantees:
- * 1. Single notification: uses the API 12+ `startBackgroundRunning(context, ['dataTransfer'], wantAgent)`
- *    overload to obtain and reuse the system-assigned `notificationId` (and matching `slotType`),
- *    eliminating duplicate system + custom notifications.
- * 2. No fake download progress bar: publishes clean `NOTIFICATION_CONTENT_BASIC_TEXT` updates
- *    (title + body + additionalText) instead of `downloadTemplate`.
- * 3. Actionable & silent: adds a native "断开连接" `actionButton` using `SEND_COMMON_EVENT`
- *    (with a per-session nonce) so users can disconnect from the shade without opening the app;
- *    sets `isOngoing`, `isUnremovable`, `isAlertOnce`, `isStopwatch: false`, and `tapDismissed: false`.
+ * CRITICAL REAL-DEVICE FIX (verified on CMM-AL10 HarmonyOS 7.0):
+ * - Huawei's LIVE_VIEW slot (`SlotType.LIVE_VIEW` + `downloadTemplate`) triggers a
+ *   haptic alert on EVERY `notificationManager.publish()` call even when
+ *   `isAlertOnce: true` is set.
+ * - Therefore we publish STRICTLY on semantic state transitions only (connecting /
+ *   connected / reconnecting / stopping), with static calm copy and ZERO periodic
+ *   rate/uptime/heartbeat republishing. Live throughput stays in the home sparkline
+ *   and desktop widgets where it belongs.
  */
 export class NotificationKeepAlive {
   private context: common.UIAbilityContext;
@@ -49,14 +40,15 @@ export class NotificationKeepAlive {
   private continuousTaskId: number = -1;
   private continuousSlotType: notificationManager.SlotType | null = null;
   private fallbackPublished: boolean = false;
-  private lastPublishedKey: string = '';
-  private lastPublishMs: number = 0;
+  private lastPublishedStateKey: string = '';
   private cachedOpenAgent: WantAgent | null = null;
   private cachedDisconnectAgent: WantAgent | null = null;
   private disconnectNonce: string = '';
   private disconnectSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private onDisconnectAction: (() => void) | null = null;
   private lastSnapshot: NotificationStatusSnapshot | null = null;
+  private reacquireTimer: number = -1;
+  private reacquireAttempts: number = 0;
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -68,10 +60,6 @@ export class NotificationKeepAlive {
 
   isRunning(): boolean {
     return this.continuousRunning;
-  }
-
-  getActiveNotificationId(): number {
-    return this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
   }
 
   private generateNonce(): string {
@@ -164,6 +152,13 @@ export class NotificationKeepAlive {
     this.disconnectNonce = '';
   }
 
+  private clearReacquireTimer(): void {
+    if (this.reacquireTimer >= 0) {
+      clearTimeout(this.reacquireTimer);
+      this.reacquireTimer = -1;
+    }
+  }
+
   private registerCancelListener(): void {
     if (this.cancelRegistered) {
       return;
@@ -176,14 +171,26 @@ export class NotificationKeepAlive {
         this.continuousNotifId = -1;
         this.continuousTaskId = -1;
         this.continuousSlotType = null;
+        this.lastPublishedStateKey = '';
         if (this.active) {
-          this.reacquireSafe();
+          this.scheduleReacquire();
         }
       });
       this.cancelRegistered = true;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'register continuousTaskCancel failed: %{public}s', JSON.stringify(err));
     }
+  }
+
+  private scheduleReacquire(): void {
+    if (!this.active || this.reacquireTimer >= 0 || this.reacquireAttempts >= MAX_REACQUIRE_ATTEMPTS) {
+      return;
+    }
+    this.reacquireAttempts += 1;
+    this.reacquireTimer = setTimeout(() => {
+      this.reacquireTimer = -1;
+      this.reacquireSafe();
+    }, REACQUIRE_DEBOUNCE_MS);
   }
 
   private captureContinuousNotif(res: backgroundTaskManager.ContinuousTaskNotification | void): void {
@@ -211,20 +218,67 @@ export class NotificationKeepAlive {
     }
   }
 
-  async start(tunnelNameOrSnapshot: string | NotificationStatusSnapshot): Promise<void> {
-    const snapshot: NotificationStatusSnapshot = typeof tunnelNameOrSnapshot === 'string'
-      ? {
-          tunnelName: tunnelNameOrSnapshot,
-          state: TunnelState.CONNECTED,
-          rxRateBps: 0,
-          txRateBps: 0,
-          rxBytes: 0,
-          txBytes: 0,
-          uptimeSec: 0,
-        }
-      : tunnelNameOrSnapshot;
+  private stateBucket(state: number): string {
+    switch (state) {
+      case TunnelState.PREPARING:
+      case TunnelState.CONNECTING:
+        return 'connecting';
+      case TunnelState.RECONNECTING:
+        return 'reconnecting';
+      case TunnelState.STOPPING:
+        return 'stopping';
+      default:
+        return 'connected';
+    }
+  }
 
+  private formatTitle(snapshot: NotificationStatusSnapshot): string {
+    const name = snapshot.tunnelName || 'WireGuard';
+    const bucket = this.stateBucket(snapshot.state);
+    if (bucket === 'connecting') {
+      return `正在连接 ${name}`;
+    }
+    if (bucket === 'reconnecting') {
+      return `正在重连 ${name}`;
+    }
+    if (bucket === 'stopping') {
+      return `正在断开 ${name}`;
+    }
+    return `WireNext · ${name}`;
+  }
+
+  private formatBody(snapshot: NotificationStatusSnapshot): string {
+    const bucket = this.stateBucket(snapshot.state);
+    if (bucket === 'connecting') {
+      return '正在建立加密隧道…';
+    }
+    if (bucket === 'reconnecting') {
+      return '网络已变化，正在恢复连接…';
+    }
+    if (bucket === 'stopping') {
+      return '正在安全关闭隧道…';
+    }
+    return '已保护 · 加密隧道运行中';
+  }
+
+  private formatAdditionalText(snapshot: NotificationStatusSnapshot): string {
+    const bucket = this.stateBucket(snapshot.state);
+    if (bucket === 'connecting') {
+      return '连接中';
+    }
+    if (bucket === 'reconnecting') {
+      return '重连中';
+    }
+    if (bucket === 'stopping') {
+      return '断开中';
+    }
+    return '已保护';
+  }
+
+  async start(snapshot: NotificationStatusSnapshot): Promise<void> {
     this.active = true;
+    this.reacquireAttempts = 0;
+    this.clearReacquireTimer();
     this.lastSnapshot = snapshot;
     this.ensureDisconnectSubscriber();
     this.registerCancelListener();
@@ -242,15 +296,14 @@ export class NotificationKeepAlive {
         await this.cancelFallbackIfReplaced();
       }
     } catch (err) {
-      // On emulator or if background task is temporarily rejected, keep VPN working with single fallback notification
       hilog.warn(DOMAIN, TAG, 'startBackgroundRunning fallback: %{public}s', JSON.stringify(err));
     }
 
-    await this.publishStatusNotification(snapshot, true);
+    await this.publishIfStateChanged(snapshot);
   }
 
   private async reacquireSafe(): Promise<void> {
-    if (!this.active) {
+    if (!this.active || this.continuousRunning) {
       return;
     }
     try {
@@ -263,93 +316,34 @@ export class NotificationKeepAlive {
       this.continuousRunning = true;
       this.captureContinuousNotif(res);
       await this.cancelFallbackIfReplaced();
-      hilog.info(DOMAIN, TAG, 'Re-acquired continuous task notifId=%{public}d', this.continuousNotifId);
       if (this.lastSnapshot) {
-        await this.publishStatusNotification(this.lastSnapshot, true);
+        await this.publishIfStateChanged(this.lastSnapshot);
       }
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 're-acquire declined: %{public}s', JSON.stringify(err));
     }
   }
 
-  async update(snapshot: NotificationStatusSnapshot, force: boolean = false): Promise<void> {
+  async updateState(snapshot: NotificationStatusSnapshot): Promise<void> {
     if (!this.active) {
       return;
     }
     this.lastSnapshot = snapshot;
-    await this.publishStatusNotification(snapshot, force);
+    await this.publishIfStateChanged(snapshot);
   }
 
-  private formatTitle(snapshot: NotificationStatusSnapshot): string {
-    const name = snapshot.tunnelName || 'WireGuard';
-    switch (snapshot.state) {
-      case TunnelState.PREPARING:
-      case TunnelState.CONNECTING:
-        return `正在连接 ${name}`;
-      case TunnelState.RECONNECTING:
-        return `正在重连 ${name}`;
-      case TunnelState.STOPPING:
-        return `正在断开 ${name}`;
-      default:
-        return `WireNext · ${name}`;
+  private async publishIfStateChanged(snapshot: NotificationStatusSnapshot): Promise<void> {
+    const targetId = this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
+    const bucket = this.stateBucket(snapshot.state);
+    const stateKey = `${targetId}|${snapshot.tunnelName || 'WireGuard'}|${bucket}`;
+    // Strictly one publish per semantic state transition (zero periodic vibration!)
+    if (stateKey === this.lastPublishedStateKey) {
+      return;
     }
-  }
 
-  private formatBody(snapshot: NotificationStatusSnapshot): string {
-    switch (snapshot.state) {
-      case TunnelState.PREPARING:
-      case TunnelState.CONNECTING:
-        return '正在建立加密隧道…';
-      case TunnelState.RECONNECTING:
-        return '网络已变化，正在恢复连接…';
-      case TunnelState.STOPPING:
-        return '正在安全关闭隧道…';
-      default: {
-        const dur = snapshot.uptimeSec > 0 ? `  ·  ${formatDurationHms(snapshot.uptimeSec)}` : '';
-        const hasLiveRate = !snapshot.preferSummary && (snapshot.rxRateBps > 0 || snapshot.txRateBps > 0);
-        if (hasLiveRate) {
-          return `↓ ${formatRate(snapshot.rxRateBps)}  ↑ ${formatRate(snapshot.txRateBps)}${dur}`;
-        }
-        if (snapshot.rxBytes > 0 || snapshot.txBytes > 0) {
-          return `已保护 · 累计 ↓ ${formatBytes(snapshot.rxBytes)} ↑ ${formatBytes(snapshot.txBytes)}`;
-        }
-        return `已保护 · 加密通道运行中${dur}`;
-      }
-    }
-  }
-
-  private formatAdditionalText(snapshot: NotificationStatusSnapshot): string {
-    switch (snapshot.state) {
-      case TunnelState.PREPARING:
-      case TunnelState.CONNECTING:
-        return '连接中';
-      case TunnelState.RECONNECTING:
-        return '重连中';
-      case TunnelState.STOPPING:
-        return '断开中';
-      default:
-        return snapshot.uptimeSec > 0 ? formatDurationHms(snapshot.uptimeSec) : '已保护';
-    }
-  }
-
-  private async publishStatusNotification(snapshot: NotificationStatusSnapshot, force: boolean): Promise<void> {
     const title = this.formatTitle(snapshot);
     const text = this.formatBody(snapshot);
     const additionalText = this.formatAdditionalText(snapshot);
-    const targetId = this.getActiveNotificationId();
-    const key = `${targetId}|${snapshot.state}|${title}|${text}|${additionalText}`;
-    const now = Date.now();
-
-    if (!force) {
-      const sameContent = key === this.lastPublishedKey;
-      const elapsed = now - this.lastPublishMs;
-      if (sameContent && elapsed < HEARTBEAT_INTERVAL_MS) {
-        return;
-      }
-      if (!sameContent && elapsed < UPDATE_THROTTLE_MS) {
-        return;
-      }
-    }
 
     const openAgent = await this.getOpenAppAgent();
     const disconnectAgent = await this.getDisconnectAgent();
@@ -357,7 +351,7 @@ export class NotificationKeepAlive {
       this.continuousNotifId >= 0 &&
       this.continuousSlotType === notificationManager.SlotType.LIVE_VIEW;
 
-    const buildLiveViewReq = (includeButtons: boolean): notificationManager.NotificationRequest => {
+    const buildLiveViewReq = (includeButtons: boolean, useUpdateOnly: boolean): notificationManager.NotificationRequest => {
       const req: notificationManager.NotificationRequest = {
         id: this.continuousNotifId,
         wantAgent: openAgent,
@@ -366,6 +360,7 @@ export class NotificationKeepAlive {
         isAlertOnce: true,
         isStopwatch: false,
         tapDismissed: false,
+        updateOnly: useUpdateOnly,
         badgeNumber: 0,
         notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
         content: {
@@ -401,18 +396,29 @@ export class NotificationKeepAlive {
       if (isLiveViewSlot) {
         let published = false;
         try {
-          await notificationManager.publish(buildLiveViewReq(true));
+          await notificationManager.publish(buildLiveViewReq(true, true));
           published = true;
-          hilog.info(DOMAIN, TAG, 'Published single LIVE_VIEW notif with actionButton id=%{public}d',
-            this.continuousNotifId);
+          hilog.info(DOMAIN, TAG, 'Published silent LIVE_VIEW state=%{public}s id=%{public}d',
+            bucket, this.continuousNotifId);
         } catch (firstErr) {
           const fe = firstErr as BusinessError;
-          hilog.debug(DOMAIN, TAG, 'LIVE_VIEW actionButton rejected (code=%{public}d), retrying clean template',
-            fe.code ?? -1);
+          hilog.debug(DOMAIN, TAG, 'LIVE_VIEW updateOnly+btn skipped (code=%{public}d)', fe.code ?? -1);
         }
         if (!published) {
-          await notificationManager.publish(buildLiveViewReq(false));
-          hilog.info(DOMAIN, TAG, 'Published single LIVE_VIEW notif id=%{public}d', this.continuousNotifId);
+          try {
+            await notificationManager.publish(buildLiveViewReq(true, false));
+            published = true;
+            hilog.info(DOMAIN, TAG, 'Published silent LIVE_VIEW state=%{public}s id=%{public}d (fallback updateOnly=false)',
+              bucket, this.continuousNotifId);
+          } catch (secondErr) {
+            const se = secondErr as BusinessError;
+            hilog.debug(DOMAIN, TAG, 'LIVE_VIEW btn skipped (code=%{public}d), retrying clean', se.code ?? -1);
+          }
+        }
+        if (!published) {
+          await notificationManager.publish(buildLiveViewReq(false, false));
+          hilog.info(DOMAIN, TAG, 'Published silent LIVE_VIEW state=%{public}s id=%{public}d (no btn)',
+            bucket, this.continuousNotifId);
         }
       } else {
         const req: notificationManager.NotificationRequest = {
@@ -442,10 +448,10 @@ export class NotificationKeepAlive {
         };
         await notificationManager.publish(req);
         this.fallbackPublished = true;
-        hilog.info(DOMAIN, TAG, 'Published fallback BASIC_TEXT notif id=%{public}d', targetId);
+        hilog.info(DOMAIN, TAG, 'Published fallback silent notif state=%{public}s id=%{public}d',
+          bucket, targetId);
       }
-      this.lastPublishedKey = key;
-      this.lastPublishMs = now;
+      this.lastPublishedStateKey = stateKey;
     } catch (err) {
       const be = err as BusinessError;
       hilog.warn(DOMAIN, TAG, 'publish notification err (id=%{public}d slot=%{public}d code=%{public}d): %{public}s',
@@ -455,9 +461,10 @@ export class NotificationKeepAlive {
 
   async stop(): Promise<void> {
     this.active = false;
+    this.reacquireAttempts = 0;
+    this.clearReacquireTimer();
     this.lastSnapshot = null;
-    this.lastPublishedKey = '';
-    this.lastPublishMs = 0;
+    this.lastPublishedStateKey = '';
 
     if (this.cancelRegistered) {
       try {
