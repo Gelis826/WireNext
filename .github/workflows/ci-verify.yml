@@ -1,0 +1,99 @@
+name: Verify WireNext & Build HAP
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wirenext-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify-and-build-hap:
+    name: Test Rust Core & Build Unsigned Release HAP
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout WireNext
+        uses: actions/checkout@v4
+
+      - name: Secret & signing artifact leak check
+        shell: bash
+        run: |
+          set -euo pipefail
+          BAD_FILES="$(git ls-files | grep -E '\.(p12|p7b|cer|pem|key|csr|keystore|jks|conf|hap|hsp|app)$|^(signing|\.local)/' || true)"
+          if [[ -n "$BAD_FILES" ]]; then
+            echo "Forbidden tracked files detected:" >&2
+            echo "$BAD_FILES" >&2
+            exit 1
+          fi
+          BAD_CONTENT="$(git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|BEGIN CERTIFICATE|112\.26\.166\.252' -- ':!.github/workflows/*' || true)"
+          if [[ -n "$BAD_CONTENT" ]]; then
+            echo "Potential sensitive content detected:" >&2
+            echo "$BAD_CONTENT" >&2
+            exit 1
+          fi
+          echo "Leak check passed."
+
+      - name: Setup Rust toolchain (with OHOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos,x86_64-unknown-linux-ohos
+
+      - name: Cache Rust dependencies & targets
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml --lib
+
+      - name: Install Linux system dependencies for HarmonyOS toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev
+
+      - name: Setup HarmonyOS CLI tools
+        uses: ErBWs/setup-ohos@v2.0.0
+        with:
+          version: '26.0.1.450'
+          cache: true
+
+      - name: Cross-compile Rust wgcore (arm64-v8a + x86_64)
+        run: bash scripts/build-rust.sh --profile release --arch all
+
+      - name: Install HarmonyOS ohpm packages
+        run: ohpm install --all
+
+      - name: Assemble & verify unsigned release HAP
+        shell: bash
+        run: |
+          set -euo pipefail
+          hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=release --no-daemon
+          HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
+          test -f "$HAP"
+          python3 - "$HAP" <<'PY'
+          import sys, zipfile, re
+          hap = sys.argv[1]
+          with zipfile.ZipFile(hap) as z:
+              names = z.namelist()
+              for req in ("libs/arm64-v8a/libwg.so", "libs/x86_64/libwg.so"):
+                  assert req in names, f"Missing native library: {req}"
+              bad = [n for n in names if re.search(r"\.(p7b|cer|p12|pem|sf|rsa)$", n, re.I)]
+              assert not bad, f"Unexpected signing files in unsigned HAP: {bad}"
+          print("HAP dual-arch and unsigned check passed.")
+          PY
+
+      - name: Upload unsigned HAP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wirenext-release-unsigned-hap
+          path: entry/build/default/outputs/default/entry-default-unsigned.hap
+          retention-days: 7
+          if-no-files-found: error

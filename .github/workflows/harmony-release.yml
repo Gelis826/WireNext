@@ -1,0 +1,260 @@
+name: Publish WireNext Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.0.0 or latest)'
+        required: true
+        default: 'latest'
+        type: string
+      overwrite:
+        description: 'Overwrite an existing release asset if present'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wirenext-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  release-hap:
+    name: Build & Publish Unsigned Release HAP
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve release target
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TARGET_TAG="${{ inputs.tag }}"
+            OVERWRITE="${{ inputs.overwrite }}"
+            IS_ROLLING="false"
+            if [[ "$TARGET_TAG" == "latest" ]]; then
+              IS_ROLLING="true"
+              CHECKOUT_REF="main"
+            else
+              CHECKOUT_REF="$TARGET_TAG"
+            fi
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TARGET_TAG="${{ github.ref_name }}"
+            OVERWRITE="true"
+            IS_ROLLING="false"
+            CHECKOUT_REF="${{ github.sha }}"
+          else
+            TARGET_TAG="latest"
+            OVERWRITE="true"
+            IS_ROLLING="true"
+            CHECKOUT_REF="${{ github.sha }}"
+          fi
+
+          if [[ "$TARGET_TAG" != "latest" && ! "$TARGET_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag '$TARGET_TAG'; expected 'latest' or vX.Y.Z" >&2
+            exit 1
+          fi
+
+          echo "tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+          echo "overwrite=${OVERWRITE}" >> "$GITHUB_OUTPUT"
+          echo "is_rolling=${IS_ROLLING}" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Read app version metadata
+        id: appver
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          raw = open("AppScope/app.json5", "r", encoding="utf-8").read()
+          name_m = re.search(r'versionName["\']?\s*:\s*["\']([^"\']+)["\']', raw)
+          code_m = re.search(r'versionCode["\']?\s*:\s*(\d+)', raw)
+          if not name_m or not code_m:
+              raise SystemExit("Failed to parse versionName/versionCode from AppScope/app.json5")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version_name={name_m.group(1)}\n")
+              f.write(f"version_code={code_m.group(1)}\n")
+          PY
+
+      - name: Secret & signing artifact leak check
+        shell: bash
+        run: |
+          set -euo pipefail
+          BAD_FILES="$(git ls-files | grep -E '\.(p12|p7b|cer|pem|key|csr|keystore|jks|conf|hap|hsp|app)$|^(signing|\.local)/' || true)"
+          if [[ -n "$BAD_FILES" ]]; then
+            echo "Forbidden tracked files detected:" >&2
+            echo "$BAD_FILES" >&2
+            exit 1
+          fi
+          BAD_CONTENT="$(git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|BEGIN CERTIFICATE|112\.26\.166\.252' -- ':!.github/workflows/*' || true)"
+          if [[ -n "$BAD_CONTENT" ]]; then
+            echo "Potential sensitive content detected:" >&2
+            echo "$BAD_CONTENT" >&2
+            exit 1
+          fi
+          echo "Leak check passed."
+
+      - name: Setup Rust toolchain (with OHOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos,x86_64-unknown-linux-ohos
+
+      - name: Cache Rust dependencies & targets
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml --lib
+
+      - name: Install Linux system dependencies for HarmonyOS toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev
+
+      - name: Setup HarmonyOS CLI tools
+        uses: ErBWs/setup-ohos@v2.0.0
+        with:
+          version: '26.0.1.450'
+          cache: true
+
+      - name: Cross-compile Rust wgcore (arm64-v8a + x86_64)
+        run: bash scripts/build-rust.sh --profile release --arch all
+
+      - name: Install HarmonyOS ohpm packages
+        run: ohpm install --all
+
+      - name: Build & verify unsigned release HAP
+        shell: bash
+        run: |
+          set -euo pipefail
+          hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=release --no-daemon
+          HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
+          test -f "$HAP"
+          python3 - "$HAP" <<'PY'
+          import sys, zipfile, re
+          hap = sys.argv[1]
+          with zipfile.ZipFile(hap) as z:
+              names = z.namelist()
+              for req in ("libs/arm64-v8a/libwg.so", "libs/x86_64/libwg.so"):
+                  assert req in names, f"Missing native library: {req}"
+              bad = [n for n in names if re.search(r"\.(p7b|cer|p12|pem|sf|rsa)$", n, re.I)]
+              assert not bad, f"Unexpected signing files in unsigned HAP: {bad}"
+          print("HAP dual-arch and unsigned check passed.")
+          PY
+
+      - name: Prepare release artifacts & SHA-256 checksum
+        id: artifact
+        shell: bash
+        env:
+          TARGET_TAG: ${{ steps.target.outputs.tag }}
+          IS_ROLLING: ${{ steps.target.outputs.is_rolling }}
+          VERSION_NAME: ${{ steps.appver.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          if [[ "$IS_ROLLING" == "true" ]]; then
+            HAP_NAME="wirenext-v${VERSION_NAME}-unsigned.hap"
+          else
+            HAP_NAME="wirenext-${TARGET_TAG}-unsigned.hap"
+          fi
+          HAP_OUT="dist/release/${HAP_NAME}"
+          cp entry/build/default/outputs/default/entry-default-unsigned.hap "$HAP_OUT"
+          (cd dist/release && sha256sum "$HAP_NAME" > SHA256SUMS.txt)
+          cat dist/release/SHA256SUMS.txt
+          echo "hap_name=${HAP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "hap_out=${HAP_OUT}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync rolling latest tag to current commit
+        if: steps.target.outputs.is_rolling == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git tag -f latest HEAD
+          git push --force origin refs/tags/latest
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.target.outputs.tag }}
+          OVERWRITE_EXISTING: ${{ steps.target.outputs.overwrite }}
+          IS_ROLLING: ${{ steps.target.outputs.is_rolling }}
+          VERSION_NAME: ${{ steps.appver.outputs.version_name }}
+          VERSION_CODE: ${{ steps.appver.outputs.version_code }}
+          HAP_NAME: ${{ steps.artifact.outputs.hap_name }}
+          HAP_OUT: ${{ steps.artifact.outputs.hap_out }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUMS="dist/release/SHA256SUMS.txt"
+          SHA="$(awk '{print $1}' "$SUMS")"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          SIZE_BYTES="$(stat -c%s "$HAP_OUT")"
+          SIZE_MB="$(python3 -c "import sys; print(f'{int(sys.argv[1])/1048576:.2f}')" "$SIZE_BYTES")"
+
+          if [[ "$IS_ROLLING" == "true" ]]; then
+            RELEASE_TITLE="WireNext v${VERSION_NAME} (Latest)"
+            SUBTITLE="Rolling release built from \`main\` commit \`${SHORT_SHA}\` via GitHub Actions."
+          else
+            RELEASE_TITLE="WireNext ${TARGET_TAG}"
+            SUBTITLE="Release \`${TARGET_TAG}\` built from commit \`${SHORT_SHA}\` via GitHub Actions."
+          fi
+
+          cat > /tmp/release-notes.md <<EOF
+          ## ${RELEASE_TITLE}
+
+          ${SUBTITLE}
+
+          ### 核心特性
+          - **Rust BoringTun 0.7 原生引擎**：内置 \`arm64-v8a\` / \`x86_64\` 双架构静态库，无 Go 魔改运行时，支持单线程 \`poll\` 事件循环、Cryptokey Routing 与三级切网自动恢复。
+          - **HUKS 硬件级加密**：私钥、PSK 与配置经 \`HUKS AES-256-GCM\` 加密保存于本地沙箱，主进程与 \`VpnExtensionAbility\` 同 UID 解密，\`zeroize\` 擦除敏感内存。
+          - **5 种零权限导入**：支持 \`.conf\` 文件选择器、系统相机扫码、相册二维码离线识别（纯 Rust 解码）、剪贴板 \`PasteButton\` 安全控件导入与手动创建。
+          - **鸿蒙原生体验**：2×2 / 2×4 桌面服务卡片、桌面快捷方式、系统分享与碰一碰分享、单卡片静默常驻通知（支持一键断开）、深浅色自适应及圆圈 \`i\` 详情解耦 + 切换确认弹窗。
+          - **多端适配与最小权限**：覆盖手机 / 折叠屏 / 平板 / 二合一布局，仅申请 **3 项常规权限**（\`INTERNET\`、\`GET_NETWORK_INFO\`、\`KEEP_BACKGROUND_RUNNING\`），**0 项受限 ACL 权限**，零遥测。
+
+          ### 安装说明
+          - 附件 \`${HAP_NAME}\` 为 **GitHub Actions 云端构建的 Release 未签名双架构包**（不含任何个人签名证书或设备 UDID）。
+          - 需使用 **DevEco Studio** 或 \`hap-sign-tool\` 配合自有华为开发者调试证书签名后侧载安装（或等待华为应用市场 / 邀请测试上架）。
+
+          ### 校验信息
+          | 文件 | 大小 | SHA-256 |
+          | :--- | :--- | :--- |
+          | \`${HAP_NAME}\` | \`${SIZE_BYTES}\` bytes (${SIZE_MB} MB) | \`${SHA}\` |
+
+          > [隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html)
+          >
+          > "WireGuard" 为 Jason A. Donenfeld 的注册商标。WireNext 基于 MIT License 开源。
+          EOF
+
+          if gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            if [[ "$OVERWRITE_EXISTING" != "true" ]]; then
+              echo "Release $TARGET_TAG already exists; re-run with overwrite=true to replace assets." >&2
+              exit 1
+            fi
+            if [[ "$IS_ROLLING" == "true" ]]; then
+              OLD_ASSETS="$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
+              for asset in $OLD_ASSETS; do
+                if [[ "$asset" != "$HAP_NAME" && "$asset" != "SHA256SUMS.txt" ]]; then
+                  gh release delete-asset "$TARGET_TAG" "$asset" --repo "${{ github.repository }}" --yes || true
+                fi
+              done
+            fi
+            gh release upload "$TARGET_TAG" "$HAP_OUT" "$SUMS" --repo "${{ github.repository }}" --clobber
+            gh release edit "$TARGET_TAG" --repo "${{ github.repository }}" --title "$RELEASE_TITLE" --notes-file /tmp/release-notes.md --latest
+          else
+            gh release create "$TARGET_TAG" "$HAP_OUT" "$SUMS" --repo "${{ github.repository }}" --title "$RELEASE_TITLE" --notes-file /tmp/release-notes.md --latest
+          fi
