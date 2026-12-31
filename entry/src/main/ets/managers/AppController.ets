@@ -51,7 +51,6 @@ export class AppController {
   private keepAlive: NotificationKeepAlive | null = null;
   private pollTimer: number = -1;
   private foreground: boolean = false;
-  private lastNotifUpdateMs: number = 0;
   private lastFormUpdateMs: number = 0;
   private pendingExternalAction: ExternalAction | null = null;
   private externalSeqCounter: number = 0;
@@ -67,6 +66,9 @@ export class AppController {
     this.repo = new ProfileRepository(filesDir);
     this.vpnClient = new VpnClient(context);
     this.keepAlive = new NotificationKeepAlive(context);
+    this.keepAlive.setDisconnectHandler(() => {
+      this.disconnectActiveFromNotification();
+    });
 
     this.vpnClient.setOnDisconnect(() => {
       hilog.warn(DOMAIN, TAG, 'VPN RPC disconnected; will auto-reconnect on foreground');
@@ -148,9 +150,16 @@ export class AppController {
     // If permission was just granted while a tunnel is already connected, refresh keep-alive notification immediately
     if (!prev && enabled && this.store.telemetry.state === TunnelState.CONNECTED && this.keepAlive) {
       const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
-      await this.keepAlive.start(prof?.name ?? 'WireGuard');
+      await this.keepAlive.start({
+        tunnelName: prof?.name ?? 'WireGuard',
+        state: this.store.telemetry.state,
+        rxRateBps: this.store.telemetry.rxRateBps,
+        txRateBps: this.store.telemetry.txRateBps,
+        rxBytes: this.store.telemetry.rxBytes,
+        txBytes: this.store.telemetry.txBytes,
+        uptimeSec: this.store.telemetry.uptimeSec,
+      });
       this.store.keepAliveRunning = this.keepAlive.isRunning();
-      this.lastNotifUpdateMs = Date.now();
       diagLogs.add('I', TAG, 'Notification permission enabled; refreshed keep-alive notification');
     }
     return enabled;
@@ -171,6 +180,20 @@ export class AppController {
     this.foreground = false;
     // Save battery & follow arkts-performance redlines: stop UI polling in background
     this.stopForegroundPolling();
+    // Switch notification text to calm cumulative summary so rate never looks frozen in shade
+    if (this.store.telemetry.state === TunnelState.CONNECTED && this.keepAlive) {
+      const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
+      this.keepAlive.update({
+        tunnelName: prof?.name ?? 'WireGuard',
+        state: TunnelState.CONNECTED,
+        rxRateBps: 0,
+        txRateBps: 0,
+        rxBytes: this.store.telemetry.rxBytes,
+        txBytes: this.store.telemetry.txBytes,
+        uptimeSec: this.store.telemetry.uptimeSec,
+        preferSummary: true,
+      }, true);
+    }
   }
 
   onDestroy(): void {
@@ -254,15 +277,21 @@ export class AppController {
       this.pushFormSnapshot(false);
     }
 
-    // Keep DATA_TRANSFER continuous task notification fresh (~every 30s) when connected
-    if (snap.state === TunnelState.CONNECTED && this.keepAlive) {
+    // Update single ongoing notification cleanly with internal throttling
+    if (snapLive && this.keepAlive) {
       this.store.keepAliveRunning = this.keepAlive.isRunning();
-      const now = Date.now();
-      if (now - this.lastNotifUpdateMs > 30000) {
-        this.lastNotifUpdateMs = now;
-        const prof = this.getProfileById(snap.activeTunnelId);
-        this.keepAlive.updateTraffic(prof?.name ?? 'WireGuard', snap.rxBytes, snap.txBytes);
-      }
+      const prof = this.getProfileById(snap.activeTunnelId);
+      const stateChanged = prevState !== snap.state;
+      this.keepAlive.update({
+        tunnelName: prof?.name ?? 'WireGuard',
+        state: snap.state,
+        rxRateBps: this.store.telemetry.rxRateBps,
+        txRateBps: this.store.telemetry.txRateBps,
+        rxBytes: snap.rxBytes,
+        txBytes: snap.txBytes,
+        uptimeSec: snap.uptimeSec,
+        preferSummary: !this.foreground,
+      }, stateChanged);
     } else if (
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&
       this.keepAlive
@@ -270,6 +299,34 @@ export class AppController {
       this.repo?.setRunningHint(false);
       this.keepAlive.stop();
       this.store.keepAliveRunning = false;
+    }
+  }
+
+  async disconnectActiveFromNotification(): Promise<void> {
+    if (this.store.actionBusy) {
+      return;
+    }
+    const activeId = this.store.telemetry.activeTunnelId;
+    if (!activeId && this.store.telemetry.state === TunnelState.DISCONNECTED) {
+      await this.keepAlive?.stop();
+      this.store.keepAliveRunning = false;
+      return;
+    }
+    this.store.actionBusy = true;
+    try {
+      const prof = this.getProfileById(activeId);
+      diagLogs.add('I', TAG, `Disconnecting tunnel "${prof?.name ?? activeId}" from notification`);
+      await this.vpnClient?.stopTunnel();
+      await this.repo?.setRunningHint(false);
+      await this.keepAlive?.stop();
+      this.store.keepAliveRunning = false;
+      this.store.telemetry.resetToIdle();
+      this.pushFormSnapshot(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      hilog.warn(DOMAIN, TAG, 'disconnectActiveFromNotification err: %{public}s', msg);
+    } finally {
+      this.store.actionBusy = false;
     }
   }
 
@@ -335,9 +392,16 @@ export class AppController {
           return res.error;
         }
         await this.repo.setRunningHint(true);
-        await this.keepAlive?.start(prof?.name ?? 'WireGuard');
+        await this.keepAlive?.start({
+          tunnelName: prof?.name ?? 'WireGuard',
+          state: TunnelState.CONNECTING,
+          rxRateBps: 0,
+          txRateBps: 0,
+          rxBytes: 0,
+          txBytes: 0,
+          uptimeSec: 0,
+        });
         this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
-        this.lastNotifUpdateMs = Date.now();
         await this.syncFromExtension(true);
         this.pushFormSnapshot(true);
         return '';

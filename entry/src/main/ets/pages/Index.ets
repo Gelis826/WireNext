@@ -145,6 +145,8 @@ struct Index {
       } else {
         this.showImportSheet = true;
       }
+    } else if (item.action === 'disconnect_vpn') {
+      await appController.disconnectActiveFromNotification();
     } else if (item.action === 'scan_qr') {
       await this.handleScanQr();
     } else if (item.action === 'import_qr_image') {
