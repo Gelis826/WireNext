@@ -2,23 +2,23 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "WgLink WireGuard VPN Client"
+      "value": "WireNext WireGuard VPN Client"
     },
     {
       "name": "entry_ability_desc",
-      "value": "WgLink"
+      "value": "WireNext"
     },
     {
       "name": "vpn_ext_desc",
-      "value": "WgLink WireGuard Tunnel Service"
+      "value": "WireNext WireGuard Tunnel Service"
     },
     {
       "name": "form_ext_desc",
-      "value": "WgLink 桌面状态卡片"
+      "value": "WireNext 桌面状态卡片"
     },
     {
       "name": "widget_2x2_name",
-      "value": "WgLink 快捷开关"
+      "value": "WireNext 快捷开关"
     },
     {
       "name": "widget_2x2_desc",
@@ -26,7 +26,7 @@
     },
     {
       "name": "widget_2x4_name",
-      "value": "WgLink 隧道详情"
+      "value": "WireNext 隧道详情"
     },
     {
       "name": "widget_2x4_desc",

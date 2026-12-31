@@ -3,7 +3,7 @@ name = "wgcore"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "WgLink WireGuard core built on boringtun for HarmonyOS NEXT"
+description = "WireNext WireGuard core built on boringtun for HarmonyOS NEXT"
 
 [lib]
 name = "wgcore"

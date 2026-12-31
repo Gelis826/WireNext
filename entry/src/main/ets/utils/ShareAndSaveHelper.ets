@@ -49,7 +49,7 @@ export async function savePngBytesToGallery(
   pngBytes: ArrayBuffer,
   baseName: string
 ): Promise<void> {
-  const safeName = baseName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wglink_qr';
+  const safeName = baseName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext_qr';
   const tempPath = `${context.cacheDir}/${safeName}_${Date.now()}.png`;
   const file = await fs.open(tempPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
   try {
@@ -80,7 +80,7 @@ export async function shareConfViaSystemShare(
   tunnelName: string,
   confText: string
 ): Promise<boolean> {
-  const safeName = tunnelName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wglink';
+  const safeName = tunnelName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
   const tempPath = `${context.cacheDir}/${safeName}.conf`;
   const bytes = util.TextEncoder.create().encodeInto(confText);
   const file = await fs.open(tempPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
@@ -129,7 +129,7 @@ export function registerKnockShare(
     }
     const cb = (target: harmonyShare.SharableTarget): void => {
       getConfText().then(async (confText: string) => {
-        const safeName = tunnelName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wglink';
+        const safeName = tunnelName.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
         const tempPath = `${context.cacheDir}/${safeName}_knock.conf`;
         const bytes = util.TextEncoder.create().encodeInto(confText);
         const file = await fs.open(tempPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);

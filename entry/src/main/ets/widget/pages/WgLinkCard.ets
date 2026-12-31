@@ -4,7 +4,7 @@ let cardStorage = new LocalStorage();
 @Component
 struct WgLinkCard {
   @LocalStorageProp('tunnelId') tunnelId: string = '';
-  @LocalStorageProp('tunnelName') tunnelName: string = 'WgLink';
+  @LocalStorageProp('tunnelName') tunnelName: string = 'WireNext';
   @LocalStorageProp('state') state: number = 0;
   @LocalStorageProp('stateLabel') stateLabel: string = '未连接';
   @LocalStorageProp('endpoint') endpoint: string = '';

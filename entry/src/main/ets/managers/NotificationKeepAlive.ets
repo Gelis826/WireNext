@@ -126,7 +126,7 @@ export class NotificationKeepAlive {
         content: {
           notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
           normal: {
-            title: `WgLink · ${tunnelName || 'WireGuard'}`,
+            title: `WireNext · ${tunnelName || 'WireGuard'}`,
             text: `${statusText} · ${traffic}`,
           },
         },

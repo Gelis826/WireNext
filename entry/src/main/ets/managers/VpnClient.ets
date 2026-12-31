@@ -134,7 +134,7 @@ export class VpnClient {
             settled = true;
             hilog.error(DOMAIN, TAG, 'RPC connect failed code=%{public}d', code);
             if (code === 16000002) {
-              reject(new Error('请在系统弹窗中允许 WgLink 创建 VPN 连接'));
+              reject(new Error('请在系统弹窗中允许 WireNext 创建 VPN 连接'));
             } else {
               reject(new Error(`无法连接 VPN 服务（错误码 ${code}）`));
             }

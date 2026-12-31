@@ -405,7 +405,7 @@ struct Index {
       const confText = await appController.exportConfigText(id);
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
-      const safeName = name.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wglink';
+      const safeName = name.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
       const uris = await docPicker.save({
         newFileNames: [`${safeName}.conf`],
       });
@@ -596,7 +596,7 @@ struct Index {
   @Builder
   private topHeaderBar() {
     Row({ space: 10 }) {
-      Text('WgLink')
+      Text('WireNext')
         .fontSize(26)
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))

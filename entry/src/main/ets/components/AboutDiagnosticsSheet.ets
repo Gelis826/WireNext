@@ -119,7 +119,7 @@ export struct AboutDiagnosticsSheet {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.save({
-        newFileNames: [`wglink_diag_${Date.now()}.log`],
+        newFileNames: [`wirenext_diag_${Date.now()}.log`],
       });
       if (!uris || uris.length === 0) {
         return;
@@ -228,7 +228,7 @@ export struct AboutDiagnosticsSheet {
         .backgroundColor('#FFFFFF')
 
       Column({ space: 4 }) {
-        Text('感谢支持 WgLink 持续维护')
+        Text('感谢支持 WireNext 持续维护')
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
@@ -254,7 +254,7 @@ export struct AboutDiagnosticsSheet {
               .height(54)
               .borderRadius(14)
             Column({ space: 3 }) {
-              Text('WgLink')
+              Text('WireNext')
                 .fontSize(19)
                 .fontWeight(FontWeight.Bold)
                 .fontColor($r('app.color.text_primary'))

@@ -1,6 +1,6 @@
-# WgLink — 鸿蒙原生 WireGuard 客户端技术方案（V1.0）
+# WireNext — 鸿蒙原生 WireGuard 客户端技术方案（V1.0）
 
-- **项目名称**：WgLink
+- **项目名称**：WireNext
 - **包名**：`dev.gelis.wglink`
 - **架构路线**：ArkTS + ArkUI（Stage / HDS）+ HarmonyOS RPC + C++ NAPI + Rust（`boringtun`）+ `VpnExtensionAbility`
 
