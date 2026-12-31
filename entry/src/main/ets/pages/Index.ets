@@ -505,6 +505,8 @@ struct Index {
     AboutDiagnosticsSheet({
       telemetry: this.store.telemetry,
       keepAliveRunning: this.store.keepAliveRunning,
+      notificationEnabled: this.store.notificationEnabled,
+      foregroundEpoch: this.store.foregroundEpoch,
     })
   }
 

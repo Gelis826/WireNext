@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import wg from 'libwg.so';
 import {
@@ -36,6 +37,8 @@ export class AppStore {
   @Trace bottomInsetVp: number = 0;
   @Trace lastCrashed: boolean = false;
   @Trace keepAliveRunning: boolean = false;
+  @Trace notificationEnabled: boolean = false;
+  @Trace foregroundEpoch: number = 0;
   @Trace externalActionSeq: number = 0;
   readonly telemetry: LiveTelemetryVM = new LiveTelemetryVM();
 }
@@ -118,6 +121,7 @@ export class AppController {
       if (shouldReconnect) {
         await this.syncFromExtension(true);
       }
+      this.refreshNotificationPermission();
       this.pushFormSnapshot(true);
     } finally {
       this.store.loading = false;
@@ -127,8 +131,35 @@ export class AppController {
     }
   }
 
+  async refreshNotificationPermission(): Promise<boolean> {
+    const prev = this.store.notificationEnabled;
+    let enabled = false;
+    try {
+      enabled = await Promise.race<boolean>([
+        notificationManager.isNotificationEnabled(),
+        new Promise<boolean>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('timeout')), 1500);
+        }),
+      ]);
+    } catch (_) {
+      enabled = false;
+    }
+    this.store.notificationEnabled = enabled;
+    // If permission was just granted while a tunnel is already connected, refresh keep-alive notification immediately
+    if (!prev && enabled && this.store.telemetry.state === TunnelState.CONNECTED && this.keepAlive) {
+      const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
+      await this.keepAlive.start(prof?.name ?? 'WireGuard');
+      this.store.keepAliveRunning = this.keepAlive.isRunning();
+      this.lastNotifUpdateMs = Date.now();
+      diagLogs.add('I', TAG, 'Notification permission enabled; refreshed keep-alive notification');
+    }
+    return enabled;
+  }
+
   async onForeground(): Promise<void> {
     this.foreground = true;
+    this.store.foregroundEpoch += 1;
+    this.refreshNotificationPermission();
     const shouldReconnect = this.vpnClient?.isBound() === true || (await this.repo?.getRunningHint()) === true;
     if (shouldReconnect) {
       this.syncFromExtension(true);

@@ -1,9 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { connection } from '@kit.NetworkKit';
-import { notificationManager } from '@kit.NotificationKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import wg from 'libwg.so';
+import { appController } from '../managers/AppController';
 import {
   formatHandshakeAgo,
   getStateLabel,
@@ -19,14 +19,20 @@ const REPO_URL: string = 'https://github.com/Gelis826/wglink';
 export struct AboutDiagnosticsSheet {
   @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
   @Param keepAliveRunning: boolean = false;
+  @Param notificationEnabled: boolean = false;
+  @Param foregroundEpoch: number = 0;
   @Local netLabel: string = '检测中…';
-  @Local notifEnabled: boolean = false;
   @Local kernelVer: string = '';
   @Local logText: string = '';
   @Local showDonateModal: boolean = false;
 
   aboutToAppear(): void {
     this.kernelVer = wg.getVersion();
+    this.refreshDiagnostics();
+  }
+
+  @Monitor('foregroundEpoch')
+  onForegroundEpochChanged(): void {
     this.refreshDiagnostics();
   }
 
@@ -68,11 +74,7 @@ export struct AboutDiagnosticsSheet {
   }
 
   private async refreshNotifStatus(): Promise<void> {
-    try {
-      this.notifEnabled = await this.withTimeout(notificationManager.isNotificationEnabled(), 1500);
-    } catch (_) {
-      this.notifEnabled = false;
-    }
+    await appController.refreshNotificationPermission();
   }
 
   private async refreshNetworkStatus(): Promise<void> {
@@ -457,9 +459,9 @@ export struct AboutDiagnosticsSheet {
 
           Row({ space: 10 }) {
             Text('通知权限').fontSize(14).fontColor($r('app.color.text_secondary'))
-            Text(this.notifEnabled ? '已开启' : '未开启')
+            Text(this.notificationEnabled ? '已开启' : '未开启')
               .fontSize(14).fontWeight(FontWeight.Medium)
-              .fontColor(this.notifEnabled ? $r('app.color.status_connected') : $r('app.color.status_pending'))
+              .fontColor(this.notificationEnabled ? $r('app.color.status_connected') : $r('app.color.status_pending'))
               .layoutWeight(1).textAlign(TextAlign.End)
           }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
           Divider().color($r('app.color.divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
