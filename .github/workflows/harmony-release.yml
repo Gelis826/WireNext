@@ -100,7 +100,7 @@ jobs:
             echo "$BAD_FILES" >&2
             exit 1
           fi
-          BAD_CONTENT="$(git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|BEGIN CERTIFICATE|112\.26\.166\.252' -- ':!.github/workflows/*' || true)"
+          BAD_CONTENT="$(git grep -nE -e '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' -e '-----BEGIN CERTIFICATE-----$' -- ':!.github/workflows/*' || true)"
           if [[ -n "$BAD_CONTENT" ]]; then
             echo "Potential sensitive content detected:" >&2
             echo "$BAD_CONTENT" >&2

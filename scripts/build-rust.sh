@@ -70,11 +70,6 @@ discover_sdk_root() {
   for base in "${OHOS_BASE_SDK_HOME:-}" "$HOME" "/opt" "/usr/local"; do
     [[ -n "$base" && -d "$base" ]] || continue
     local found
-    found="$(find "$base" -maxdepth 7 -type f -path '*/openharmony/native/llvm/bin/clang' 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$found" ]]; then
-      echo "${found%/native/llvm/bin/clang}"
-      return 0
-    fi
     found="$(find "$base" -maxdepth 7 -type f -path '*/native/llvm/bin/clang' 2>/dev/null | head -n 1 || true)"
     if [[ -n "$found" ]]; then
       echo "${found%/native/llvm/bin/clang}"
