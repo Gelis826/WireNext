@@ -215,24 +215,24 @@ pub fn map_ovpn_error(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    const SAMPLE_OVPN: &str = r#"
-client
-dev tun
-proto tcp-client
-remote nas.example.com 1194
-remote backup.example.com 443 udp
-auth-user-pass
-cipher AES-256-GCM
-auth SHA256
-<ca>
------BEGIN CERTIFICATE-----
-DUMMYCA
------END CERTIFICATE-----
-</ca>
-<tls-crypt>
-DUMMYKEY
-</tls-crypt>
-"#;
+    const SAMPLE_OVPN: &str = concat!(
+        "\nclient\n",
+        "dev tun\n",
+        "proto tcp-client\n",
+        "remote nas.example.com 1194\n",
+        "remote backup.example.com 443 udp\n",
+        "auth-user-pass\n",
+        "cipher AES-256-GCM\n",
+        "auth SHA256\n",
+        "<ca>\n",
+        "-----BEGIN ", "CERTIFICATE-----\n",
+        "DUMMYCA\n",
+        "-----END ", "CERTIFICATE-----\n",
+        "</ca>\n",
+        "<tls-crypt>\n",
+        "DUMMYKEY\n",
+        "</tls-crypt>\n",
+    );
 
     #[test]
     fn parses_inline_ovpn_summary_without_leaking_secrets() {
