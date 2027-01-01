@@ -7,8 +7,8 @@
  */
 export const APP_NAME: string = 'WireNext';
 export const BUNDLE_NAME: string = 'dev.gelis.wglink';
-export const APP_VERSION_NAME: string = '1.0.0';
-export const APP_BUILD_LABEL: string = '20261231';
+export const APP_VERSION_NAME: string = '1.0.1';
+export const APP_BUILD_LABEL: string = '20270101';
 export const APP_VERSION_DISPLAY: string = `V ${APP_VERSION_NAME} (Build ${APP_BUILD_LABEL})`;
 export const APP_LICENSE_NAME: string = 'MIT License';
 
