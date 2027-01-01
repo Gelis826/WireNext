@@ -14,6 +14,7 @@ import {
 import { buildConfFromDraft, extractDraftFromConf, ProfileRepository } from '../storage/ProfileRepository';
 import { VpnClient } from './VpnClient';
 import { NotificationKeepAlive, NotificationStatusSnapshot } from './NotificationKeepAlive';
+import { StatusBarTrayManager, TrayProfileBrief, TraySnapshot } from './StatusBarTrayManager';
 import { FormSyncHelper } from '../formability/FormSyncHelper';
 import { consentStore } from '../storage/ConsentStore';
 import { cleanupCachedConfFiles } from '../utils/ShareAndSaveHelper';
@@ -68,6 +69,7 @@ export class AppController {
   private repo: ProfileRepository | null = null;
   private vpnClient: VpnClient | null = null;
   private keepAlive: NotificationKeepAlive | null = null;
+  private tray: StatusBarTrayManager | null = null;
   private pollTimer: number = -1;
   private foreground: boolean = false;
   private lastFormUpdateMs: number = 0;
@@ -145,6 +147,89 @@ export class AppController {
       hilog.warn(DOMAIN, TAG, 'VPN RPC disconnected; will auto-reconnect on foreground');
       diagLogs.add('W', TAG, 'VPN RPC disconnected');
     });
+
+    this.tray = new StatusBarTrayManager(context, {
+      getSnapshot: (): TraySnapshot => this.buildTraySnapshot(),
+      onRaiseWindow: () => {
+        this.raiseMainWindow();
+      },
+      onToggleActive: (targetId: string) => {
+        this.toggleTunnel(targetId).catch(() => {});
+      },
+      onReconnect: () => {
+        this.reconnectActive().catch(() => {});
+      },
+      onSwitchTunnel: (targetId: string) => {
+        if (this.getActiveLiveTunnel() && this.store.telemetry.activeTunnelId !== targetId) {
+          this.switchAndConnectTunnel(targetId).catch(() => {});
+        } else {
+          this.selectProfile(targetId).catch(() => {});
+        }
+      },
+      onQuitApp: () => {
+        this.quitFromTray().catch(() => {});
+      },
+    });
+  }
+
+  private buildTraySnapshot(): TraySnapshot {
+    const briefs: TrayProfileBrief[] = this.store.profiles.map((p: TunnelProfileVM): TrayProfileBrief => {
+      return {
+        id: p.id,
+        name: p.name,
+        address: p.addresses.length > 0 ? p.addresses[0] : '',
+      };
+    });
+    return {
+      state: this.store.telemetry.state,
+      activeTunnelId: this.store.telemetry.activeTunnelId,
+      selectedId: this.store.selectedId,
+      profiles: briefs,
+      rxRateBps: this.store.telemetry.rxRateBps,
+      txRateBps: this.store.telemetry.txRateBps,
+      uptimeSec: this.store.telemetry.uptimeSec,
+    };
+  }
+
+  private syncTray(forceHover: boolean = false): void {
+    this.tray?.sync(this.buildTraySnapshot(), forceHover);
+  }
+
+  private raiseMainWindow(): void {
+    const win = this.mainWindow;
+    if (win) {
+      try {
+        win.recover().catch(() => {});
+      } catch (_) {}
+      try {
+        win.showWindow().catch(() => {});
+      } catch (_) {}
+    }
+    const ctx = this.context;
+    if (ctx) {
+      ctx.startAbility({
+        bundleName: ctx.abilityInfo.bundleName,
+        abilityName: 'EntryAbility',
+      }).catch(() => {});
+    }
+  }
+
+  private async quitFromTray(): Promise<void> {
+    if (this.isLiveState(this.store.telemetry.state)) {
+      try {
+        await this.vpnClient?.stopTunnel();
+      } catch (_) {}
+      try {
+        await this.repo?.setRunningHint(false);
+      } catch (_) {}
+      try {
+        await this.keepAlive?.stop();
+      } catch (_) {}
+      this.store.keepAliveRunning = false;
+      this.store.telemetry.resetToIdle();
+    }
+    this.tray?.stop();
+    this.context?.terminateSelf().catch(() => {});
   }
 
   async acceptPrivacy(): Promise<void> {
@@ -211,6 +296,7 @@ export class AppController {
       }
       this.refreshNotificationPermission();
       this.pushFormSnapshot(true);
+      await this.tray?.start();
     } finally {
       this.store.loading = false;
       if (this.pendingExternalAction && this.externalActionListener) {
@@ -292,6 +378,7 @@ export class AppController {
   onDestroy(): void {
     this.foreground = false;
     this.stopForegroundPolling();
+    this.tray?.stop();
     if (this.context) {
       cleanupCachedConfFiles(this.context).catch(() => {});
     }
@@ -344,6 +431,9 @@ export class AppController {
       effectiveState === TunnelState.CONNECTED ? this.store.telemetry.rxRateBps : 0,
       effectiveState === TunnelState.CONNECTED ? this.store.telemetry.txRateBps : 0
     ).catch(() => {});
+    if (force) {
+      this.syncTray(true);
+    }
   }
 
   async syncFromExtension(tryReconnect: boolean): Promise<void> {
