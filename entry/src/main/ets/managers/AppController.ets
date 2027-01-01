@@ -365,6 +365,9 @@ export class AppController {
     if (this.isLiveState(this.store.telemetry.state)) {
       this.refreshKeepAliveStatus().catch(() => {});
     }
+    if (this.tray && !this.tray.isActive() && StatusBarTrayManager.hasSystemCapability()) {
+      this.tray.start().catch(() => {});
+    }
     this.startForegroundPolling();
   }
 

@@ -125,19 +125,34 @@ export class StatusBarTrayManager {
   }
 
   private async checkSupported(): Promise<boolean> {
-    if (!StatusBarTrayManager.hasSystemCapability()) {
+    let devType = 'unknown';
+    let apiVer = 0;
+    try {
+      devType = deviceInfo.deviceType;
+      apiVer = deviceInfo.sdkApiVersion;
+    } catch (_) {}
+    const hasCap = StatusBarTrayManager.hasSystemCapability();
+    if (!hasCap) {
+      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=false`;
+      hilog.info(DOMAIN, TAG, '%{public}s', msg);
+      diagLogs.add('I', TAG, msg);
       return false;
     }
     try {
-      if (deviceInfo.sdkApiVersion >= 26) {
+      if (apiVer >= 26) {
         const supported = await statusBarManager.isStatusBarCapabilitySupported(this.context);
-        if (!supported) {
-          hilog.info(DOMAIN, TAG, 'StatusBarManager runtime check returned false');
-        }
+        const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=true isSupported=${supported}`;
+        hilog.info(DOMAIN, TAG, '%{public}s', msg);
+        diagLogs.add('I', TAG, msg);
         return supported;
       }
+      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=true isSupported=assumed`;
+      hilog.info(DOMAIN, TAG, '%{public}s', msg);
+      diagLogs.add('I', TAG, msg);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'isStatusBarCapabilitySupported warn: %{public}s', String(err));
+      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=true isSupportedErr=${String(err)}`;
+      hilog.warn(DOMAIN, TAG, '%{public}s', msg);
+      diagLogs.add('W', TAG, msg);
     }
     return true;
   }

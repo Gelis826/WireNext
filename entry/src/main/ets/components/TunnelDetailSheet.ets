@@ -526,7 +526,7 @@ export struct TunnelDetailSheet {
         }
       }
       .width('100%')
-      .constraintSize(this.isInlinePanel ? { maxWidth: 720 } : undefined)
+      .constraintSize(this.isInlinePanel ? { maxWidth: 720 } : {})
       .padding({ left: this.isInlinePanel ? 24 : 16, right: this.isInlinePanel ? 24 : 16, top: 4, bottom: 8 })
     }
     .width('100%')

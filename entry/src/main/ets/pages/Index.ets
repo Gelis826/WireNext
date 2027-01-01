@@ -883,30 +883,39 @@ struct Index {
   @Builder
   private topHeaderBar() {
     Row({ space: this.store.isFreeWindowDecorHidden && this.store.windowWidthVp < 420 ? 8 : 10 }) {
-      // Dedicated drag + double-click region (sibling of buttons so clicks never conflict)
-      Row() {
+      if (this.store.isFreeWindowDecorHidden) {
+        // Dedicated drag + double-click region on 2in1 / tablet freeform only (zero handlers on phone)
+        Row() {
+          Text('WireNext')
+            .fontSize(this.store.windowWidthVp < 420 ? 22 : 26)
+            .fontWeight(FontWeight.Bold)
+            .letterSpacing(-0.4)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Blank()
+        }
+        .layoutWeight(1)
+        .height('100%')
+        .alignItems(VerticalAlign.Center)
+        .onTouch((event: TouchEvent) => {
+          this.handleTitleBarTouch(event);
+        })
+        .gesture(
+          TapGesture({ count: 2 }).onAction(() => {
+            appController.toggleWindowMaximize();
+          })
+        )
+      } else {
         Text('WireNext')
-          .fontSize(this.store.isFreeWindowDecorHidden && this.store.windowWidthVp < 420 ? 22 : 26)
+          .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .letterSpacing(-0.4)
           .fontColor($r('app.color.text_primary'))
+          .layoutWeight(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Blank()
       }
-      .layoutWeight(1)
-      .height('100%')
-      .alignItems(VerticalAlign.Center)
-      .onTouch((event: TouchEvent) => {
-        this.handleTitleBarTouch(event);
-      })
-      .gesture(
-        TapGesture({ count: 2 }).onAction(() => {
-          if (this.store.isFreeWindowDecorHidden) {
-            appController.toggleWindowMaximize();
-          }
-        })
-      )
 
       Button() {
         SymbolGlyph($r('sys.symbol.info_circle'))
@@ -964,7 +973,7 @@ struct Index {
       })
     }
     .width('100%')
-    .height(this.store.isFreeWindowDecorHidden ? this.fusedBarHeightVp : undefined)
+    .height(this.store.isFreeWindowDecorHidden ? this.fusedBarHeightVp : this.effectiveTopInsetVp + 58)
     .alignItems(VerticalAlign.Center)
     .padding({
       left: Math.max(this.store.isFreeWindowDecorHidden ? 16 : 20, this.store.leftInsetVp + 16),
