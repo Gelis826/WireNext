@@ -11,6 +11,9 @@ const TAG: string = 'EntryAbility';
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
   private killWatcherRegistered: boolean = false;
+  private onAvoidAreaChangeCb: ((opts: window.AvoidAreaOptions) => void) | null = null;
+  private onWindowSizeChangeCb: ((size: window.Size) => void) | null = null;
+  private onTitleBtnRectChangeCb: ((rect: window.TitleButtonRect) => void) | null = null;
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
@@ -19,6 +22,11 @@ export default class EntryAbility extends UIAbility {
     appController.setPrivacyAcceptedListener(() => {
       this.registerKillWatcher();
     });
+
+    // Follow system color mode explicitly on cold launch to minimize flash/mismatch
+    try {
+      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    } catch (_) {}
 
     // Sync initial color mode flag
     const cm = this.context.config.colorMode;
@@ -111,16 +119,78 @@ export default class EntryAbility extends UIAbility {
   private setupImmersiveWindow(win: window.Window): void {
     try {
       win.setWindowLayoutFullScreen(true);
+      this.applyWindowLimits(win);
       this.updateAvoidAreas(win);
+      this.updateWindowDecor(win);
       this.updateBreakpoint(win);
-      win.on('avoidAreaChange', () => {
+      this.onAvoidAreaChangeCb = () => {
         this.updateAvoidAreas(win);
-      });
-      win.on('windowSizeChange', () => {
-        this.updateBreakpoint(win);
-      });
+      };
+      this.onWindowSizeChangeCb = (size: window.Size) => {
+        this.updateBreakpoint(win, size.width, size.height);
+        this.updateWindowDecor(win);
+      };
+      this.onTitleBtnRectChangeCb = (rect: window.TitleButtonRect) => {
+        this.applyTitleButtonRect(rect);
+      };
+      win.on('avoidAreaChange', this.onAvoidAreaChangeCb);
+      win.on('windowSizeChange', this.onWindowSizeChangeCb);
+      try {
+        win.on('windowTitleButtonRectChange', this.onTitleBtnRectChangeCb);
+      } catch (_) {}
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'setupImmersiveWindow warn: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private applyWindowLimits(win: window.Window): void {
+    try {
+      const uiCtx = win.getUIContext();
+      const minW = Math.round(uiCtx.vp2px(360));
+      const minH = Math.round(uiCtx.vp2px(480));
+      win.setWindowLimits({
+        minWidth: minW,
+        minHeight: minH,
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  private applyTitleButtonRect(rect: window.TitleButtonRect | undefined): void {
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      appController.store.titleBtnRightVp = 0;
+      appController.store.titleBtnTopVp = 0;
+      appController.store.titleBtnHeightVp = 0;
+      return;
+    }
+    appController.store.titleBtnRightVp = Math.max(0, rect.width);
+    appController.store.titleBtnTopVp = Math.max(0, rect.top);
+    appController.store.titleBtnHeightVp = Math.max(0, rect.height);
+  }
+
+  private updateWindowDecor(win: window.Window): void {
+    try {
+      const devType = deviceInfo.deviceType;
+      if (devType !== '2in1' && devType !== 'tablet') {
+        appController.store.decorHeightVp = 0;
+        this.applyTitleButtonRect(undefined);
+        return;
+      }
+      if (devType === '2in1') {
+        try {
+          win.setWindowDecorVisible(true);
+        } catch (_) {}
+      }
+      const decorH = win.getWindowDecorHeight();
+      appController.store.decorHeightVp = decorH > 0 ? decorH : 0;
+      try {
+        const rect = win.getTitleButtonRect();
+        this.applyTitleButtonRect(rect);
+      } catch (_) {
+        this.applyTitleButtonRect(undefined);
+      }
+    } catch (_) {
+      appController.store.decorHeightVp = 0;
+      this.applyTitleButtonRect(undefined);
     }
   }
 
@@ -129,17 +199,32 @@ export default class EntryAbility extends UIAbility {
       const uiCtx = win.getUIContext();
       const sysArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const navArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      appController.store.topInsetVp = uiCtx.px2vp(sysArea.topRect.height);
-      appController.store.bottomInsetVp = uiCtx.px2vp(navArea.bottomRect.height);
+      const cutArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      const topPx = Math.max(sysArea.topRect.height, cutArea.topRect.height);
+      const bottomPx = Math.max(navArea.bottomRect.height, sysArea.bottomRect.height, cutArea.bottomRect.height);
+      const leftPx = Math.max(sysArea.leftRect.width, cutArea.leftRect.width);
+      const rightPx = Math.max(sysArea.rightRect.width, cutArea.rightRect.width);
+      appController.store.topInsetVp = uiCtx.px2vp(topPx);
+      appController.store.bottomInsetVp = uiCtx.px2vp(bottomPx);
+      appController.store.leftInsetVp = uiCtx.px2vp(leftPx);
+      appController.store.rightInsetVp = uiCtx.px2vp(rightPx);
     } catch (_) {}
   }
 
-  private updateBreakpoint(win: window.Window): void {
+  private updateBreakpoint(win: window.Window, widthPxArg?: number, heightPxArg?: number): void {
     try {
-      const props = win.getWindowProperties();
       const uiCtx = win.getUIContext();
-      const widthVp = uiCtx.px2vp(props.windowRect.width);
-      const heightVp = uiCtx.px2vp(props.windowRect.height);
+      let widthPx = widthPxArg ?? 0;
+      let heightPx = heightPxArg ?? 0;
+      if (widthPx <= 0 || heightPx <= 0) {
+        const props = win.getWindowProperties();
+        widthPx = props.windowRect.width;
+        heightPx = props.windowRect.height;
+      }
+      const widthVp = uiCtx.px2vp(widthPx);
+      const heightVp = uiCtx.px2vp(heightPx);
+      appController.store.windowWidthVp = widthVp;
+      appController.store.windowHeightVp = heightVp;
       if (widthVp <= 320) {
         appController.store.breakPoint = 'xs';
       } else if (widthVp < 600) {
@@ -149,10 +234,10 @@ export default class EntryAbility extends UIAbility {
       } else {
         appController.store.breakPoint = 'lg';
       }
-      // Guard against landscape phone trap: require tablet/2in1 OR tall enough viewport (>=500vp)
+      // Require >= 720vp width + minimum height guard so 600vp splits and ultra-flat windows stay single-column
       const devType = deviceInfo.deviceType;
       const largeForm = devType === 'tablet' || devType === '2in1';
-      appController.store.isWideSplit = widthVp >= 600 && (largeForm || heightVp >= 500);
+      appController.store.isWideSplit = widthVp >= 720 && (largeForm ? heightVp >= 420 : heightVp >= 500);
     } catch (_) {}
   }
 
@@ -189,6 +274,27 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
+    if (this.mainWindow) {
+      try {
+        if (this.onAvoidAreaChangeCb) {
+          this.mainWindow.off('avoidAreaChange', this.onAvoidAreaChangeCb);
+        }
+      } catch (_) {}
+      try {
+        if (this.onWindowSizeChangeCb) {
+          this.mainWindow.off('windowSizeChange', this.onWindowSizeChangeCb);
+        }
+      } catch (_) {}
+      try {
+        if (this.onTitleBtnRectChangeCb) {
+          this.mainWindow.off('windowTitleButtonRectChange', this.onTitleBtnRectChangeCb);
+        }
+      } catch (_) {}
+      this.onAvoidAreaChangeCb = null;
+      this.onWindowSizeChangeCb = null;
+      this.onTitleBtnRectChangeCb = null;
+      this.mainWindow = null;
+    }
     appController.setPrivacyAcceptedListener(null);
     appController.onDestroy();
   }

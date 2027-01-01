@@ -11,8 +11,9 @@ const FALLBACK_NOTIFICATION_ID: number = 9001;
 const DISCONNECT_ACTION_EVENT: string = 'dev.gelis.wglink.ACTION_DISCONNECT';
 const REQ_CODE_OPEN_APP: number = 1001;
 const REQ_CODE_DISCONNECT: number = 1002;
-const REACQUIRE_DEBOUNCE_MS: number = 15000;
-const MAX_REACQUIRE_ATTEMPTS: number = 3;
+const REACQUIRE_FG_DEBOUNCE_MS: number = 1500;
+const REACQUIRE_BG_DEBOUNCE_MS: number = 5000;
+const MAX_BG_REACQUIRE_ATTEMPTS: number = 2;
 
 export interface NotificationStatusSnapshot {
   tunnelName: string;
@@ -26,15 +27,17 @@ export interface NotificationStatusSnapshot {
  * - Huawei's LIVE_VIEW slot (`SlotType.LIVE_VIEW` + `downloadTemplate`) triggers a
  *   haptic alert on EVERY `notificationManager.publish()` call even when
  *   `isAlertOnce: true` is set.
- * - Therefore we publish STRICTLY on semantic state transitions only (connecting /
- *   connected / reconnecting / stopping), with static calm copy and ZERO periodic
+ * - Therefore we publish STRICTLY on semantic state transitions or actual recovery
+ *   after cancellation/missing notification, with static calm copy and ZERO periodic
  *   rate/uptime/heartbeat republishing. Live throughput stays in the home sparkline
  *   and desktop widgets where it belongs.
  */
 export class NotificationKeepAlive {
   private context: common.UIAbilityContext;
   private active: boolean = false;
+  private foreground: boolean = false;
   private continuousRunning: boolean = false;
+  private needsReacquire: boolean = false;
   private cancelRegistered: boolean = false;
   private continuousNotifId: number = -1;
   private continuousTaskId: number = -1;
@@ -46,9 +49,13 @@ export class NotificationKeepAlive {
   private disconnectNonce: string = '';
   private disconnectSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private onDisconnectAction: (() => void) | null = null;
+  private onStatusChange: ((running: boolean, reason: string) => void) | null = null;
   private lastSnapshot: NotificationStatusSnapshot | null = null;
   private reacquireTimer: number = -1;
-  private reacquireAttempts: number = 0;
+  private bgReacquireAttempts: number = 0;
+  private startInFlight: Promise<void> | null = null;
+  private healInFlight: Promise<boolean> | null = null;
+  private cancelHandler: ((info: backgroundTaskManager.ContinuousTaskCancelInfo) => void) | null = null;
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -58,8 +65,88 @@ export class NotificationKeepAlive {
     this.onDisconnectAction = handler;
   }
 
+  setStatusChangeHandler(handler: ((running: boolean, reason: string) => void) | null): void {
+    this.onStatusChange = handler;
+  }
+
+  setForeground(fg: boolean): void {
+    const becameForeground = fg && !this.foreground;
+    this.foreground = fg;
+    if (becameForeground) {
+      this.bgReacquireAttempts = 0;
+      if (this.active && (this.needsReacquire || !this.continuousRunning)) {
+        this.clearReacquireTimer();
+        this.syncAndHeal().catch(() => {});
+      }
+    }
+  }
+
   isRunning(): boolean {
     return this.continuousRunning;
+  }
+
+  private emitStatus(running: boolean, reason: string = ''): void {
+    if (this.onStatusChange) {
+      this.onStatusChange(running, reason);
+    }
+  }
+
+  private formatCancelReason(reason: number): string {
+    switch (reason) {
+      case backgroundTaskManager.ContinuousTaskCancelReason.USER_CANCEL:
+        return 'USER_CANCEL';
+      case backgroundTaskManager.ContinuousTaskCancelReason.SYSTEM_CANCEL:
+        return 'SYSTEM_CANCEL';
+      case backgroundTaskManager.ContinuousTaskCancelReason.USER_CANCEL_REMOVE_NOTIFICATION:
+        return 'USER_CANCEL_REMOVE_NOTIFICATION';
+      case backgroundTaskManager.ContinuousTaskCancelReason.SYSTEM_CANCEL_DATA_TRANSFER_LOW_SPEED:
+        return 'LOW_SPEED';
+      default:
+        return `CODE_${reason}`;
+    }
+  }
+
+  private async queryOsContinuousTask(): Promise<backgroundTaskManager.ContinuousTaskInfo | null> {
+    try {
+      const fn = backgroundTaskManager.getAllContinuousTasks;
+      if (typeof fn !== 'function') {
+        return null;
+      }
+      const list = await backgroundTaskManager.getAllContinuousTasks(this.context);
+      if (!Array.isArray(list) || list.length === 0) {
+        return null;
+      }
+      for (const item of list) {
+        const modes = item.backgroundModes ?? [];
+        if (modes.includes('dataTransfer') || item.abilityName === 'EntryAbility') {
+          return item;
+        }
+      }
+      return null;
+    } catch (err) {
+      hilog.debug(DOMAIN, TAG, 'getAllContinuousTasks unavailable: %{public}s', JSON.stringify(err));
+      return null;
+    }
+  }
+
+  private async isNotificationCurrentlyActive(notifId: number): Promise<boolean> {
+    if (notifId < 0) {
+      return false;
+    }
+    try {
+      const enabled = await notificationManager.isNotificationEnabled();
+      if (!enabled) {
+        return true; // Do not spam publish when user revoked notification permission
+      }
+      const activeList = await notificationManager.getActiveNotifications();
+      if (!Array.isArray(activeList)) {
+        return true;
+      }
+      return activeList.some((n) => n.id === notifId);
+    } catch (err) {
+      hilog.debug(DOMAIN, TAG, 'getActiveNotifications skipped: %{public}s', JSON.stringify(err));
+      return true;
+    }
   }
 
   private generateNonce(): string {
@@ -164,18 +251,31 @@ export class NotificationKeepAlive {
       return;
     }
     try {
-      backgroundTaskManager.on('continuousTaskCancel', (info: backgroundTaskManager.ContinuousTaskCancelInfo) => {
-        hilog.warn(DOMAIN, TAG, 'continuousTaskCancel reason=%{public}d id=%{public}d',
-          info.reason, info.id ?? -1);
+      const handler = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+        if (
+          this.continuousTaskId >= 0 &&
+          typeof info.id === 'number' &&
+          info.id >= 0 &&
+          info.id !== this.continuousTaskId
+        ) {
+          return;
+        }
+        const reasonLabel = this.formatCancelReason(info.reason);
+        hilog.warn(DOMAIN, TAG, 'continuousTaskCancel reason=%{public}s(%{public}d) id=%{public}d',
+          reasonLabel, info.reason, info.id ?? -1);
         this.continuousRunning = false;
         this.continuousNotifId = -1;
         this.continuousTaskId = -1;
         this.continuousSlotType = null;
         this.lastPublishedStateKey = '';
+        this.needsReacquire = this.active;
+        this.emitStatus(false, `长时任务已停止 (${reasonLabel})，正在尝试恢复`);
         if (this.active) {
           this.scheduleReacquire();
         }
-      });
+      };
+      this.cancelHandler = handler;
+      backgroundTaskManager.on('continuousTaskCancel', handler);
       this.cancelRegistered = true;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'register continuousTaskCancel failed: %{public}s', JSON.stringify(err));
@@ -183,14 +283,21 @@ export class NotificationKeepAlive {
   }
 
   private scheduleReacquire(): void {
-    if (!this.active || this.reacquireTimer >= 0 || this.reacquireAttempts >= MAX_REACQUIRE_ATTEMPTS) {
+    if (!this.active || this.reacquireTimer >= 0) {
       return;
     }
-    this.reacquireAttempts += 1;
+    if (!this.foreground && this.bgReacquireAttempts >= MAX_BG_REACQUIRE_ATTEMPTS) {
+      this.needsReacquire = true;
+      return;
+    }
+    const delayMs = this.foreground ? REACQUIRE_FG_DEBOUNCE_MS : REACQUIRE_BG_DEBOUNCE_MS;
+    if (!this.foreground) {
+      this.bgReacquireAttempts += 1;
+    }
     this.reacquireTimer = setTimeout(() => {
       this.reacquireTimer = -1;
       this.reacquireSafe();
-    }, REACQUIRE_DEBOUNCE_MS);
+    }, delayMs);
   }
 
   private captureContinuousNotif(res: backgroundTaskManager.ContinuousTaskNotification | void): void {
@@ -277,29 +384,129 @@ export class NotificationKeepAlive {
 
   async start(snapshot: NotificationStatusSnapshot): Promise<void> {
     this.active = true;
-    this.reacquireAttempts = 0;
+    this.bgReacquireAttempts = 0;
+    this.needsReacquire = false;
     this.clearReacquireTimer();
     this.lastSnapshot = snapshot;
     this.ensureDisconnectSubscriber();
     this.registerCancelListener();
 
-    try {
-      const openAgent = await this.getOpenAppAgent();
-      if (!this.continuousRunning) {
-        const res = await backgroundTaskManager.startBackgroundRunning(
-          this.context,
-          ['dataTransfer'],
-          openAgent
-        );
-        this.continuousRunning = true;
-        this.captureContinuousNotif(res);
-        await this.cancelFallbackIfReplaced();
+    if (this.startInFlight) {
+      await this.startInFlight;
+      if (this.active && this.lastSnapshot) {
+        await this.publishIfStateChanged(this.lastSnapshot);
       }
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'startBackgroundRunning fallback: %{public}s', JSON.stringify(err));
+      return;
     }
 
-    await this.publishIfStateChanged(snapshot);
+    const run = (async (): Promise<void> => {
+      try {
+        const openAgent = await this.getOpenAppAgent();
+        if (!this.continuousRunning) {
+          const existing = await this.queryOsContinuousTask();
+          if (existing) {
+            this.continuousRunning = true;
+            this.needsReacquire = false;
+            this.continuousTaskId = existing.continuousTaskId;
+            if (existing.notificationId >= 0) {
+              this.continuousNotifId = existing.notificationId;
+            }
+            this.emitStatus(true, '');
+          } else {
+            const res = await backgroundTaskManager.startBackgroundRunning(
+              this.context,
+              ['dataTransfer'],
+              openAgent
+            );
+            if (!this.active) {
+              try {
+                await backgroundTaskManager.stopBackgroundRunning(this.context);
+              } catch (_) {}
+              return;
+            }
+            this.continuousRunning = true;
+            this.needsReacquire = false;
+            this.captureContinuousNotif(res);
+            this.emitStatus(true, '');
+            await this.cancelFallbackIfReplaced();
+          }
+        }
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'startBackgroundRunning fallback: %{public}s', JSON.stringify(err));
+        this.needsReacquire = this.active;
+        this.emitStatus(this.continuousRunning, '');
+      }
+
+      if (this.active && this.lastSnapshot) {
+        await this.publishIfStateChanged(this.lastSnapshot);
+      }
+    })();
+
+    this.startInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.startInFlight === run) {
+        this.startInFlight = null;
+      }
+    }
+  }
+
+  /**
+   * Reconciles local flag with real OS continuous tasks and silently restores
+   * the task/notification once if it was cleared while the VPN tunnel is still live.
+   */
+  async syncAndHeal(snapshot?: NotificationStatusSnapshot): Promise<boolean> {
+    if (snapshot) {
+      this.active = true;
+      this.lastSnapshot = snapshot;
+      this.ensureDisconnectSubscriber();
+      this.registerCancelListener();
+    }
+    if (!this.active) {
+      return false;
+    }
+    if (this.healInFlight) {
+      return await this.healInFlight;
+    }
+
+    const run = (async (): Promise<boolean> => {
+      const existing = await this.queryOsContinuousTask();
+      if (existing) {
+        this.continuousRunning = true;
+        this.needsReacquire = false;
+        this.bgReacquireAttempts = 0;
+        this.continuousTaskId = existing.continuousTaskId;
+        if (existing.notificationId >= 0) {
+          this.continuousNotifId = existing.notificationId;
+        }
+        this.emitStatus(true, '');
+        const checkId = this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
+        const stillShown = await this.isNotificationCurrentlyActive(checkId);
+        if (!stillShown && this.active && this.lastSnapshot) {
+          hilog.info(DOMAIN, TAG, 'Notification id=%{public}d missing while continuous task alive; republishing once', checkId);
+          this.lastPublishedStateKey = '';
+          await this.publishIfStateChanged(this.lastSnapshot);
+        }
+        return true;
+      }
+
+      // No active continuous task reported by OS
+      this.continuousRunning = false;
+      this.needsReacquire = true;
+      this.emitStatus(false, '');
+      await this.reacquireSafe();
+      return this.continuousRunning;
+    })();
+
+    this.healInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.healInFlight === run) {
+        this.healInFlight = null;
+      }
+    }
   }
 
   private async reacquireSafe(): Promise<void> {
@@ -313,13 +520,25 @@ export class NotificationKeepAlive {
         ['dataTransfer'],
         openAgent
       );
+      if (!this.active) {
+        try {
+          await backgroundTaskManager.stopBackgroundRunning(this.context);
+        } catch (_) {}
+        return;
+      }
       this.continuousRunning = true;
+      this.needsReacquire = false;
+      this.bgReacquireAttempts = 0;
       this.captureContinuousNotif(res);
+      this.emitStatus(true, '长时任务与保活通知已自动恢复');
       await this.cancelFallbackIfReplaced();
       if (this.lastSnapshot) {
+        this.lastPublishedStateKey = '';
         await this.publishIfStateChanged(this.lastSnapshot);
       }
     } catch (err) {
+      this.needsReacquire = this.active;
+      this.emitStatus(false, '');
       hilog.warn(DOMAIN, TAG, 're-acquire declined: %{public}s', JSON.stringify(err));
     }
   }
@@ -474,15 +693,20 @@ export class NotificationKeepAlive {
 
   async stop(): Promise<void> {
     this.active = false;
-    this.reacquireAttempts = 0;
+    this.bgReacquireAttempts = 0;
     this.clearReacquireTimer();
     this.lastSnapshot = null;
     this.lastPublishedStateKey = '';
 
     if (this.cancelRegistered) {
       try {
-        backgroundTaskManager.off('continuousTaskCancel');
+        if (this.cancelHandler) {
+          backgroundTaskManager.off('continuousTaskCancel', this.cancelHandler);
+        } else {
+          backgroundTaskManager.off('continuousTaskCancel');
+        }
       } catch (_) {}
+      this.cancelHandler = null;
       this.cancelRegistered = false;
     }
 
@@ -497,9 +721,12 @@ export class NotificationKeepAlive {
       this.continuousRunning = false;
     }
 
+    this.needsReacquire = false;
+    this.bgReacquireAttempts = 0;
     this.continuousNotifId = -1;
     this.continuousTaskId = -1;
     this.continuousSlotType = null;
+    this.emitStatus(false, '');
 
     if (notifToCancel >= 0) {
       try {

@@ -9,11 +9,17 @@ import {
 export struct ProfileRowCard {
   @Param profile: TunnelProfileVM = new TunnelProfileVM();
   @Param isSelected: boolean = false;
+  @Param isPreviewed: boolean = false;
   @Param activeTunnelId: string = '';
   @Param activeState: number = TunnelState.DISCONNECTED;
   @Param showTopDivider: boolean = false;
   @Event onSelect: (id: string) => void = () => {};
   @Event onOpenDetail: (id: string) => void = () => {};
+  @Event onToggle: (id: string) => void = () => {};
+  @Event onShowQr: (id: string) => void = () => {};
+  @Event onEdit: (id: string) => void = () => {};
+  @Event onExport: (id: string) => void = () => {};
+  @Event onDelete: (id: string) => void = () => {};
 
   @Computed
   get isThisConnected(): boolean {
@@ -61,6 +67,25 @@ export struct ProfileRowCard {
     return `${ip} · ${routes}${psk}`;
   }
 
+  @Builder
+  private rowContextMenu() {
+    Menu() {
+      MenuItem({ content: this.isThisConnected ? '断开连接' : '连接隧道' })
+        .onClick(() => { this.onToggle(this.profile.id); })
+      MenuItem({ content: '查看详情' })
+        .onClick(() => { this.onOpenDetail(this.profile.id); })
+      MenuItem({ content: '查看二维码' })
+        .onClick(() => { this.onShowQr(this.profile.id); })
+      MenuItem({ content: '编辑配置' })
+        .onClick(() => { this.onEdit(this.profile.id); })
+      MenuItem({ content: '导出 .conf' })
+        .onClick(() => { this.onExport(this.profile.id); })
+      MenuItem({ content: '删除' })
+        .contentFontColor($r('app.color.status_failed'))
+        .onClick(() => { this.onDelete(this.profile.id); })
+    }
+  }
+
   build() {
     Column() {
       if (this.showTopDivider) {
@@ -102,7 +127,7 @@ export struct ProfileRowCard {
           Column({ space: 2 }) {
             Text(this.profile.name)
               .fontSize(15)
-              .fontWeight(this.isSelected ? 600 : FontWeight.Medium)
+              .fontWeight(this.isSelected || this.isPreviewed ? 600 : FontWeight.Medium)
               .fontColor($r('app.color.text_primary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -163,6 +188,8 @@ export struct ProfileRowCard {
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
+      .backgroundColor(this.isPreviewed ? $r('app.color.brand_soft') : Color.Transparent)
+      .bindContextMenu(this.rowContextMenu(), ResponseType.RightClick)
     }
     .width('100%')
   }

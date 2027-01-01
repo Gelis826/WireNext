@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
+import { unifiedDataChannel, uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { util } from '@kit.ArkTS';
 import { curves } from '@kit.ArkUI';
@@ -62,6 +63,7 @@ struct Index {
   @Local editorDraft: ManualTunnelDraft = emptyDraft();
   @Local editorDirty: boolean = false;
   @Local detailProfileId: string = '';
+  @Local qrRequestSeq: number = 0;
   @Local pendingSheetAction: string = '';
   @Local powerBtnScale: number = 1.0;
   @Local useHdsGlass: boolean = false;
@@ -115,10 +117,44 @@ struct Index {
   }
 
   @Computed
+  get isWideSheet(): boolean {
+    return this.store.breakPoint === 'md' || this.store.breakPoint === 'lg';
+  }
+
+  @Computed
   get sheetPreferType(): SheetType {
-    return this.store.breakPoint === 'md' || this.store.breakPoint === 'lg'
-      ? SheetType.CENTER
-      : SheetType.BOTTOM;
+    return this.isWideSheet ? SheetType.CENTER : SheetType.BOTTOM;
+  }
+
+  @Computed
+  get importSheetPreferType(): SheetType {
+    return this.isWideSheet ? SheetType.POPUP : SheetType.BOTTOM;
+  }
+
+  @Computed
+  get leftPaneWidthVp(): number {
+    if (this.store.breakPoint === 'lg') {
+      return 376;
+    }
+    return Math.min(340, Math.max(300, Math.round(this.store.windowWidthVp * 0.42)));
+  }
+
+  @Computed
+  get rightPaneWidthVp(): number {
+    return Math.max(0, this.store.windowWidthVp - this.leftPaneWidthVp - this.store.leftInsetVp - this.store.rightInsetVp - 1);
+  }
+
+  @Computed
+  get effectiveTopInsetVp(): number {
+    return Math.max(this.store.topInsetVp, this.store.decorHeightVp);
+  }
+
+  @Computed
+  get singleHeaderRightInsetVp(): number {
+    if (this.store.isWideSplit || this.store.titleBtnRightVp <= 0) {
+      return Math.max(20, this.store.rightInsetVp + 16);
+    }
+    return Math.max(20, this.store.titleBtnRightVp + 12);
   }
 
   private toast(msg: string): void {
@@ -201,6 +237,15 @@ struct Index {
     if (this.store.actionBusy) {
       return;
     }
+    if (this.store.isWideSplit) {
+      // In dual-pane mode, clicking a row always previews details inline without disconnecting the live tunnel
+      this.detailProfileId = id;
+      this.bindKnockShareForProfile(id);
+      if (!appController.getActiveLiveTunnel()) {
+        appController.selectProfile(id);
+      }
+      return;
+    }
     const activeTunnel = appController.getActiveLiveTunnel();
     const target = appController.getProfileById(id);
     if (activeTunnel && target && activeTunnel.id !== id) {
@@ -209,6 +254,118 @@ struct Index {
     }
     appController.selectProfile(id);
     this.detailProfileId = id;
+  }
+
+  private handleOpenQrFromRow(id: string): void {
+    this.detailProfileId = id;
+    if (!this.store.isWideSplit) {
+      this.bindKnockShareForProfile(id);
+      this.showDetailSheet = true;
+    }
+    this.qrRequestSeq += 1;
+  }
+
+  private async handleSaveQrFile(pngBytes: ArrayBuffer, name: string): Promise<void> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const safeName = name.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
+      const uris = await docPicker.save({
+        newFileNames: [`${safeName}_wg.png`],
+      });
+      if (!uris || uris.length === 0) {
+        return;
+      }
+      const file = await fs.open(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        await fs.write(file.fd, pngBytes, { offset: 0, length: pngBytes.byteLength });
+      } finally {
+        await fs.close(file);
+      }
+      this.toast('二维码已另存为 PNG');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存失败';
+      hilog.warn(DOMAIN, TAG, 'save qr file failed: %{public}s', msg);
+      this.toast(msg);
+    }
+  }
+
+  private async handleDropImport(event: DragEvent): Promise<void> {
+    try {
+      const data = event.getData();
+      if (!data) {
+        return;
+      }
+      const records = data.getRecords();
+      if (!records || records.length === 0) {
+        return;
+      }
+      for (const rec of records) {
+        const recType = rec.getType();
+        if (recType === utd.UniformDataType.FILE_URI || recType === utd.UniformDataType.FILE || recType === utd.UniformDataType.IMAGE) {
+          const fileRec = rec as unifiedDataChannel.File;
+          if (fileRec.uri) {
+            await this.importFromFileUri(fileRec.uri);
+            return;
+          }
+        } else if (recType === utd.UniformDataType.PLAIN_TEXT) {
+          const txtRec = rec as unifiedDataChannel.PlainText;
+          const raw = (txtRec.textContent ?? '').trim();
+          if (raw.includes('[Interface]') && raw.includes('[Peer]')) {
+            const defaultName = `拖入隧道 ${this.store.profiles.length + 1}`;
+            await appController.importConfigText(defaultName, raw);
+            this.toast(`已导入「${defaultName}」`);
+            return;
+          }
+        }
+      }
+      this.toast('请拖入 .conf 配置或二维码图片');
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'drop import failed: %{public}s', JSON.stringify(err));
+      this.toast('拖入导入失败');
+    }
+  }
+
+  private handleGlobalKeyEvent(event: KeyEvent): void {
+    if (event.type !== KeyType.Down) {
+      return;
+    }
+    const key = (event.keyText ?? '').toUpperCase();
+    // Esc closes topmost sheet
+    if (event.keyCode === 2070 || key === 'KEYCODE_ESCAPE' || key === 'ESCAPE') {
+      if (this.showImportSheet) {
+        this.showImportSheet = false;
+      } else if (this.showAboutSheet) {
+        this.showAboutSheet = false;
+      } else if (this.showEditorSheet) {
+        if (!this.editorDirty) {
+          this.showEditorSheet = false;
+        }
+      } else if (this.showDetailSheet) {
+        this.showDetailSheet = false;
+      }
+      return;
+    }
+    const ctrlPressed =
+      typeof event.getModifierKeyState === 'function' &&
+      (event.getModifierKeyState(['Ctrl']) || event.getModifierKeyState(['Fn']));
+    if (!ctrlPressed || this.showEditorSheet) {
+      return;
+    }
+    if (key === 'KEYCODE_N' || key === 'N') {
+      this.editingId = '';
+      this.editorDraft = emptyDraft();
+      this.editorDirty = false;
+      this.showEditorSheet = true;
+    } else if (key === 'KEYCODE_O' || key === 'O') {
+      this.handlePickConfFile();
+    } else if (key === 'KEYCODE_R' || key === 'R') {
+      if (appController.getActiveLiveTunnel()) {
+        appController.reconnectActive().then((err: string) => {
+          this.toast(err || '已发起重连');
+        }).catch(() => {});
+      }
+    }
   }
 
   private async handleToggle(id: string): Promise<void> {
@@ -530,6 +687,7 @@ struct Index {
   @Builder
   private importSheetBuilder() {
     ImportSheetContent({
+      is2in1: this.store.is2in1,
       onPickFile: () => { this.handlePickConfFile(); },
       onPickQrImage: () => { this.handlePickQrImage(); },
       onScanQr: () => { this.handleScanQr(); },
@@ -569,6 +727,7 @@ struct Index {
       keepAliveRunning: this.store.keepAliveRunning,
       notificationEnabled: this.store.notificationEnabled,
       foregroundEpoch: this.store.foregroundEpoch,
+      isWideScreen: this.isWideSheet,
     })
   }
 
@@ -578,6 +737,9 @@ struct Index {
       profile: prof,
       telemetry: this.store.telemetry,
       isInlinePanel: inlineMode,
+      rightPaneWidthVp: inlineMode ? this.rightPaneWidthVp : 0,
+      is2in1: this.store.is2in1,
+      qrRequestSeq: this.qrRequestSeq,
       onToggle: (id: string) => { this.handleToggle(id); },
       onReconnect: async () => {
         const err = await appController.reconnectActive();
@@ -597,6 +759,9 @@ struct Index {
       },
       onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
         this.handleSaveQrPng(pngBytes, name);
+      },
+      onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => {
+        this.handleSaveQrFile(pngBytes, name);
       },
       onShare: (id: string) => { this.confirmShare(id); },
       onEdit: (id: string) => { this.openEditFromDetail(id); },
@@ -679,11 +844,11 @@ struct Index {
       .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.showAboutSheet = true; })
       .bindSheet($$this.showAboutSheet, this.aboutSheetBuilder(), {
-        detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+        detents: this.isWideSheet ? [SheetSize.LARGE] : [SheetSize.MEDIUM, SheetSize.LARGE],
         preferType: this.sheetPreferType,
         showClose: true,
-        dragBar: true,
-        scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+        dragBar: !this.isWideSheet,
+        scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
         backgroundColor: $r('app.color.surface_sheet'),
         title: { title: '关于与诊断' },
         onWillDismiss: (action: DismissSheetAction) => {
@@ -706,8 +871,8 @@ struct Index {
       .onClick(() => { this.showImportSheet = true; })
       .bindSheet($$this.showImportSheet, this.importSheetBuilder(), {
         detents: [SheetSize.FIT_CONTENT],
-        preferType: this.sheetPreferType,
-        showClose: true,
+        preferType: this.importSheetPreferType,
+        showClose: !this.isWideSheet,
         dragBar: false,
         scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
         backgroundColor: $r('app.color.surface_sheet'),
@@ -722,9 +887,9 @@ struct Index {
     }
     .width('100%')
     .padding({
-      left: 20,
-      right: 20,
-      top: this.store.topInsetVp + 10,
+      left: Math.max(20, this.store.leftInsetVp + 16),
+      right: this.singleHeaderRightInsetVp,
+      top: this.effectiveTopInsetVp + 10,
       bottom: 14,
     })
     .backgroundEffect(
@@ -795,6 +960,7 @@ struct Index {
                 ProfileRowCard({
                   profile: ri.item,
                   isSelected: this.store.selectedId === ri.item.id,
+                  isPreviewed: this.store.isWideSplit && this.detailProfile?.id === ri.item.id,
                   activeTunnelId: this.store.telemetry.activeTunnelId,
                   activeState: this.store.telemetry.state,
                   showTopDivider: ri.index > 0,
@@ -807,6 +973,21 @@ struct Index {
                       this.bindKnockShareForProfile(id);
                       this.showDetailSheet = true;
                     }
+                  },
+                  onToggle: (id: string) => {
+                    this.handleToggle(id);
+                  },
+                  onShowQr: (id: string) => {
+                    this.handleOpenQrFromRow(id);
+                  },
+                  onEdit: (id: string) => {
+                    this.openEditFromDetail(id);
+                  },
+                  onExport: (id: string) => {
+                    this.confirmExport(id);
+                  },
+                  onDelete: (id: string) => {
+                    this.confirmDelete(id);
                   },
                 })
               })
@@ -846,13 +1027,34 @@ struct Index {
     } else {
       Column() {
       if (this.store.isWideSplit) {
+        if (!this.store.loading && this.store.profiles.length === 0) {
+          // Empty state centered across the full wide window instead of half-blank split
+          Column() {
+            this.topHeaderBar()
+            Column() {
+              Column() {
+                this.emptyCard()
+              }
+              .width('100%')
+              .constraintSize({ maxWidth: 460 })
+              .padding({ left: 24, right: 24 })
+            }
+            .layoutWeight(1)
+            .width('100%')
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .padding({ bottom: this.store.bottomInsetVp + 24 })
+          }
+          .width('100%')
+          .height('100%')
+        } else {
         // Multi-device tablet / foldable unfolded / 2in1 master-detail dual-pane
         Row() {
           Column() {
             this.topHeaderBar()
             this.tunnelListView()
           }
-          .width(376)
+          .width(this.leftPaneWidthVp)
           .height('100%')
 
           Divider()
@@ -880,25 +1082,35 @@ struct Index {
           }
           .layoutWeight(1)
           .height('100%')
-          .padding({ top: this.store.topInsetVp + 14, bottom: this.store.bottomInsetVp + 12 })
+          .padding({
+            top: this.effectiveTopInsetVp + 14,
+            right: this.store.rightInsetVp,
+            bottom: this.store.bottomInsetVp + 12,
+          })
         }
         .width('100%')
         .height('100%')
+        }
       } else {
-        // Phone single-column layout (also guards against landscape phone false split)
+        // Phone single-column layout (full-width frosted top bar, centered bounded list)
         Column() {
           this.topHeaderBar()
-          this.tunnelListView()
+          Column() {
+            this.tunnelListView()
+          }
+          .layoutWeight(1)
+          .width('100%')
+          .constraintSize({ maxWidth: 680 })
         }
         .width('100%')
-        .constraintSize({ maxWidth: 680 })
         .height('100%')
+        .alignItems(HorizontalAlign.Center)
         .bindSheet($$this.showDetailSheet, this.detailSheetBuilder(), {
-          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          detents: this.isWideSheet ? [SheetSize.LARGE] : [SheetSize.MEDIUM, SheetSize.LARGE],
           preferType: this.sheetPreferType,
           showClose: true,
-          dragBar: true,
-          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          dragBar: !this.isWideSheet,
+          scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
           backgroundColor: $r('app.color.surface_sheet'),
           title: { title: this.detailProfile?.name ?? '隧道详情' },
           onDisappear: () => {
@@ -916,12 +1128,19 @@ struct Index {
     .backgroundColor($r('app.color.page_bg'))
     .alignItems(HorizontalAlign.Center)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .allowDrop([utd.UniformDataType.FILE_URI, utd.UniformDataType.IMAGE, utd.UniformDataType.PLAIN_TEXT])
+    .onDrop((event: DragEvent) => {
+      this.handleDropImport(event);
+    })
+    .onKeyEvent((event: KeyEvent) => {
+      this.handleGlobalKeyEvent(event);
+    })
     .bindSheet($$this.showEditorSheet, this.editorSheetBuilder(), {
       detents: [SheetSize.LARGE],
       preferType: this.sheetPreferType,
       showClose: true,
-      dragBar: true,
-      scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+      dragBar: !this.isWideSheet,
+      scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
       backgroundColor: $r('app.color.surface_sheet'),
       title: { title: this.editingId ? '编辑隧道' : '新建隧道' },
       keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,

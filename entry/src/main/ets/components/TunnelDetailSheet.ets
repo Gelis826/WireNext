@@ -19,17 +19,38 @@ export struct TunnelDetailSheet {
   @Param profile: TunnelProfileVM = new TunnelProfileVM();
   @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
   @Param isInlinePanel: boolean = false;
+  @Param rightPaneWidthVp: number = 0;
+  @Param is2in1: boolean = false;
+  @Param qrRequestSeq: number = 0;
   @Event onToggle: (id: string) => void = () => {};
   @Event onReconnect: () => void = () => {};
   @Event onLoadConfText: (id: string) => Promise<string> = async () => '';
   @Event onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => void = () => {};
+  @Event onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => void = () => {};
   @Event onShare: (id: string) => void = () => {};
   @Event onEdit: (id: string) => void = () => {};
   @Event onExport: (id: string) => void = () => {};
   @Event onDelete: (id: string) => void = () => {};
 
-  @Local showQrSheet: boolean = false;
+  @Local showQrView: boolean = false;
   @Local qrConfText: string = '';
+  private lastQrSeq: number = 0;
+
+  @Monitor('profile.id')
+  onProfileChanged(): void {
+    if (this.showQrView) {
+      this.showQrView = false;
+      this.qrConfText = '';
+    }
+  }
+
+  @Monitor('qrRequestSeq')
+  onQrRequested(): void {
+    if (this.qrRequestSeq > this.lastQrSeq) {
+      this.lastQrSeq = this.qrRequestSeq;
+      this.confirmOpenQr();
+    }
+  }
 
   private confirmOpenQr(): void {
     this.getUIContext().showAlertDialog({
@@ -48,25 +69,21 @@ export struct TunnelDetailSheet {
               return;
             }
             this.qrConfText = text;
-            this.showQrSheet = true;
+            this.showQrView = true;
           } catch (_) {}
         },
       },
     });
   }
 
-  @Builder
-  private qrSheetBuilder() {
-    QrShareSheet({
-      tunnelName: this.profile.name,
-      confText: this.qrConfText,
-      onSavePng: (pngBytes: ArrayBuffer, name: string) => {
-        this.onSaveQrPng(pngBytes, name);
-      },
-      onSystemShare: () => {
-        this.onShare(this.profile.id);
-      },
-    })
+  @Computed
+  get useThreeColMetrics(): boolean {
+    return this.isInlinePanel && this.rightPaneWidthVp >= 560;
+  }
+
+  @Computed
+  get useCompactButtons(): boolean {
+    return this.isInlinePanel && this.rightPaneWidthVp >= 520;
   }
 
   @Computed
@@ -140,6 +157,54 @@ export struct TunnelDetailSheet {
   build() {
     Scroll() {
       Column({ space: 14 }) {
+        if (this.showQrView) {
+          Row({ space: 8 }) {
+            Button() {
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.chevron_left'))
+                  .fontSize(16)
+                  .fontColor([$r('app.color.brand')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text('返回详情')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.brand'))
+              }
+            }
+            .type(ButtonType.Normal)
+            .backgroundColor(Color.Transparent)
+            .padding({ left: 4, right: 8, top: 6, bottom: 6 })
+            .borderRadius(10)
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => {
+              this.showQrView = false;
+              this.qrConfText = '';
+            })
+
+            Blank()
+            Text('配置二维码')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+            Blank()
+          }
+          .width('100%')
+
+          QrShareSheet({
+            tunnelName: this.profile.name,
+            confText: this.qrConfText,
+            is2in1: this.is2in1,
+            onSavePng: (pngBytes: ArrayBuffer, name: string) => {
+              this.onSaveQrPng(pngBytes, name);
+            },
+            onSavePngFile: (pngBytes: ArrayBuffer, name: string) => {
+              this.onSaveQrFile(pngBytes, name);
+            },
+            onSystemShare: () => {
+              this.onShare(this.profile.id);
+            },
+          })
+        } else {
         if (this.isInlinePanel) {
           Row() {
             Text(this.profile.name)
@@ -176,6 +241,8 @@ export struct TunnelDetailSheet {
                 .fontSize(14)
                 .fontColor($r('app.color.text_secondary'))
                 .fontFeature("'tnum' 1")
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
@@ -229,21 +296,37 @@ export struct TunnelDetailSheet {
           }
 
           if (this.telemetry.activeTunnelId === this.profile.id) {
-            Column({ space: 10 }) {
-              Row({ space: 10 }) {
-                this.metricCell('下行速率', formatRate(this.telemetry.rxRateBps))
-                this.metricCell('上行速率', formatRate(this.telemetry.txRateBps))
+            if (this.useThreeColMetrics) {
+              Column({ space: 10 }) {
+                Row({ space: 10 }) {
+                  this.metricCell('下行速率', formatRate(this.telemetry.rxRateBps))
+                  this.metricCell('上行速率', formatRate(this.telemetry.txRateBps))
+                  this.metricCell('连接时长', this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--')
+                }
+                Row({ space: 10 }) {
+                  this.metricCell('累计接收', formatBytes(this.telemetry.rxBytes))
+                  this.metricCell('累计发送', formatBytes(this.telemetry.txBytes))
+                  this.metricCell('最新握手', formatHandshakeAgo(this.telemetry.lastHandshakeSec))
+                }
               }
-              Row({ space: 10 }) {
-                this.metricCell('累计接收', formatBytes(this.telemetry.rxBytes))
-                this.metricCell('累计发送', formatBytes(this.telemetry.txBytes))
+              .width('100%')
+            } else {
+              Column({ space: 10 }) {
+                Row({ space: 10 }) {
+                  this.metricCell('下行速率', formatRate(this.telemetry.rxRateBps))
+                  this.metricCell('上行速率', formatRate(this.telemetry.txRateBps))
+                }
+                Row({ space: 10 }) {
+                  this.metricCell('累计接收', formatBytes(this.telemetry.rxBytes))
+                  this.metricCell('累计发送', formatBytes(this.telemetry.txBytes))
+                }
+                Row({ space: 10 }) {
+                  this.metricCell('连接时长', this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--')
+                  this.metricCell('最新握手', formatHandshakeAgo(this.telemetry.lastHandshakeSec))
+                }
               }
-              Row({ space: 10 }) {
-                this.metricCell('连接时长', this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--')
-                this.metricCell('最新握手', formatHandshakeAgo(this.telemetry.lastHandshakeSec))
-              }
+              .width('100%')
             }
-            .width('100%')
           }
         }
         .width('100%')
@@ -271,107 +354,172 @@ export struct TunnelDetailSheet {
         .borderRadius(20)
         .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
 
-        // Share & QR row
-        Row({ space: 10 }) {
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.qrcode'))
-                .fontSize(16)
-                .fontColor([$r('app.color.brand')])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              Text('查看二维码')
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.brand'))
+        // Share & QR + management actions (compact capsule bar on wide screens, stretched row on compact)
+        if (this.useCompactButtons) {
+          Row({ space: 10 }) {
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.qrcode'))
+                  .fontSize(16)
+                  .fontColor([$r('app.color.brand')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text('查看二维码')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.brand'))
+              }
             }
-          }
-          .layoutWeight(1)
-          .height(44)
-          .borderRadius(22)
-          .backgroundColor($r('app.color.brand_soft'))
-          .hoverEffect(HoverEffect.Highlight)
-          .onClick(() => this.confirmOpenQr())
-          .bindSheet($$this.showQrSheet, this.qrSheetBuilder(), {
-            detents: [SheetSize.FIT_CONTENT],
-            preferType: SheetType.CENTER,
-            showClose: true,
-            dragBar: false,
-            scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
-            backgroundColor: $r('app.color.surface_sheet'),
-            title: { title: '配置二维码' },
-            onDisappear: () => {
-              this.qrConfText = '';
-            },
-            onWillDismiss: (action: DismissSheetAction) => {
-              action.dismiss();
-            },
-          })
+            .height(42)
+            .padding({ left: 18, right: 18 })
+            .borderRadius(21)
+            .backgroundColor($r('app.color.brand_soft'))
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => this.confirmOpenQr())
 
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.share'))
-                .fontSize(16)
-                .fontColor([$r('app.color.text_primary')])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              Text('分享配置')
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.share'))
+                  .fontSize(16)
+                  .fontColor([$r('app.color.text_primary')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text('分享配置')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+              }
             }
+            .height(42)
+            .padding({ left: 18, right: 18 })
+            .borderRadius(21)
+            .backgroundColor($r('app.color.surface_card'))
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => this.onShare(this.profile.id))
+
+            Blank()
+
+            Button('编辑')
+              .height(42)
+              .padding({ left: 18, right: 18 })
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .backgroundColor($r('app.color.surface_card'))
+              .borderRadius(21)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onEdit(this.profile.id))
+
+            Button('导出')
+              .height(42)
+              .padding({ left: 18, right: 18 })
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .backgroundColor($r('app.color.surface_card'))
+              .borderRadius(21)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onExport(this.profile.id))
+
+            Button('删除')
+              .height(42)
+              .padding({ left: 18, right: 18 })
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_failed'))
+              .backgroundColor($r('app.color.status_failed_soft'))
+              .borderRadius(21)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onDelete(this.profile.id))
           }
-          .layoutWeight(1)
-          .height(44)
-          .borderRadius(22)
-          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
-          .hoverEffect(HoverEffect.Highlight)
-          .onClick(() => this.onShare(this.profile.id))
-        }
-        .width('100%')
-
-        // Management actions
-        Row({ space: 10 }) {
-          Button('编辑')
+          .width('100%')
+          .padding({ top: 4, bottom: 28 })
+        } else {
+          Row({ space: 10 }) {
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.qrcode'))
+                  .fontSize(16)
+                  .fontColor([$r('app.color.brand')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text('查看二维码')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.brand'))
+              }
+            }
             .layoutWeight(1)
             .height(44)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
+            .borderRadius(22)
+            .backgroundColor($r('app.color.brand_soft'))
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => this.confirmOpenQr())
+
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.share'))
+                  .fontSize(16)
+                  .fontColor([$r('app.color.text_primary')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text('分享配置')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+              }
+            }
+            .layoutWeight(1)
+            .height(44)
+            .borderRadius(22)
             .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
-            .borderRadius(22)
             .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.onEdit(this.profile.id))
+            .onClick(() => this.onShare(this.profile.id))
+          }
+          .width('100%')
 
-          Button('导出')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-            .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
-            .borderRadius(22)
-            .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.onExport(this.profile.id))
+          Row({ space: 10 }) {
+            Button('编辑')
+              .layoutWeight(1)
+              .height(44)
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+              .borderRadius(22)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onEdit(this.profile.id))
 
-          Button('删除')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.status_failed'))
-            .backgroundColor($r('app.color.status_failed_soft'))
-            .borderRadius(22)
-            .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.onDelete(this.profile.id))
+            Button('导出')
+              .layoutWeight(1)
+              .height(44)
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+              .borderRadius(22)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onExport(this.profile.id))
+
+            Button('删除')
+              .layoutWeight(1)
+              .height(44)
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_failed'))
+              .backgroundColor($r('app.color.status_failed_soft'))
+              .borderRadius(22)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onDelete(this.profile.id))
+          }
+          .width('100%')
+          .padding({ bottom: 28 })
         }
-        .width('100%')
-        .padding({ bottom: 28 })
+        }
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+      .constraintSize(this.isInlinePanel ? { maxWidth: 720 } : undefined)
+      .padding({ left: this.isInlinePanel ? 24 : 16, right: this.isInlinePanel ? 24 : 16, top: 4, bottom: 8 })
     }
     .width('100%')
     .height(this.isInlinePanel ? '100%' : undefined)
-    .align(Alignment.TopStart)
+    .align(this.isInlinePanel ? Alignment.Top : Alignment.TopStart)
     .scrollBar(BarState.Off)
     .nestedScroll(
       this.isInlinePanel

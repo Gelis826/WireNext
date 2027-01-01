@@ -1,5 +1,6 @@
 @ComponentV2
 export struct ImportSheetContent {
+  @Param is2in1: boolean = false;
   @Event onPickFile: () => void = () => {};
   @Event onPickQrImage: () => void = () => {};
   @Event onScanQr: () => void = () => {};
@@ -131,21 +132,23 @@ export struct ImportSheetContent {
           $r('app.color.brand_soft'),
           $r('app.color.brand'),
           '从图片识别二维码',
-          '从相册选择二维码图片',
+          this.is2in1 ? '选择或拖入二维码图片离线识别' : '从相册选择二维码图片',
           () => this.onPickQrImage()
         )
-        Divider()
-          .color($r('app.color.divider'))
-          .strokeWidth(0.5)
-          .margin({ left: 72, right: 16 })
-        this.actionRow(
-          $r('sys.symbol.qrcode'),
-          $r('app.color.status_connected_soft'),
-          $r('app.color.status_connected'),
-          '扫码导入',
-          '扫描 WireGuard 二维码',
-          () => this.onScanQr()
-        )
+        if (!this.is2in1) {
+          Divider()
+            .color($r('app.color.divider'))
+            .strokeWidth(0.5)
+            .margin({ left: 72, right: 16 })
+          this.actionRow(
+            $r('sys.symbol.qrcode'),
+            $r('app.color.status_connected_soft'),
+            $r('app.color.status_connected'),
+            '扫码导入',
+            '扫描 WireGuard 二维码',
+            () => this.onScanQr()
+          )
+        }
         Divider()
           .color($r('app.color.divider'))
           .strokeWidth(0.5)

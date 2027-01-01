@@ -16,7 +16,9 @@ interface EncodeQrResp {
 export struct QrShareSheet {
   @Param tunnelName: string = '';
   @Param confText: string = '';
+  @Param is2in1: boolean = false;
   @Event onSavePng: (pngBytes: ArrayBuffer, name: string) => void = () => {};
+  @Event onSavePngFile: (pngBytes: ArrayBuffer, name: string) => void = () => {};
   @Event onSystemShare: () => void = () => {};
 
   @Local loading: boolean = true;
@@ -132,36 +134,58 @@ export struct QrShareSheet {
       .alignItems(HorizontalAlign.Center)
 
       // Zero-permission SaveButton (alpha=0xFF, ancestor opacity=1.0, zero occlusion) + System Share
-      Row({ space: 12 }) {
-        Row() {
-          SaveButton({
-            icon: SaveIconStyle.FULL_FILLED,
-            text: SaveDescription.SAVE_IMAGE,
-            buttonType: ButtonType.Capsule,
-          })
-            .width('100%')
+      Column({ space: 10 }) {
+        Row({ space: 12 }) {
+          Row() {
+            SaveButton({
+              icon: SaveIconStyle.FULL_FILLED,
+              text: SaveDescription.SAVE_IMAGE,
+              buttonType: ButtonType.Capsule,
+            })
+              .width('100%')
+              .height(44)
+              .fontSize(15)
+              .fontColor('#FFFFFF')
+              .iconColor('#FFFFFF')
+              .backgroundColor($r('app.color.brand'))
+              .onClick((_event: ClickEvent, result: SaveButtonOnClickResult) => {
+                if (result === SaveButtonOnClickResult.SUCCESS && this.qrPngBytes && !this.loading) {
+                  this.onSavePng(this.qrPngBytes, this.tunnelName);
+                }
+              })
+          }
+          .layoutWeight(1)
+
+          Button('系统分享')
+            .layoutWeight(1)
             .height(44)
+            .borderRadius(22)
             .fontSize(15)
-            .fontColor('#FFFFFF')
-            .iconColor('#FFFFFF')
-            .backgroundColor($r('app.color.brand'))
-            .onClick((_event: ClickEvent, result: SaveButtonOnClickResult) => {
-              if (result === SaveButtonOnClickResult.SUCCESS && this.qrPngBytes && !this.loading) {
-                this.onSavePng(this.qrPngBytes, this.tunnelName);
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .backgroundColor($r('app.color.surface_sheet_card'))
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => { this.onSystemShare(); })
+        }
+        .width('100%')
+
+        if (this.is2in1) {
+          Button('另存为 PNG 文件')
+            .width('100%')
+            .height(42)
+            .borderRadius(21)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.brand'))
+            .backgroundColor($r('app.color.brand_soft'))
+            .hoverEffect(HoverEffect.Highlight)
+            .enabled(!this.loading && this.qrPngBytes !== null)
+            .onClick(() => {
+              if (this.qrPngBytes && !this.loading) {
+                this.onSavePngFile(this.qrPngBytes, this.tunnelName);
               }
             })
         }
-        .layoutWeight(1)
-
-        Button('系统分享')
-          .layoutWeight(1)
-          .height(44)
-          .borderRadius(22)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-          .backgroundColor($r('app.color.surface_sheet_card'))
-          .onClick(() => { this.onSystemShare(); })
       }
       .width('100%')
     }

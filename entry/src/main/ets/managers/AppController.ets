@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import wg from 'libwg.so';
@@ -11,7 +12,7 @@ import {
 } from '../models/TunnelModels';
 import { buildConfFromDraft, extractDraftFromConf, ProfileRepository } from '../storage/ProfileRepository';
 import { VpnClient } from './VpnClient';
-import { NotificationKeepAlive } from './NotificationKeepAlive';
+import { NotificationKeepAlive, NotificationStatusSnapshot } from './NotificationKeepAlive';
 import { FormSyncHelper } from '../formability/FormSyncHelper';
 import { consentStore } from '../storage/ConsentStore';
 import { cleanupCachedConfFiles } from '../utils/ShareAndSaveHelper';
@@ -19,6 +20,7 @@ import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'AppCtrl';
+const KEEP_ALIVE_HEAL_COOLDOWN_MS: number = 15000;
 
 export interface ExternalAction {
   action: string;
@@ -35,8 +37,17 @@ export class AppStore {
   @Trace isDarkMode: boolean = false;
   @Trace breakPoint: string = 'sm';
   @Trace isWideSplit: boolean = false;
+  @Trace is2in1: boolean = false;
+  @Trace windowWidthVp: number = 390;
+  @Trace windowHeightVp: number = 844;
   @Trace topInsetVp: number = 0;
   @Trace bottomInsetVp: number = 0;
+  @Trace leftInsetVp: number = 0;
+  @Trace rightInsetVp: number = 0;
+  @Trace decorHeightVp: number = 0;
+  @Trace titleBtnRightVp: number = 0;
+  @Trace titleBtnTopVp: number = 0;
+  @Trace titleBtnHeightVp: number = 0;
   @Trace lastCrashed: boolean = false;
   @Trace keepAliveRunning: boolean = false;
   @Trace notificationEnabled: boolean = false;
@@ -55,6 +66,7 @@ export class AppController {
   private pollTimer: number = -1;
   private foreground: boolean = false;
   private lastFormUpdateMs: number = 0;
+  private lastKeepAliveHealMs: number = 0;
   private pendingExternalAction: ExternalAction | null = null;
   private externalSeqCounter: number = 0;
   private externalActionListener: (() => void) | null = null;
@@ -70,6 +82,11 @@ export class AppController {
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
+    try {
+      this.store.is2in1 = deviceInfo.deviceType === '2in1';
+    } catch (_) {
+      this.store.is2in1 = false;
+    }
     this.store.privacyAccepted = consentStore.hydrate(context);
     cleanupCachedConfFiles(context).catch(() => {});
     const filesDir = context.getApplicationContext().filesDir;
@@ -78,6 +95,12 @@ export class AppController {
     this.keepAlive = new NotificationKeepAlive(context);
     this.keepAlive.setDisconnectHandler(() => {
       this.disconnectActiveFromNotification();
+    });
+    this.keepAlive.setStatusChangeHandler((running: boolean, reason: string) => {
+      this.store.keepAliveRunning = running;
+      if (reason) {
+        diagLogs.add('W', TAG, reason);
+      }
     });
 
     this.vpnClient.setOnDisconnect(() => {
@@ -185,8 +208,27 @@ export class AppController {
     return enabled;
   }
 
+  async refreshKeepAliveStatus(): Promise<boolean> {
+    if (!this.keepAlive) {
+      return false;
+    }
+    if (this.isLiveState(this.store.telemetry.state)) {
+      const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
+      this.lastKeepAliveHealMs = Date.now();
+      const running = await this.keepAlive.syncAndHeal({
+        tunnelName: prof?.name ?? 'WireGuard',
+        state: this.store.telemetry.state,
+      });
+      this.store.keepAliveRunning = running;
+      return running;
+    }
+    this.store.keepAliveRunning = this.keepAlive.isRunning();
+    return this.store.keepAliveRunning;
+  }
+
   async onForeground(): Promise<void> {
     this.foreground = true;
+    this.keepAlive?.setForeground(true);
     if (!this.store.privacyAccepted) {
       return;
     }
@@ -194,13 +236,17 @@ export class AppController {
     this.refreshNotificationPermission();
     const shouldReconnect = this.vpnClient?.isBound() === true || (await this.repo?.getRunningHint()) === true;
     if (shouldReconnect) {
-      this.syncFromExtension(true);
+      await this.syncFromExtension(true);
+    }
+    if (this.isLiveState(this.store.telemetry.state)) {
+      this.refreshKeepAliveStatus().catch(() => {});
     }
     this.startForegroundPolling();
   }
 
   onBackground(): void {
     this.foreground = false;
+    this.keepAlive?.setForeground(false);
     // Save battery & follow arkts-performance redlines: stop UI polling in background
     this.stopForegroundPolling();
   }
@@ -294,13 +340,21 @@ export class AppController {
 
     // Update single silent notification strictly on semantic state change (zero periodic vibration!)
     if (snapLive && this.keepAlive) {
-      this.store.keepAliveRunning = this.keepAlive.isRunning();
+      const running = this.keepAlive.isRunning();
+      this.store.keepAliveRunning = running;
+      const prof = this.getProfileById(snap.activeTunnelId);
+      const notifSnap: NotificationStatusSnapshot = {
+        tunnelName: prof?.name ?? 'WireGuard',
+        state: snap.state,
+      };
       if (prevState !== snap.state) {
-        const prof = this.getProfileById(snap.activeTunnelId);
-        this.keepAlive.updateState({
-          tunnelName: prof?.name ?? 'WireGuard',
-          state: snap.state,
-        });
+        this.keepAlive.updateState(notifSnap);
+      } else if (this.foreground && !running) {
+        const now = Date.now();
+        if (now - this.lastKeepAliveHealMs >= KEEP_ALIVE_HEAL_COOLDOWN_MS) {
+          this.lastKeepAliveHealMs = now;
+          this.keepAlive.syncAndHeal(notifSnap).catch(() => {});
+        }
       }
     } else if (
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&

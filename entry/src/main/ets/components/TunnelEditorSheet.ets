@@ -209,8 +209,10 @@ export struct TunnelEditorSheet {
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.brand'))
                 .backgroundColor(Color.Transparent)
+                .borderRadius(8)
                 .padding({ left: 8, right: 8, top: 2, bottom: 2 })
                 .height(28)
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => this.handleGenerateKeys())
             }
             .width('100%')
@@ -248,6 +250,7 @@ export struct TunnelEditorSheet {
                   .width(34)
                   .height(34)
                   .backgroundColor(Color.Transparent)
+                  .hoverEffect(HoverEffect.Highlight)
                   .onClick(() => { this.showPrivateKey = !this.showPrivateKey; })
                 }
                 .width('100%')
@@ -318,6 +321,7 @@ export struct TunnelEditorSheet {
                   .width(34)
                   .height(34)
                   .backgroundColor(Color.Transparent)
+                  .hoverEffect(HoverEffect.Highlight)
                   .onClick(() => { this.showPsk = !this.showPsk; })
                 }
                 .width('100%')
@@ -363,6 +367,7 @@ export struct TunnelEditorSheet {
               .fontColor($r('app.color.text_primary'))
               .backgroundColor($r('app.color.surface_sheet_card'))
               .borderRadius(23)
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => this.onCancel())
 
             Button(this.saving ? '保存中...' : '保存')
@@ -373,6 +378,7 @@ export struct TunnelEditorSheet {
               .fontColor($r('app.color.icon_fg_on_brand'))
               .backgroundColor($r('app.color.brand'))
               .borderRadius(23)
+              .hoverEffect(HoverEffect.Highlight)
               .enabled(!this.saving)
               .onClick(() => { this.handleSaveClick(); })
           }
@@ -380,6 +386,7 @@ export struct TunnelEditorSheet {
           .padding({ top: 6, bottom: 24 })
         }
         .width('100%')
+        .constraintSize({ maxWidth: 680 })
         .padding({ left: 16, right: 16, top: 6, bottom: 12 })
       }
       .layoutWeight(1)

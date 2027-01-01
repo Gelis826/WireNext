@@ -238,6 +238,8 @@ export struct HeroTunnelCard {
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
+        .borderRadius(12)
+        .hoverEffect(HoverEffect.Highlight)
         .onClick(() => {
           this.onOpenDetail(this.profile.id);
         })

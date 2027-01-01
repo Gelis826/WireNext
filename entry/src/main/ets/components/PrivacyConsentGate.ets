@@ -60,7 +60,9 @@ export struct PrivacyConsentGate {
             }
             .type(ButtonType.Normal)
             .backgroundColor(Color.Transparent)
-            .padding({ right: 6, top: 4, bottom: 4 })
+            .borderRadius(8)
+            .padding({ left: 4, right: 6, top: 4, bottom: 4 })
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => {
               this.activeDoc = '';
             })
@@ -218,6 +220,7 @@ export struct PrivacyConsentGate {
             .fontSize(14.5)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.surface_subtle'))
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => {
               this.onDecline();
             })
@@ -229,6 +232,7 @@ export struct PrivacyConsentGate {
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.icon_fg_on_brand'))
             .backgroundColor($r('app.color.brand'))
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => {
               this.onAccept();
             })

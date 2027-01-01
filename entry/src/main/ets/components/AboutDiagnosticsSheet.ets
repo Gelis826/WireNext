@@ -29,11 +29,11 @@ export struct AboutDiagnosticsSheet {
   @Param keepAliveRunning: boolean = false;
   @Param notificationEnabled: boolean = false;
   @Param foregroundEpoch: number = 0;
+  @Param isWideScreen: boolean = false;
   @Local netLabel: string = '检测中…';
   @Local kernelVer: string = '';
   @Local logText: string = '';
-  @Local showDonateModal: boolean = false;
-  @Local showLegalSheet: boolean = false;
+  @Local activeSubPage: string = '';
   @Local legalDocKind: LegalDocumentKind = 'privacy';
 
   aboutToAppear(): void {
@@ -80,11 +80,17 @@ export struct AboutDiagnosticsSheet {
   private refreshDiagnostics(): void {
     this.logText = diagLogs.formatText();
     this.refreshNotifStatus();
+    this.refreshKeepAliveStatus();
     this.refreshNetworkStatus();
   }
 
   private async refreshNotifStatus(): Promise<void> {
     await appController.refreshNotificationPermission();
+  }
+
+  private async refreshKeepAliveStatus(): Promise<void> {
+    await appController.refreshKeepAliveStatus();
+    this.logText = diagLogs.formatText();
   }
 
   private async refreshNetworkStatus(): Promise<void> {
@@ -182,7 +188,7 @@ export struct AboutDiagnosticsSheet {
 
   private openLegal(kind: LegalDocumentKind): void {
     this.legalDocKind = kind;
-    this.showLegalSheet = true;
+    this.activeSubPage = 'legal';
   }
 
   private legalTitle(): string {
@@ -297,7 +303,57 @@ export struct AboutDiagnosticsSheet {
     .alignItems(HorizontalAlign.Center)
   }
 
+  @Builder
+  private subPageHeader(title: string) {
+    Row({ space: 8 }) {
+      Button() {
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.chevron_left'))
+            .fontSize(16)
+            .fontColor([$r('app.color.brand')])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          Text('返回')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.brand'))
+        }
+      }
+      .type(ButtonType.Normal)
+      .backgroundColor(Color.Transparent)
+      .borderRadius(10)
+      .padding({ left: 4, right: 8, top: 6, bottom: 6 })
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => { this.activeSubPage = ''; })
+
+      Text(title)
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 16, top: 4, bottom: 6 })
+  }
+
   build() {
+    if (this.activeSubPage === 'legal') {
+      Column({ space: 4 }) {
+        this.subPageHeader(this.legalTitle())
+        LegalDocumentSheet({
+          docKind: this.legalDocKind,
+        })
+          .layoutWeight(1)
+      }
+      .width('100%')
+    } else if (this.activeSubPage === 'donate') {
+      Column({ space: 8 }) {
+        this.subPageHeader('赞赏支持')
+        this.donateSheetBuilder()
+      }
+      .width('100%')
+    } else {
     Scroll() {
       Column({ space: 14 }) {
         // Card 1: About, Author & Donate
@@ -355,6 +411,7 @@ export struct AboutDiagnosticsSheet {
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.copyRepoUrl(); })
 
           Divider().color($r('app.color.divider')).strokeWidth(0.5).margin({ left: 16, right: 16 })
@@ -380,19 +437,7 @@ export struct AboutDiagnosticsSheet {
           .width('100%')
           .padding({ left: 16, right: 16, top: 13, bottom: 14 })
           .hoverEffect(HoverEffect.Highlight)
-          .onClick(() => { this.showDonateModal = true; })
-          .bindSheet($$this.showDonateModal, this.donateSheetBuilder(), {
-            detents: [SheetSize.FIT_CONTENT],
-            preferType: SheetType.CENTER,
-            showClose: true,
-            dragBar: false,
-            scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
-            backgroundColor: $r('app.color.surface_sheet'),
-            title: { title: '赞赏支持' },
-            onWillDismiss: (action: DismissSheetAction) => {
-              action.dismiss();
-            },
-          })
+          .onClick(() => { this.activeSubPage = 'donate'; })
         }
         .width('100%')
         .borderRadius(20)
@@ -443,6 +488,9 @@ export struct AboutDiagnosticsSheet {
               Text('刷新')
                 .fontSize(13)
                 .fontColor($r('app.color.brand'))
+                .borderRadius(6)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.refreshDiagnostics(); })
             }
             .width('100%')
@@ -455,7 +503,7 @@ export struct AboutDiagnosticsSheet {
                 .fontFeature("'tnum' 1")
                 .width('100%')
             }
-            .height(112)
+            .height(this.isWideScreen ? 240 : 128)
             .width('100%')
             .padding(10)
             .borderRadius(12)
@@ -470,6 +518,7 @@ export struct AboutDiagnosticsSheet {
                 .fontColor($r('app.color.text_primary'))
                 .backgroundColor($r('app.color.surface_subtle'))
                 .borderRadius(18)
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.copyLogs(); })
               Button('导出 .log')
                 .layoutWeight(1)
@@ -478,6 +527,7 @@ export struct AboutDiagnosticsSheet {
                 .fontColor($r('app.color.text_primary'))
                 .backgroundColor($r('app.color.surface_subtle'))
                 .borderRadius(18)
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.exportLogs(); })
               Button('清空')
                 .height(36)
@@ -486,6 +536,7 @@ export struct AboutDiagnosticsSheet {
                 .fontColor($r('app.color.status_failed'))
                 .backgroundColor($r('app.color.status_failed_soft'))
                 .borderRadius(18)
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => {
                   diagLogs.clear();
                   this.logText = diagLogs.formatText();
@@ -632,26 +683,11 @@ export struct AboutDiagnosticsSheet {
         .width('100%')
         .borderRadius(20)
         .backgroundColor($r('app.color.surface_sheet_card'))
-        .bindSheet($$this.showLegalSheet, this.legalSheetBuilder(), {
-          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
-          preferType:
-            appController.store.breakPoint === 'md' || appController.store.breakPoint === 'lg'
-              ? SheetType.CENTER
-              : SheetType.BOTTOM,
-          showClose: true,
-          dragBar: true,
-          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
-          backgroundColor: $r('app.color.surface_sheet'),
-          title: { title: this.legalTitle() },
-          onWillDismiss: (action: DismissSheetAction) => {
-            action.dismiss();
-          },
-        })
 
         // Card 5: Minimal 3-line import guide
         Column() {
-          this.guideLine($r('sys.symbol.doc_text'), '文件导入：支持直接打开或选择 .conf')
-          this.guideLine($r('sys.symbol.qrcode'), '扫码与图片：相册二维码离线识别')
+          this.guideLine($r('sys.symbol.doc_text'), '文件导入：支持直接打开、拖入或选择 .conf')
+          this.guideLine($r('sys.symbol.qrcode'), '图片与扫码：相册二维码离线识别')
           this.guideLine($r('sys.symbol.share'), '剪贴板与碰一碰：零权限安全导入', true)
         }
         .width('100%')
@@ -669,5 +705,6 @@ export struct AboutDiagnosticsSheet {
       scrollForward: NestedScrollMode.PARENT_FIRST,
       scrollBackward: NestedScrollMode.SELF_FIRST,
     })
+    }
   }
 }
