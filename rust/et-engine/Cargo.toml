@@ -1,0 +1,36 @@
+[package]
+name = "et-engine"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+description = "WireNext standalone EasyTier v2.7.2 C-ABI engine (isolates LGPL-3.0 dynamic boundary & lazy Tokio runtime)"
+
+[lib]
+name = "et_engine"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-trait = "0.1"
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c", default-features = false, features = [
+    "ring-crypto",
+    "aes-gcm",
+    "smoltcp",
+    "dhcp-ipv4",
+    "icmp-proxy",
+    "tcp-hole-punch",
+    "kcp",
+    "quic",
+    "websocket",
+    "zstd",
+    "logging",
+    "tun",
+    "management-rpc",
+    "management",
+] }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c", default-features = false }
+ohos-netconn = { path = "../ohos-netconn" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }

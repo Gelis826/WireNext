@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "ohos-netconn", "ovpn-engine", "et-engine"]
+resolver = "2"
+
 [package]
 name = "wgcore"
 version = "0.1.0"

@@ -118,13 +118,13 @@ jobs:
         with:
           workspaces: "rust -> target"
 
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path rust/Cargo.toml --lib
-
-      - name: Install Linux system dependencies for HarmonyOS toolchain
+      - name: Install native build dependencies (protoc, libclang, cmake, ninja, lz4)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev protobuf-compiler libclang-dev cmake ninja-build liblz4-dev
+
+      - name: Run Rust unit tests (all engines)
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --lib
 
       - name: Setup HarmonyOS CLI tools
         uses: ErBWs/setup-ohos@v2.0.0
@@ -132,8 +132,8 @@ jobs:
           version: '26.0.1.450'
           cache: true
 
-      - name: Cross-compile Rust wgcore (arm64-v8a + x86_64)
-        run: bash scripts/build-rust.sh --profile release --arch all
+      - name: Cross-compile Rust engines (wgcore + ovpn-engine + et-engine, arm64-v8a + x86_64)
+        run: bash scripts/build-rust.sh --profile release --arch all --engine all
 
       - name: Install HarmonyOS ohpm packages
         run: ohpm install --all
@@ -150,7 +150,14 @@ jobs:
           hap = sys.argv[1]
           with zipfile.ZipFile(hap) as z:
               names = z.namelist()
-              for req in ("libs/arm64-v8a/libwg.so", "libs/x86_64/libwg.so"):
+              for req in (
+                  "libs/arm64-v8a/libwg.so",
+                  "libs/arm64-v8a/libovpn_engine.so",
+                  "libs/arm64-v8a/libet_engine.so",
+                  "libs/x86_64/libwg.so",
+                  "libs/x86_64/libovpn_engine.so",
+                  "libs/x86_64/libet_engine.so",
+              ):
                   assert req in names, f"Missing native library: {req}"
               bad = [n for n in names if re.search(r"\.(p7b|cer|p12|pem|sf|rsa)$", n, re.I)]
               assert not bad, f"Unexpected signing files in unsigned HAP: {bad}"

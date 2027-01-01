@@ -15,6 +15,7 @@ set_target_properties(wgcore PROPERTIES IMPORTED_LOCATION "${WGCORE_LIB}")
 
 add_library(wg SHARED
     wg_bridge.cpp
+    engine_loader.cpp
     napi_init.cpp
 )
 

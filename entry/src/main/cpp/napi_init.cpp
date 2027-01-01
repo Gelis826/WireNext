@@ -1,12 +1,16 @@
 #include "wg_bridge.h"
+#include "engine_loader.h"
 
 #include <hilog/log.h>
 #include <napi/native_api.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -387,6 +391,350 @@ napi_value EncodeQrPng(napi_env env, napi_callback_info info) {
     });
 }
 
+// ── Unified Multi-Protocol Session Bridge (WG + OpenVPN + EasyTier) ──
+
+struct SessionEventPayload {
+    std::string eventType;
+    std::string payloadJson;
+};
+
+std::mutex g_tsfn_mu;
+std::unordered_map<uint64_t, napi_threadsafe_function> g_session_tsfns;
+
+void CallJsSessionEvent(napi_env env, napi_value js_cb, void* /*ctx*/, void* data) {
+    std::unique_ptr<SessionEventPayload> payload(static_cast<SessionEventPayload*>(data));
+    if (env == nullptr || js_cb == nullptr || payload == nullptr) {
+        return;
+    }
+    napi_value argv[2];
+    argv[0] = MakeString(env, payload->eventType);
+    argv[1] = MakeString(env, payload->payloadJson);
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    napi_value result = nullptr;
+    napi_call_function(env, undefined, js_cb, 2, argv, &result);
+}
+
+void NativeSessionEventTrampoline(
+    wglink::EngineProtocol proto,
+    uint64_t raw_handle,
+    const char* event_type,
+    const char* payload_json
+) {
+    uint64_t tagged = wglink::TagSessionHandle(proto, raw_handle);
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_tsfn_mu);
+        auto it = g_session_tsfns.find(tagged);
+        if (it == g_session_tsfns.end()) {
+            return;
+        }
+        tsfn = it->second;
+    }
+    if (tsfn == nullptr) {
+        return;
+    }
+    auto* payload = new SessionEventPayload{
+        event_type ? event_type : "",
+        payload_json ? payload_json : "{}",
+    };
+    if (napi_call_threadsafe_function(tsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+        delete payload;
+    }
+}
+
+void OvpnEventTrampoline(uint64_t raw_handle, const char* event_type, const char* payload_json) {
+    NativeSessionEventTrampoline(wglink::EngineProtocol::OpenVpn, raw_handle, event_type, payload_json);
+}
+
+void EtEventTrampoline(uint64_t raw_handle, const char* event_type, const char* payload_json) {
+    NativeSessionEventTrampoline(wglink::EngineProtocol::EasyTier, raw_handle, event_type, payload_json);
+}
+
+void ReleaseSessionTsfn(uint64_t tagged_handle) {
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_tsfn_mu);
+        auto it = g_session_tsfns.find(tagged_handle);
+        if (it != g_session_tsfns.end()) {
+            tsfn = it->second;
+            g_session_tsfns.erase(it);
+        }
+    }
+    if (tsfn != nullptr) {
+        napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+    }
+}
+
+std::string RewritePrepareHandle(const std::string& json, wglink::EngineProtocol proto, uint64_t& out_tagged) {
+    out_tagged = 0;
+    const std::string key = "\"handle\":";
+    size_t pos = json.find(key);
+    if (pos == std::string::npos) {
+        return json;
+    }
+    size_t numStart = pos + key.size();
+    while (numStart < json.size() && json[numStart] == ' ') {
+        numStart++;
+    }
+    size_t numEnd = numStart;
+    while (numEnd < json.size() && json[numEnd] >= '0' && json[numEnd] <= '9') {
+        numEnd++;
+    }
+    if (numEnd == numStart) {
+        return json;
+    }
+    uint64_t rawHandle = std::strtoull(json.substr(numStart, numEnd - numStart).c_str(), nullptr, 10);
+    if (rawHandle == 0) {
+        return json;
+    }
+    out_tagged = wglink::TagSessionHandle(proto, rawHandle);
+    std::string out = json.substr(0, numStart);
+    out += std::to_string(out_tagged);
+    out += json.substr(numEnd);
+    return out;
+}
+
+napi_value ParseProfile(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string protocolName;
+    std::string rawText;
+    if (argc < 2 || !ReadUtf8Arg(env, args[0], protocolName) || !ReadUtf8Arg(env, args[1], rawText)) {
+        return RunAsyncString(env, "parse_profile_err", []() {
+            return std::string("{\"ok\":false,\"error\":\"缺少协议或配置文本\"}");
+        });
+    }
+    auto proto = wglink::ParseProtocolName(protocolName);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return RunAsyncString(env, "parse_profile_wg", [rawText = std::move(rawText)]() {
+            return wglink::TakeOwnedString(wg_parse_config(rawText.c_str()));
+        });
+    }
+    if (proto == wglink::EngineProtocol::OpenVpn || proto == wglink::EngineProtocol::EasyTier) {
+        return RunAsyncString(env, "parse_profile_ext", [proto, rawText = std::move(rawText)]() {
+            const auto* eng = wglink::GetEngine(proto);
+            if (eng == nullptr) {
+                return std::string("{\"ok\":false,\"error\":\"协议引擎动态库加载失败\"}");
+            }
+            return wglink::TakeEngineString(eng, eng->parse_profile(rawText.c_str()));
+        });
+    }
+    return RunAsyncString(env, "parse_profile_unknown", []() {
+        return std::string("{\"ok\":false,\"error\":\"不支持的协议类型\"}");
+    });
+}
+
+napi_value PrepareSession(napi_env env, napi_callback_info info) {
+    wglink::InitNativeLogging();
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string protocolName;
+    std::string secretText;
+    std::string optionsJson = "{}";
+    if (argc < 2 || !ReadUtf8Arg(env, args[0], protocolName) || !ReadUtf8Arg(env, args[1], secretText)) {
+        return RunAsyncString(env, "prepare_session_err", []() {
+            return std::string("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"static_tun\",\"error\":\"缺少参数\"}");
+        });
+    }
+    if (argc >= 3) {
+        ReadUtf8Arg(env, args[2], optionsJson);
+    }
+    auto proto = wglink::ParseProtocolName(protocolName);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return RunAsyncString(env, "prepare_session_wg",
+            [secretText = std::move(secretText), optionsJson = std::move(optionsJson)]() {
+                std::string raw = wglink::TakeOwnedString(wg_prepare_tunnel(secretText.c_str(), optionsJson.c_str()));
+                uint64_t tagged = 0;
+                std::string out = RewritePrepareHandle(raw, wglink::EngineProtocol::WireGuard, tagged);
+                if (out.find("\"mode\"") == std::string::npos && out.size() > 1 && out.back() == '}') {
+                    out.pop_back();
+                    out += ",\"mode\":\"static_tun\"}";
+                }
+                return out;
+            });
+    }
+    if (proto == wglink::EngineProtocol::OpenVpn || proto == wglink::EngineProtocol::EasyTier) {
+        return RunAsyncString(env, "prepare_session_ext",
+            [proto, secretText = std::move(secretText), optionsJson = std::move(optionsJson)]() {
+                const auto* eng = wglink::GetEngine(proto);
+                if (eng == nullptr) {
+                    return std::string("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"协议引擎动态库加载失败\"}");
+                }
+                std::string raw = wglink::TakeEngineString(eng, eng->prepare_session(secretText.c_str(), optionsJson.c_str()));
+                uint64_t tagged = 0;
+                return RewritePrepareHandle(raw, proto, tagged);
+            });
+    }
+    return RunAsyncString(env, "prepare_session_unknown", []() {
+        return std::string("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"static_tun\",\"error\":\"不支持的协议类型\"}");
+    });
+}
+
+napi_value RegisterSessionEventCb(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    if (argc < 2 || !ReadHandleArg(env, args[0], taggedHandle)) {
+        return MakeInt32(env, -1);
+    }
+    napi_valuetype vtype = napi_undefined;
+    if (napi_typeof(env, args[1], &vtype) != napi_ok || vtype != napi_function) {
+        return MakeInt32(env, -2);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return MakeInt32(env, 0);
+    }
+
+    ReleaseSessionTsfn(taggedHandle);
+
+    napi_value resourceName = nullptr;
+    napi_create_string_utf8(env, "wglink_session_event", NAPI_AUTO_LENGTH, &resourceName);
+    napi_threadsafe_function tsfn = nullptr;
+    napi_status st = napi_create_threadsafe_function(
+        env, args[1], nullptr, resourceName, 0, 1, nullptr, nullptr, nullptr,
+        CallJsSessionEvent, &tsfn);
+    if (st != napi_ok || tsfn == nullptr) {
+        return MakeInt32(env, -3);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_tsfn_mu);
+        g_session_tsfns[taggedHandle] = tsfn;
+    }
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr) {
+        ReleaseSessionTsfn(taggedHandle);
+        return MakeInt32(env, -4);
+    }
+    wglink::EngineEventCb cb = (proto == wglink::EngineProtocol::OpenVpn)
+        ? &OvpnEventTrampoline
+        : &EtEventTrampoline;
+    return MakeInt32(env, eng->set_event_cb(rawHandle, cb));
+}
+
+napi_value StartSession(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    int32_t tunFd = -1;
+    if (argc < 1 || !ReadHandleArg(env, args[0], taggedHandle)) {
+        return RunAsyncString(env, "start_session_err", []() {
+            return std::string("{\"ok\":false,\"error\":\"invalid session handle\"}");
+        });
+    }
+    if (argc >= 2) {
+        napi_get_value_int32(env, args[1], &tunFd);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return RunAsyncString(env, "start_session_wg", [rawHandle, tunFd]() {
+            return wglink::TakeOwnedString(wg_start_tunnel(rawHandle, tunFd));
+        });
+    }
+    return RunAsyncString(env, "start_session_ext", [proto, rawHandle]() {
+        const auto* eng = wglink::GetEngine(proto);
+        if (eng == nullptr) {
+            return std::string("{\"ok\":false,\"error\":\"协议引擎动态库未加载\"}");
+        }
+        return wglink::TakeEngineString(eng, eng->start_session(rawHandle));
+    });
+}
+
+napi_value ProvideTunFd(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    int32_t tunFd = -1;
+    if (argc < 2 || !ReadHandleArg(env, args[0], taggedHandle) || napi_get_value_int32(env, args[1], &tunFd) != napi_ok) {
+        return MakeInt32(env, -1);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return MakeInt32(env, 0);
+    }
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr) {
+        return MakeInt32(env, -2);
+    }
+    return MakeInt32(env, eng->provide_tun_fd(rawHandle, tunFd));
+}
+
+napi_value GetSessionStats(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    if (argc < 1 || !ReadHandleArg(env, args[0], taggedHandle)) {
+        return MakeString(env, "{\"ok\":false,\"error\":\"invalid session handle\"}");
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return MakeString(env, wglink::TakeOwnedString(wg_get_stats(rawHandle)));
+    }
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr) {
+        return MakeString(env, "{\"ok\":false,\"error\":\"协议引擎动态库未加载\"}");
+    }
+    return MakeString(env, wglink::TakeEngineString(eng, eng->get_stats(rawHandle)));
+}
+
+napi_value ReconnectSession(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    if (argc < 1 || !ReadHandleArg(env, args[0], taggedHandle)) {
+        return MakeInt32(env, -1);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return MakeInt32(env, wg_trigger_handshake(rawHandle));
+    }
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr) {
+        return MakeInt32(env, -2);
+    }
+    return MakeInt32(env, eng->reconnect_session(rawHandle));
+}
+
+napi_value StopSession(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    if (argc < 1 || !ReadHandleArg(env, args[0], taggedHandle)) {
+        return RunAsyncInt(env, "stop_session_err", []() { return -1; });
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    if (proto == wglink::EngineProtocol::WireGuard) {
+        return RunAsyncInt(env, "stop_session_wg", [rawHandle]() {
+            return wg_stop_tunnel(rawHandle);
+        });
+    }
+    return RunAsyncInt(env, "stop_session_ext", [taggedHandle, proto, rawHandle]() {
+        const auto* eng = wglink::GetEngine(proto);
+        int32_t rc = -2;
+        if (eng != nullptr) {
+            eng->set_event_cb(rawHandle, nullptr);
+            rc = eng->stop_session(rawHandle);
+        }
+        ReleaseSessionTsfn(taggedHandle);
+        return rc;
+    });
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -409,6 +757,14 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"decodeQrImage", nullptr, DecodeQrImage, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"decodeQrRgba", nullptr, DecodeQrRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"encodeQrPng", nullptr, EncodeQrPng, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"parseProfile", nullptr, ParseProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"prepareSession", nullptr, PrepareSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"registerSessionEventCb", nullptr, RegisterSessionEventCb, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startSession", nullptr, StartSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"provideTunFd", nullptr, ProvideTunFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getSessionStats", nullptr, GetSessionStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"reconnectSession", nullptr, ReconnectSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"stopSession", nullptr, StopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

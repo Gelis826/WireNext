@@ -211,14 +211,33 @@ export class SecretVault {
     }
   }
 
-  async deleteSecret(id: string): Promise<void> {
-    const path = this.secretPath(id);
+  async saveEncryptedCredentials(id: string, jsonPayload: string): Promise<void> {
+    await this.saveEncryptedConfig(`${id}_creds`, jsonPayload);
+  }
+
+  async loadDecryptedCredentials(id: string): Promise<string | null> {
+    const path = this.secretPath(`${id}_creds`);
     try {
-      if (await fs.access(path)) {
-        await fs.unlink(path);
+      const exists = await fs.access(path);
+      if (!exists) {
+        return null;
       }
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'deleteSecret skipped: %{public}s', JSON.stringify(e));
+      return await this.loadDecryptedConfig(`${id}_creds`);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async deleteSecret(id: string): Promise<void> {
+    for (const key of [id, `${id}_creds`]) {
+      const path = this.secretPath(key);
+      try {
+        if (await fs.access(path)) {
+          await fs.unlink(path);
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'deleteSecret skipped: %{public}s', JSON.stringify(e));
+      }
     }
   }
 }

@@ -10,12 +10,18 @@ import {
   BasicNativeResponse,
   ConfigSummary,
   createEmptyStats,
+  normalizeProtocol,
+  OvpnCredentialsPayload,
   ParseConfigResponse,
+  PendingTunSpec,
+  PrepareSessionResponse,
   PrepareTunnelResponse,
   ResolvedEndpoint,
+  TunnelProtocol,
   TunnelState,
   TunnelStatsPayload,
 } from '../models/TunnelModels';
+import { ProfileRepository } from '../storage/ProfileRepository';
 import { SecretVault } from '../storage/SecretVault';
 import { AsyncLock } from '../utils/AsyncLock';
 import { RpcActionResult, VPN_RPC_DESCRIPTOR, VpnRpcCode } from '../utils/RpcProtocol';
@@ -106,6 +112,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private vpnConnection: vpnExtension.VpnConnection | null = null;
   private lock: AsyncLock = new AsyncLock();
   private nativeHandle: number = 0;
+  private activeProtocol: TunnelProtocol = 'wireguard';
   private activeTunnelId: string = '';
   private activeSummary: ConfigSummary | null = null;
   private lastResolvedKey: string = '';
@@ -116,6 +123,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private lastError: string = '';
   private currentState: number = TunnelState.DISCONNECTED;
   private recovering: boolean = false;
+  private dynamicTunLock: AsyncLock = new AsyncLock();
+  private hasCreatedDynamicTun: boolean = false;
 
   onCreate(_want: Want): void {
     hilog.info(DOMAIN, TAG, 'VpnExtAbility created (wg=%{public}s)', wg.getVersion());
@@ -154,7 +163,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return empty;
     }
     try {
-      const raw = wg.getStats(this.nativeHandle);
+      const raw = this.activeProtocol === 'wireguard'
+        ? wg.getStats(this.nativeHandle)
+        : wg.getSessionStats(this.nativeHandle);
       const snap = JSON.parse(raw) as TunnelStatsPayload;
       snap.activeTunnelId = this.activeTunnelId;
       this.currentState = snap.state;
@@ -215,8 +226,24 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.lastError = '';
     this.activeTunnelId = tunnelId;
 
+    const appFilesDir = this.context.getApplicationContext().filesDir;
+    const repo = new ProfileRepository(appFilesDir);
+    const profiles = await repo.list();
+    const meta = profiles.find((p) => p.id === tunnelId);
+    const protocol: TunnelProtocol = normalizeProtocol(meta?.protocol);
+    this.activeProtocol = protocol;
+
+    if (protocol === 'openvpn' || protocol === 'easytier') {
+      await this.bringUpDynamicLocked(tunnelId, protocol, appFilesDir);
+      return;
+    }
+
+    await this.bringUpWireGuardLocked(tunnelId, appFilesDir);
+  }
+
+  private async bringUpWireGuardLocked(tunnelId: string, appFilesDir: string): Promise<void> {
     // 1. Decrypt WireGuard .conf locally inside the same UID via HUKS
-    const vault = new SecretVault(this.context.getApplicationContext().filesDir);
+    const vault = new SecretVault(appFilesDir);
     const confText = await vault.loadDecryptedConfig(tunnelId);
 
     // 2. Parse and validate via Rust single-source-of-truth parser
@@ -271,6 +298,222 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     hilog.info(DOMAIN, TAG, 'WireGuard tunnel started cleanly');
   }
 
+  private async queryPhysicalNetIdHint(): Promise<number> {
+    try {
+      const def = await connection.getDefaultNet();
+      if (def && def.netId > 0) {
+        const caps = await connection.getNetCapabilities(def);
+        const bearers = caps?.bearerTypes ?? [];
+        if (!this.isVpnOnly(bearers)) {
+          return def.netId;
+        }
+      }
+    } catch (_) {}
+    try {
+      const all = await connection.getAllNets();
+      for (const n of all) {
+        if (!n || n.netId <= 0) {
+          continue;
+        }
+        try {
+          const caps = await connection.getNetCapabilities(n);
+          const bearers = caps?.bearerTypes ?? [];
+          if (!this.isVpnOnly(bearers)) {
+            return n.netId;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return 0;
+  }
+
+  private async bringUpDynamicLocked(
+    tunnelId: string,
+    protocol: TunnelProtocol,
+    appFilesDir: string
+  ): Promise<void> {
+    const vault = new SecretVault(appFilesDir);
+    const secretText = await vault.loadDecryptedConfig(tunnelId);
+    const physicalNetId = await this.queryPhysicalNetIdHint();
+
+    let optionsJson: string = JSON.stringify({ physicalNetId: physicalNetId });
+    if (protocol === 'openvpn') {
+      const credsRaw = await vault.loadDecryptedCredentials(tunnelId);
+      if (credsRaw) {
+        try {
+          const creds = JSON.parse(credsRaw) as OvpnCredentialsPayload;
+          optionsJson = JSON.stringify({
+            username: creds.username ?? '',
+            password: creds.password ?? '',
+            privateKeyPassword: creds.privateKeyPassword ?? '',
+            physicalNetId: physicalNetId,
+          });
+        } catch (_) {}
+      }
+    }
+
+    if (!this.vpnConnection) {
+      this.vpnConnection = vpnExtension.createVpnConnection(this.context);
+    }
+    this.hasCreatedDynamicTun = false;
+
+    const prepRaw = await wg.prepareSession(protocol, secretText, optionsJson);
+    const prep = JSON.parse(prepRaw) as PrepareSessionResponse;
+    if (!prep.ok || prep.handle <= 0) {
+      throw new Error(prep.error || `初始化 ${protocol} 引擎失败`);
+    }
+    this.nativeHandle = prep.handle;
+
+    const sessionHandle = prep.handle;
+    wg.registerSessionEventCb(sessionHandle, (eventType: string, payloadJson: string) => {
+      this.handleDynamicSessionEvent(sessionHandle, protocol, eventType, payloadJson);
+    });
+
+    this.currentState = TunnelState.CONNECTING;
+    const startRaw = await wg.startSession(sessionHandle);
+    const startRes = JSON.parse(startRaw) as BasicNativeResponse;
+    if (!startRes.ok) {
+      throw new Error(startRes.error || `启动 ${protocol} 会话失败`);
+    }
+
+    this.watchNetwork();
+    hilog.info(DOMAIN, TAG, '%{public}s dynamic session started handle=%{public}d', protocol, sessionHandle);
+  }
+
+  private handleDynamicSessionEvent(
+    sessionHandle: number,
+    protocol: TunnelProtocol,
+    eventType: string,
+    payloadJson: string
+  ): void {
+    if (this.nativeHandle !== sessionHandle) {
+      return;
+    }
+    if (eventType === 'tun_spec_ready') {
+      this.applyDynamicTunSpec(sessionHandle, protocol, payloadJson);
+    } else if (eventType === 'state_changed') {
+      try {
+        const parsed = JSON.parse(payloadJson) as Record<string, Object>;
+        const st = Number(parsed['state']);
+        if (!isNaN(st)) {
+          this.currentState = st;
+        }
+      } catch (_) {}
+    } else if (eventType === 'auth_failed' || eventType === 'error') {
+      try {
+        const parsed = JSON.parse(payloadJson) as Record<string, Object>;
+        const msg = String(parsed['message'] ?? '');
+        if (msg) {
+          this.lastError = msg;
+        }
+      } catch (_) {}
+      if (eventType === 'auth_failed') {
+        this.currentState = TunnelState.FAILED;
+      }
+    }
+  }
+
+  private async applyDynamicTunSpec(
+    sessionHandle: number,
+    protocol: TunnelProtocol,
+    payloadJson: string
+  ): Promise<void> {
+    const release = await this.dynamicTunLock.acquire();
+    try {
+      if (this.nativeHandle !== sessionHandle || !this.vpnConnection) {
+        return;
+      }
+      const spec = JSON.parse(payloadJson) as PendingTunSpec;
+      const vpnConfig = this.buildVpnConfigFromSpec(spec);
+
+      // Rebuild TUN only when EasyTier DHCP/routes change after initial attach
+      if (this.hasCreatedDynamicTun && protocol === 'easytier') {
+        try {
+          await this.vpnConnection.destroy();
+        } catch (_) {}
+      }
+
+      const tunFd = await this.vpnConnection.create(vpnConfig);
+      if (this.nativeHandle !== sessionHandle) {
+        try {
+          await this.vpnConnection.destroy();
+        } catch (_) {}
+        return;
+      }
+      this.hasCreatedDynamicTun = true;
+      const rc = wg.provideTunFd(sessionHandle, tunFd);
+      hilog.info(DOMAIN, TAG, '%{public}s dynamic TUN created fd=%{public}d mtu=%{public}d routes=%{public}d provideRc=%{public}d',
+        protocol, tunFd, vpnConfig.mtu ?? DEFAULT_MTU, vpnConfig.routes?.length ?? 0, rc);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      hilog.error(DOMAIN, TAG, 'applyDynamicTunSpec failed: %{public}s', msg);
+      this.lastError = msg;
+      wg.provideTunFd(sessionHandle, -1);
+    } finally {
+      release();
+    }
+  }
+
+  private buildVpnConfigFromSpec(spec: PendingTunSpec): vpnExtension.VpnConfig {
+    const v4Addr = spec.addresses.find((a) => !a.ipv6);
+    const v6Addr = spec.addresses.find((a) => a.ipv6);
+
+    const addresses: vpnExtension.LinkAddress[] = spec.addresses.map((a): vpnExtension.LinkAddress => {
+      const addr: connection.NetAddress = { address: a.address, family: a.ipv6 ? 2 : 1, port: 0 };
+      return { address: addr, prefixLength: a.prefixLength };
+    });
+
+    if (addresses.length === 0) {
+      throw new Error('服务端未下发有效的虚拟网卡地址');
+    }
+
+    const routes: vpnExtension.RouteInfo[] = [];
+    const seen = new Set<string>();
+    for (const r of spec.routes) {
+      const key = `${r.address}/${r.prefixLength}/${r.excluded ? 'x' : 'i'}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      if (!r.ipv6 && v4Addr) {
+        routes.push({
+          interface: 'vpn-tun',
+          destination: {
+            address: { address: r.address, family: 1, port: 0 },
+            prefixLength: r.prefixLength,
+          },
+          gateway: { address: v4Addr.address, family: 1, port: 0 },
+          hasGateway: true,
+          isDefaultRoute: r.prefixLength === 0,
+          isExcludedRoute: r.excluded,
+        });
+      } else if (r.ipv6 && v6Addr) {
+        routes.push({
+          interface: 'vpn-tun',
+          destination: {
+            address: { address: r.address, family: 2, port: 0 },
+            prefixLength: r.prefixLength,
+          },
+          gateway: { address: v6Addr.address, family: 2, port: 0 },
+          hasGateway: true,
+          isDefaultRoute: r.prefixLength === 0,
+          isExcludedRoute: r.excluded,
+        });
+      }
+    }
+
+    const effectiveMtu = spec.mtu && spec.mtu >= 576 && spec.mtu <= 1500 ? spec.mtu : DEFAULT_MTU;
+    return {
+      addresses: addresses,
+      routes: routes,
+      dnsAddresses: spec.dnsAddresses ?? [],
+      mtu: effectiveMtu,
+      isIPv4Accepted: v4Addr !== undefined,
+      isIPv6Accepted: v6Addr !== undefined,
+      isBlocking: false,
+    };
+  }
+
   private async teardownLocked(preserveFailed: boolean = false): Promise<void> {
     this.unwatchNetwork();
     const handle = this.nativeHandle;
@@ -280,10 +523,15 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (handle > 0) {
       this.currentState = TunnelState.STOPPING;
       try {
-        await wg.stopTunnel(handle);
-        hilog.info(DOMAIN, TAG, 'Rust tunnel handle=%{public}d stopped and joined', handle);
+        if (this.activeProtocol === 'wireguard') {
+          await wg.stopTunnel(handle);
+        } else {
+          await wg.stopSession(handle);
+        }
+        hilog.info(DOMAIN, TAG, 'Rust session handle=%{public}d (%{public}s) stopped and joined',
+          handle, this.activeProtocol);
       } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'stopTunnel err: %{public}s', JSON.stringify(err));
+        hilog.warn(DOMAIN, TAG, 'stopSession err: %{public}s', JSON.stringify(err));
       }
     }
 
@@ -297,6 +545,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
     }
 
+    this.hasCreatedDynamicTun = false;
+    this.activeProtocol = 'wireguard';
     this.activeSummary = null;
     this.lastResolvedKey = '';
     if (!preserveFailed) {
@@ -403,7 +653,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
    */
   async recoverNetwork(reason: string): Promise<RpcActionResult> {
     const release = await this.lock.acquire();
-    if (this.recovering || this.nativeHandle <= 0 || !this.activeSummary || !this.activeTunnelId) {
+    if (this.recovering || this.nativeHandle <= 0 || !this.activeTunnelId) {
+      release();
+      return { ok: false, error: '当前无活动隧道' };
+    }
+    if (this.activeProtocol !== 'wireguard') {
+      try {
+        const rc = wg.reconnectSession(this.nativeHandle);
+        return rc === 0 ? { ok: true, error: '' } : { ok: false, error: '触发重连失败' };
+      } finally {
+        release();
+      }
+    }
+    if (!this.activeSummary) {
       release();
       return { ok: false, error: '当前无活动隧道' };
     }

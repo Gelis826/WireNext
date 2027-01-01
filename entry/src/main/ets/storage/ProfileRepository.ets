@@ -3,9 +3,15 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import wg from 'libwg.so';
 import {
+  EasyTierSummaryMeta,
   ManualTunnelDraft,
+  normalizeProtocol,
+  OvpnCredentialsPayload,
+  OvpnSummaryMeta,
   ParseConfigResponse,
+  ParseProfileResponse,
   StoredProfileMeta,
+  TunnelProtocol,
 } from '../models/TunnelModels';
 import { SecretVault } from './SecretVault';
 
@@ -167,7 +173,13 @@ export class ProfileRepository {
     }
     try {
       const parsed = JSON.parse(raw) as StoredProfileMeta[];
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed.map((item: StoredProfileMeta): StoredProfileMeta => {
+        item.protocol = normalizeProtocol(item.protocol);
+        return item;
+      });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'profiles.json parse error: %{public}s', JSON.stringify(e));
       return [];
@@ -181,6 +193,106 @@ export class ProfileRepository {
   async parseAndValidate(confText: string): Promise<ParseConfigResponse> {
     const raw = await wg.parseConfig(confText);
     return JSON.parse(raw) as ParseConfigResponse;
+  }
+
+  async parseProtocolProfile(protocol: TunnelProtocol, rawText: string): Promise<ParseProfileResponse> {
+    const raw = await wg.parseProfile(protocol, rawText);
+    return JSON.parse(raw) as ParseProfileResponse;
+  }
+
+  async createOpenVpnProfile(
+    name: string,
+    ovpnText: string,
+    creds?: OvpnCredentialsPayload
+  ): Promise<StoredProfileMeta> {
+    const parsed = await this.parseProtocolProfile('openvpn', ovpnText);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || 'OpenVPN 配置校验失败');
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error('请输入隧道名称');
+    }
+    const summary = parsed.summary as OvpnSummaryMeta;
+    const now = Date.now();
+    const id = `ovpn_${now.toString(36)}_${Math.floor(Math.random() * 100000).toString(36)}`;
+    const meta: StoredProfileMeta = {
+      id: id,
+      name: cleanName,
+      protocol: 'openvpn',
+      publicKey: '',
+      addresses: [],
+      dns: [],
+      allowedIps: [],
+      endpoint: summary.primaryHost ? `${summary.primaryHost}:${summary.primaryPort}` : '',
+      peerCount: summary.remotes.length,
+      hasPresharedKey: summary.hasTlsCrypt || summary.hasTlsAuth,
+      ovpnSummary: summary,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.vault.saveEncryptedConfig(id, ovpnText);
+    if (creds && (creds.username || creds.password || creds.privateKeyPassword)) {
+      await this.vault.saveEncryptedCredentials(id, JSON.stringify(creds));
+    }
+    const list = await this.list();
+    list.unshift(meta);
+    await this.saveMetadataList(list);
+    return meta;
+  }
+
+  async createEasyTierProfile(name: string, configJsonOrToml: string): Promise<StoredProfileMeta> {
+    const parsed = await this.parseProtocolProfile('easytier', configJsonOrToml);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || 'EasyTier 配置校验失败');
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error('请输入组网名称');
+    }
+    const summary = parsed.summary as EasyTierSummaryMeta;
+    const now = Date.now();
+    const id = `et_${now.toString(36)}_${Math.floor(Math.random() * 100000).toString(36)}`;
+    const addresses: string[] = (!summary.dhcp && summary.virtualIpv4)
+      ? [`${summary.virtualIpv4}/${summary.networkLength || 24}`]
+      : ['DHCP 自动分配'];
+    const meta: StoredProfileMeta = {
+      id: id,
+      name: cleanName,
+      protocol: 'easytier',
+      publicKey: '',
+      addresses: addresses,
+      dns: [],
+      mtu: summary.mtu,
+      allowedIps: summary.proxyCidrs.slice(),
+      endpoint: summary.peerUrls.length > 0 ? summary.peerUrls[0] : '',
+      peerCount: summary.peerCount,
+      hasPresharedKey: summary.hasSecret,
+      meshSummary: summary,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.vault.saveEncryptedConfig(id, configJsonOrToml);
+    const list = await this.list();
+    list.unshift(meta);
+    await this.saveMetadataList(list);
+    return meta;
+  }
+
+  async readOpenVpnCredentials(id: string): Promise<OvpnCredentialsPayload | null> {
+    const raw = await this.vault.loadDecryptedCredentials(id);
+    if (!raw) {
+      return null;
+    }
+    try {
+      return JSON.parse(raw) as OvpnCredentialsPayload;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async updateOpenVpnCredentials(id: string, creds: OvpnCredentialsPayload): Promise<void> {
+    await this.vault.saveEncryptedCredentials(id, JSON.stringify(creds));
   }
 
   async createProfile(name: string, confText: string): Promise<StoredProfileMeta> {
@@ -198,6 +310,7 @@ export class ProfileRepository {
     const meta: StoredProfileMeta = {
       id: id,
       name: cleanName,
+      protocol: 'wireguard',
       publicKey: parsed.summary.publicKey,
       addresses: parsed.summary.addresses,
       dns: parsed.summary.dns,
@@ -237,6 +350,7 @@ export class ProfileRepository {
     const updated: StoredProfileMeta = {
       id: id,
       name: cleanName,
+      protocol: 'wireguard',
       publicKey: parsed.summary.publicKey,
       addresses: parsed.summary.addresses,
       dns: parsed.summary.dns,

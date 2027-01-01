@@ -3,6 +3,7 @@ set -euo pipefail
 
 PROFILE="release"
 ARCH="all"
+ENGINE="all"
 SDK_ROOT=""
 
 while [[ $# -gt 0 ]]; do
@@ -15,13 +16,17 @@ while [[ $# -gt 0 ]]; do
       ARCH="${2:-}"
       shift 2
       ;;
+    --engine)
+      ENGINE="${2:-}"
+      shift 2
+      ;;
     --sdk-root)
       SDK_ROOT="${2:-}"
       shift 2
       ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--profile release|debug] [--arch all|aarch64|x86_64] [--sdk-root <path>]" >&2
+      echo "Usage: $0 [--profile release|debug] [--arch all|aarch64|x86_64] [--engine all|wg|ovpn|et] [--sdk-root <path>]" >&2
       exit 1
       ;;
   esac
@@ -33,6 +38,10 @@ if [[ "$PROFILE" != "release" && "$PROFILE" != "debug" ]]; then
 fi
 if [[ "$ARCH" != "all" && "$ARCH" != "aarch64" && "$ARCH" != "x86_64" ]]; then
   echo "Invalid --arch: $ARCH (expected all, aarch64, or x86_64)" >&2
+  exit 1
+fi
+if [[ "$ENGINE" != "all" && "$ENGINE" != "wg" && "$ENGINE" != "ovpn" && "$ENGINE" != "et" ]]; then
+  echo "Invalid --engine: $ENGINE (expected all, wg, ovpn, or et)" >&2
   exit 1
 fi
 
@@ -83,23 +92,42 @@ discover_sdk_root() {
 SDK_ROOT="$(discover_sdk_root || true)"
 if ! has_ndk "$SDK_ROOT"; then
   echo "Failed to locate OHOS Native SDK (expected native/llvm/bin/clang and native/sysroot)." >&2
-  echo "DEVECO_SDK_HOME=${DEVECO_SDK_HOME:-<unset>}" >&2
-  echo "OHOS_SDK_HOME=${OHOS_SDK_HOME:-<unset>}" >&2
-  echo "OHOS_BASE_SDK_HOME=${OHOS_BASE_SDK_HOME:-<unset>}" >&2
   exit 1
 fi
 
-LLVM_BIN="$SDK_ROOT/native/llvm/bin"
-SYSROOT="$SDK_ROOT/native/sysroot"
+NATIVE_ROOT="$SDK_ROOT/native"
+LLVM_BIN="$NATIVE_ROOT/llvm/bin"
+SYSROOT="$NATIVE_ROOT/sysroot"
 CLANG="$LLVM_BIN/clang"
 CLANGXX="$LLVM_BIN/clang++"
 LLVM_AR="$LLVM_BIN/llvm-ar"
 LLVM_RANLIB="$LLVM_BIN/llvm-ranlib"
+LLVM_STRIP="$LLVM_BIN/llvm-strip"
+LLVM_READOBJ="$LLVM_BIN/llvm-readobj"
 
 echo "Using OHOS SDK_ROOT=$SDK_ROOT"
 echo "Clang: $("$CLANG" --version | head -n 1)"
 
 export PATH="$LLVM_BIN:$PATH"
+export OHOS_SDK_NATIVE="$NATIVE_ROOT"
+if command -v ninja >/dev/null 2>&1; then
+  export CMAKE_GENERATOR="Ninja"
+fi
+
+copy_stripped_so() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$(dirname "$dst")"
+  if [[ -x "$LLVM_STRIP" ]]; then
+    "$LLVM_STRIP" -s -o "$dst" "$src"
+  else
+    cp -f "$src" "$dst"
+  fi
+  echo "Copied $(basename "$dst"): raw=$(stat -c%s "$src")B stripped=$(stat -c%s "$dst")B -> $(dirname "$dst")"
+  if [[ -x "$LLVM_READOBJ" ]]; then
+    "$LLVM_READOBJ" --needed-libs "$dst" || true
+  fi
+}
 
 build_target() {
   local rust_target="$1"
@@ -109,37 +137,46 @@ build_target() {
   local env_upper
   env_upper="$(echo "$env_suffix" | tr '[:lower:]' '[:upper:]')"
 
-  echo "=== Building wgcore ($PROFILE) for $rust_target -> $abi ==="
   local cflags="--target=${clang_target} --sysroot=${SYSROOT} -D__MUSL__ -fPIC"
-
   export "CC_${env_suffix}=${CLANG}"
   export "CXX_${env_suffix}=${CLANGXX}"
   export "AR_${env_suffix}=${LLVM_AR}"
   export "RANLIB_${env_suffix}=${LLVM_RANLIB}"
   export "CFLAGS_${env_suffix}=${cflags}"
   export "CXXFLAGS_${env_suffix}=${cflags}"
+  export "BINDGEN_EXTRA_CLANG_ARGS=--target=${clang_target} --sysroot=${SYSROOT}"
   export "CARGO_TARGET_${env_upper}_LINKER=${CLANG}"
   export "CARGO_TARGET_${env_upper}_RUSTFLAGS=-C link-arg=--target=${clang_target} -C link-arg=--sysroot=${SYSROOT}"
 
-  local cargo_args=(build --lib)
+  local profile_args=()
   if [[ "$PROFILE" == "release" ]]; then
-    cargo_args+=(--release)
+    profile_args+=(--release)
   fi
 
-  (cd "$RUST_DIR" && cargo "${cargo_args[@]}" --target "$rust_target")
-
-  local src_lib="$RUST_DIR/target/$rust_target/$PROFILE/libwgcore.a"
-  if [[ ! -f "$src_lib" ]]; then
-    echo "Expected static library not found: $src_lib" >&2
-    exit 1
+  if [[ "$ENGINE" == "all" || "$ENGINE" == "wg" ]]; then
+    echo "=== Building wgcore ($PROFILE) for $rust_target -> $abi ==="
+    (cd "$RUST_DIR" && cargo build -p wgcore --lib "${profile_args[@]}" --target "$rust_target")
+    local dst_dir="$PROJECT_ROOT/entry/src/main/cpp/prebuilt/$abi"
+    mkdir -p "$dst_dir"
+    cp -f "$RUST_DIR/target/$rust_target/$PROFILE/libwgcore.a" "$dst_dir/libwgcore.a"
+    echo "Copied libwgcore.a ($(stat -c%s "$dst_dir/libwgcore.a") bytes) -> $dst_dir"
   fi
 
-  local dst_dir="$PROJECT_ROOT/entry/src/main/cpp/prebuilt/$abi"
-  mkdir -p "$dst_dir"
-  cp -f "$src_lib" "$dst_dir/libwgcore.a"
-  local size_bytes
-  size_bytes="$(stat -c%s "$dst_dir/libwgcore.a")"
-  echo "Copied libwgcore.a (${size_bytes} bytes) -> $dst_dir"
+  if [[ "$ENGINE" == "all" || "$ENGINE" == "ovpn" ]]; then
+    echo "=== Building ovpn-engine ($PROFILE) for $rust_target -> $abi ==="
+    (cd "$RUST_DIR" && cargo build -p ovpn-engine --lib "${profile_args[@]}" --target "$rust_target")
+    copy_stripped_so \
+      "$RUST_DIR/target/$rust_target/$PROFILE/libovpn_engine.so" \
+      "$PROJECT_ROOT/entry/libs/$abi/libovpn_engine.so"
+  fi
+
+  if [[ "$ENGINE" == "all" || "$ENGINE" == "et" ]]; then
+    echo "=== Building et-engine ($PROFILE) for $rust_target -> $abi ==="
+    (cd "$RUST_DIR" && cargo build -p et-engine --lib "${profile_args[@]}" --target "$rust_target")
+    copy_stripped_so \
+      "$RUST_DIR/target/$rust_target/$PROFILE/libet_engine.so" \
+      "$PROJECT_ROOT/entry/libs/$abi/libet_engine.so"
+  fi
 }
 
 if [[ "$ARCH" == "all" || "$ARCH" == "aarch64" ]]; then

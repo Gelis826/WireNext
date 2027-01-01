@@ -1,3 +1,124 @@
+export type TunnelProtocol = 'wireguard' | 'openvpn' | 'easytier';
+
+export function normalizeProtocol(raw?: string): TunnelProtocol {
+  if (raw === 'openvpn' || raw === 'ovpn') {
+    return 'openvpn';
+  }
+  if (raw === 'easytier' || raw === 'et') {
+    return 'easytier';
+  }
+  return 'wireguard';
+}
+
+export function getProtocolBadgeLabel(raw?: string): string {
+  const p = normalizeProtocol(raw);
+  if (p === 'openvpn') {
+    return 'OVPN';
+  }
+  if (p === 'easytier') {
+    return 'ET';
+  }
+  return 'WG';
+}
+
+export interface OvpnRemoteMeta {
+  host: string;
+  port: number;
+  proto: string;
+}
+
+export interface OvpnSummaryMeta {
+  remotes: OvpnRemoteMeta[];
+  primaryHost: string;
+  primaryPort: number;
+  primaryProto: string;
+  hasCa: boolean;
+  hasCert: boolean;
+  hasKey: boolean;
+  hasTlsAuth: boolean;
+  hasTlsCrypt: boolean;
+  hasTlsCryptV2: boolean;
+  requiresAuth: boolean;
+  isTun: boolean;
+  cipher: string;
+  authDigest: string;
+  compression: string;
+  tlsMinWarning: string;
+}
+
+export interface OvpnCredentialsPayload {
+  username: string;
+  password: string;
+  privateKeyPassword?: string;
+}
+
+export interface EasyTierSummaryMeta {
+  networkName: string;
+  hasSecret: boolean;
+  dhcp: boolean;
+  virtualIpv4: string;
+  networkLength: number;
+  peerUrls: string[];
+  peerCount: number;
+  hostname: string;
+  proxyCidrs: string[];
+  routes: string[];
+  mtu: number;
+}
+
+export interface MeshPeerInfo {
+  peerId: number;
+  hostname: string;
+  virtualIp: string;
+  latencyMs: number;
+  connType: string;
+  tunnelProto: string;
+  rxBytes: number;
+  txBytes: number;
+  proxyCidrs: string[];
+  isPublicServer: boolean;
+}
+
+export interface PendingTunAddress {
+  address: string;
+  prefixLength: number;
+  ipv6: boolean;
+}
+
+export interface PendingTunRoute {
+  address: string;
+  prefixLength: number;
+  ipv6: boolean;
+  excluded: boolean;
+}
+
+export interface PendingTunSpec {
+  sessionName: string;
+  addresses: PendingTunAddress[];
+  routes: PendingTunRoute[];
+  dnsAddresses: string[];
+  searchDomains: string[];
+  mtu: number;
+  allowIpv4: boolean;
+  allowIpv6: boolean;
+}
+
+export interface ParseProfileResponse {
+  ok: boolean;
+  protocol?: TunnelProtocol;
+  summary?: ConfigSummary | OvpnSummaryMeta | EasyTierSummaryMeta;
+  rawAddresses?: string[];
+  error?: string;
+}
+
+export interface PrepareSessionResponse {
+  ok: boolean;
+  handle: number;
+  udpFds: number[];
+  mode?: 'static_tun' | 'dynamic_tun';
+  error: string;
+}
+
 export enum TunnelState {
   DISCONNECTED = 0,
   PREPARING = 1,
@@ -69,6 +190,7 @@ export interface ResolvedEndpoint {
 }
 
 export interface TunnelStatsPayload {
+  protocol?: number;
   state: number;
   stateName: string;
   errorCode: number;
@@ -87,12 +209,15 @@ export interface TunnelStatsPayload {
   peerCount: number;
   endpointResolved: string;
   rttMs: number;
+  virtualIp?: string;
+  meshPeers?: MeshPeerInfo[];
   activeTunnelId: string;
 }
 
 export interface StoredProfileMeta {
   id: string;
   name: string;
+  protocol?: TunnelProtocol;
   publicKey: string;
   addresses: string[];
   dns: string[];
@@ -102,6 +227,8 @@ export interface StoredProfileMeta {
   peerCount: number;
   hasPresharedKey: boolean;
   persistentKeepalive?: number;
+  ovpnSummary?: OvpnSummaryMeta;
+  meshSummary?: EasyTierSummaryMeta;
   createdAt: number;
   updatedAt: number;
 }
@@ -123,6 +250,7 @@ export interface ManualTunnelDraft {
 export class TunnelProfileVM {
   id: string = '';
   @Trace name: string = '';
+  @Trace protocol: TunnelProtocol = 'wireguard';
   @Trace publicKey: string = '';
   @Trace addresses: string[] = [];
   @Trace dns: string[] = [];
@@ -132,6 +260,8 @@ export class TunnelProfileVM {
   @Trace peerCount: number = 1;
   @Trace hasPresharedKey: boolean = false;
   @Trace persistentKeepalive: number = 0;
+  @Trace ovpnSummary?: OvpnSummaryMeta = undefined;
+  @Trace meshSummary?: EasyTierSummaryMeta = undefined;
   @Trace createdAt: number = 0;
   @Trace updatedAt: number = 0;
 
@@ -139,6 +269,7 @@ export class TunnelProfileVM {
     const vm = new TunnelProfileVM();
     vm.id = meta.id;
     vm.name = meta.name;
+    vm.protocol = normalizeProtocol(meta.protocol);
     vm.publicKey = meta.publicKey;
     vm.addresses = meta.addresses.slice();
     vm.dns = meta.dns.slice();
@@ -148,6 +279,8 @@ export class TunnelProfileVM {
     vm.peerCount = meta.peerCount;
     vm.hasPresharedKey = meta.hasPresharedKey;
     vm.persistentKeepalive = meta.persistentKeepalive ?? 0;
+    vm.ovpnSummary = meta.ovpnSummary;
+    vm.meshSummary = meta.meshSummary;
     vm.createdAt = meta.createdAt;
     vm.updatedAt = meta.updatedAt;
     return vm;
@@ -157,6 +290,7 @@ export class TunnelProfileVM {
     return {
       id: this.id,
       name: this.name,
+      protocol: this.protocol,
       publicKey: this.publicKey,
       addresses: this.addresses.slice(),
       dns: this.dns.slice(),
@@ -166,6 +300,8 @@ export class TunnelProfileVM {
       peerCount: this.peerCount,
       hasPresharedKey: this.hasPresharedKey,
       persistentKeepalive: this.persistentKeepalive > 0 ? this.persistentKeepalive : undefined,
+      ovpnSummary: this.ovpnSummary,
+      meshSummary: this.meshSummary,
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };
@@ -201,6 +337,8 @@ export class LiveTelemetryVM {
   @Trace txRateBps: number = 0;
   @Trace endpointResolved: string = '';
   @Trace rttMs: number = -1;
+  @Trace virtualIp: string = '';
+  @Trace meshPeers: MeshPeerInfo[] = [];
   @Trace trafficHistory: number[] = createEmptyTrafficHistory();
   @Trace trafficVersion: number = 0;
 
@@ -258,6 +396,8 @@ export class LiveTelemetryVM {
     this.uptimeSec = snap.uptimeSec;
     this.endpointResolved = snap.endpointResolved;
     this.rttMs = snap.rttMs;
+    this.virtualIp = snap.virtualIp ?? '';
+    this.meshPeers = snap.meshPeers ? snap.meshPeers.slice() : [];
   }
 
   resetToIdle(): void {
@@ -268,6 +408,8 @@ export class LiveTelemetryVM {
     this.txRateBps = 0;
     this.uptimeSec = 0;
     this.rttMs = -1;
+    this.virtualIp = '';
+    this.meshPeers = [];
     this.prevSampleMs = 0;
     if (this.hasTrafficSamples) {
       this.trafficHistory = createEmptyTrafficHistory();
