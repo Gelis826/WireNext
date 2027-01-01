@@ -343,7 +343,7 @@ export class NotificationKeepAlive {
   }
 
   private formatTitle(snapshot: NotificationStatusSnapshot): string {
-    const name = snapshot.tunnelName || 'WireGuard';
+    const name = snapshot.tunnelName || 'WireNext';
     const bucket = this.stateBucket(snapshot.state);
     if (bucket === 'connecting') {
       return `正在连接 ${name}`;
@@ -525,7 +525,7 @@ export class NotificationKeepAlive {
       // Do NOT force-clear lastPublishedStateKey here; avoid immediate double alert after startBackgroundRunning
       if (this.lastSnapshot) {
         const targetId = this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
-        this.lastPublishedStateKey = `${targetId}|${this.lastSnapshot.tunnelName || 'WireGuard'}|${this.stateBucket(this.lastSnapshot.state)}`;
+        this.lastPublishedStateKey = `${targetId}|${this.lastSnapshot.tunnelName || 'WireNext'}|${this.stateBucket(this.lastSnapshot.state)}`;
       }
     } catch (err) {
       this.emitStatus(false, '');
@@ -560,7 +560,7 @@ export class NotificationKeepAlive {
       ? FALLBACK_NOTIFICATION_ID
       : (this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID);
     const bucket = this.stateBucket(snapshot.state);
-    const stateKey = `${targetId}|${snapshot.tunnelName || 'WireGuard'}|${bucket}`;
+    const stateKey = `${targetId}|${snapshot.tunnelName || 'WireNext'}|${bucket}`;
     // Strictly one publish per semantic state transition (zero periodic vibration!)
     if (stateKey === this.lastPublishedStateKey) {
       return;

@@ -7,8 +7,8 @@
  */
 export const APP_NAME: string = 'WireNext';
 export const BUNDLE_NAME: string = 'dev.gelis.wglink';
-export const APP_VERSION_NAME: string = '1.0.1';
-export const APP_BUILD_LABEL: string = '20270101';
+export const APP_VERSION_NAME: string = '1.1.0';
+export const APP_BUILD_LABEL: string = '20270102';
 export const APP_VERSION_DISPLAY: string = `V ${APP_VERSION_NAME} (Build ${APP_BUILD_LABEL})`;
 export const APP_LICENSE_NAME: string = 'MIT License';
 
@@ -30,4 +30,4 @@ export const MIIT_BEIAN_URL: string = 'https://beian.miit.gov.cn';
 
 /** Privacy Policy & User Agreement versioning */
 export const PRIVACY_POLICY_VERSION: string = '1.0';
-export const LEGAL_EFFECTIVE_DATE: string = '2026-12-31';
+export const LEGAL_EFFECTIVE_DATE: string = '2027-01-02';

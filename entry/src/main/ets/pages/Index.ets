@@ -8,10 +8,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { appController, AppStore } from '../managers/AppController';
 import {
   ManualTunnelDraft,
+  OvpnCredentialsPayload,
+  OvpnSummaryMeta,
   TunnelProfileVM,
+  TunnelProtocol,
   TunnelState,
 } from '../models/TunnelModels';
 import { ImportSheetContent } from '../components/ImportSheet';
+import { OpenVpnImportSheet } from '../components/OpenVpnImportSheet';
+import { EasyTierEditorSheet } from '../components/EasyTierEditorSheet';
 import { HeroTunnelCard } from '../components/HeroTunnelCard';
 import { ProfileRowCard } from '../components/ProfileRowCard';
 import { TunnelEditorSheet } from '../components/TunnelEditorSheet';
@@ -57,11 +62,22 @@ struct Index {
   private store: AppStore = appController.store;
   @Local showImportSheet: boolean = false;
   @Local showEditorSheet: boolean = false;
+  @Local showOvpnSheet: boolean = false;
+  @Local showEasyTierSheet: boolean = false;
   @Local showDetailSheet: boolean = false;
   @Local showAboutSheet: boolean = false;
   @Local editingId: string = '';
   @Local editorDraft: ManualTunnelDraft = emptyDraft();
   @Local editorDirty: boolean = false;
+  @Local etDirty: boolean = false;
+  @Local ovpnPendingName: string = '';
+  @Local ovpnPendingText: string = '';
+  @Local ovpnPendingSummary: OvpnSummaryMeta | undefined = undefined;
+  @Local ovpnCredsOnly: boolean = false;
+  @Local ovpnEditProfileId: string = '';
+  @Local ovpnInitUser: string = '';
+  @Local ovpnInitPass: string = '';
+  @Local ovpnInitKeyPass: string = '';
   @Local detailProfileId: string = '';
   @Local qrRequestSeq: number = 0;
   @Local pendingSheetAction: string = '';
@@ -394,9 +410,19 @@ struct Index {
             this.toast(`已导入「${defaultName}」`);
             return;
           }
+          if (raw.includes('remote ') && (raw.includes('dev tun') || raw.includes('<ca>'))) {
+            await this.stageOpenVpnImport(`拖入 OpenVPN ${this.store.profiles.length + 1}`, raw);
+            return;
+          }
+          if (raw.includes('[network_identity]')) {
+            const defaultName = `拖入 Mesh ${this.store.profiles.length + 1}`;
+            await appController.importEasyTierProfile(defaultName, raw);
+            this.toast(`已导入「${defaultName}」`);
+            return;
+          }
         }
       }
-      this.toast('请拖入 .conf 配置或二维码图片');
+      this.toast('请拖入 .conf / .ovpn / .toml 配置或二维码图片');
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'drop import failed: %{public}s', JSON.stringify(err));
       this.toast('拖入导入失败');
@@ -490,9 +516,18 @@ struct Index {
         await fs.close(file);
       }
 
-      const fileName = decodeURIComponent(uri.split('/').pop() ?? 'WireGuard');
-      const tunnelName = fileName.replace(/\.(conf|txt)$/i, '').trim() || 'WireGuard';
+      const fileName = decodeURIComponent(uri.split('/').pop() ?? 'WireNext');
+      const tunnelName = fileName.replace(/\.(conf|ovpn|toml|txt)$/i, '').trim() || 'WireNext';
       hilog.info(DOMAIN, TAG, 'Importing profile name=%{public}s size=%{public}d', tunnelName, content.length);
+      if (lowerUri.endsWith('.ovpn') || (content.includes('remote ') && (content.includes('dev tun') || content.includes('<ca>')))) {
+        await this.stageOpenVpnImport(tunnelName, content);
+        return;
+      }
+      if (lowerUri.endsWith('.toml') || content.includes('[network_identity]')) {
+        await appController.importEasyTierProfile(tunnelName, content);
+        this.toast(`已导入「${tunnelName}」`);
+        return;
+      }
       await appController.importConfigText(tunnelName, content);
       this.toast(`已导入「${tunnelName}」`);
     } catch (err) {
@@ -503,17 +538,68 @@ struct Index {
     }
   }
 
-  private async handlePickConfFile(): Promise<void> {
+  private async stageOpenVpnImport(name: string, ovpnText: string): Promise<void> {
+    const parsed = await appController.parseProtocolProfile('openvpn', ovpnText);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || 'OpenVPN 配置解析失败');
+    }
+    this.ovpnPendingName = name;
+    this.ovpnPendingText = ovpnText;
+    this.ovpnPendingSummary = parsed.summary as OvpnSummaryMeta;
+    this.ovpnCredsOnly = false;
+    this.ovpnEditProfileId = '';
+    this.ovpnInitUser = '';
+    this.ovpnInitPass = '';
+    this.ovpnInitKeyPass = '';
+    if (this.showImportSheet) {
+      this.pendingSheetAction = 'openOvpn';
+      this.showImportSheet = false;
+    } else {
+      this.showOvpnSheet = true;
+    }
+  }
+
+  private async openEditOvpnCredentials(id: string): Promise<void> {
+    const prof = appController.getProfileById(id);
+    if (!prof) {
+      return;
+    }
+    const existing = await appController.readOpenVpnCredentials(id);
+    this.ovpnPendingName = prof.name;
+    this.ovpnPendingText = '';
+    this.ovpnPendingSummary = prof.ovpnSummary;
+    this.ovpnCredsOnly = true;
+    this.ovpnEditProfileId = id;
+    this.ovpnInitUser = existing?.username ?? '';
+    this.ovpnInitPass = existing?.password ?? '';
+    this.ovpnInitKeyPass = existing?.privateKeyPassword ?? '';
+    if (this.store.isWideSplit && !this.showDetailSheet) {
+      this.showOvpnSheet = true;
+    } else {
+      this.pendingSheetAction = 'openOvpn';
+      this.showDetailSheet = false;
+    }
+  }
+
+  private openNewEasyTierSheet(): void {
+    this.etDirty = false;
+    this.pendingSheetAction = 'openEasyTier';
+    this.showImportSheet = false;
+  }
+
+  private async handlePickConfFile(protocol: TunnelProtocol = 'wireguard'): Promise<void> {
     this.showImportSheet = false;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
+      const filter = protocol === 'openvpn'
+        ? ['OpenVPN 配置|.ovpn,.txt', '所有文件 (*.*)|.*']
+        : (protocol === 'easytier'
+          ? ['EasyTier 配置|.toml,.txt', '所有文件 (*.*)|.*']
+          : ['隧道配置与二维码|.conf,.ovpn,.toml,.txt,.png,.jpg,.jpeg,.webp,.bmp', '所有文件 (*.*)|.*']);
       const uris = await docPicker.select({
         maxSelectNumber: 1,
-        fileSuffixFilters: [
-          'WireGuard 与二维码|.conf,.txt,.png,.jpg,.jpeg,.webp,.bmp',
-          '所有文件 (*.*)|.*',
-        ],
+        fileSuffixFilters: filter,
       });
       if (!uris || uris.length === 0) {
         return;
@@ -526,12 +612,22 @@ struct Index {
     }
   }
 
-  private async handlePasteConfig(): Promise<void> {
+  private async handlePasteConfig(protocol: TunnelProtocol = 'wireguard'): Promise<void> {
     this.showImportSheet = false;
     try {
       const text = await readClipboardConfText();
       if (!text) {
         this.toast('剪贴板为空');
+        return;
+      }
+      if (protocol === 'openvpn') {
+        await this.stageOpenVpnImport(`OpenVPN ${this.store.profiles.length + 1}`, text);
+        return;
+      }
+      if (protocol === 'easytier') {
+        const defaultName = `EasyTier ${this.store.profiles.length + 1}`;
+        await appController.importEasyTierProfile(defaultName, text);
+        this.toast(`已导入「${defaultName}」`);
         return;
       }
       if (!text.includes('[Interface]') || !text.includes('[Peer]')) {
@@ -676,9 +772,10 @@ struct Index {
     if (!prof) {
       return;
     }
+    const ext = prof.protocol === 'openvpn' ? '.ovpn' : (prof.protocol === 'easytier' ? '.toml' : '.conf');
     this.getUIContext().showAlertDialog({
       title: '导出配置文件',
-      message: '导出的 .conf 文件包含明文私钥与预共享密钥，请妥善保管并避免在不安全渠道传输。',
+      message: `导出的 ${ext} 文件可能包含敏感密钥或凭据，请妥善保管并避免在不安全渠道传输。`,
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: { value: '取消', action: () => {} },
@@ -686,20 +783,20 @@ struct Index {
         value: '继续导出',
         fontColor: $r('app.color.brand'),
         action: () => {
-          this.performExport(id, prof.name);
+          this.performExport(id, prof.name, ext);
         },
       },
     });
   }
 
-  private async performExport(id: string, name: string): Promise<void> {
+  private async performExport(id: string, name: string, ext: string = '.conf'): Promise<void> {
     try {
       const confText = await appController.exportConfigText(id);
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const safeName = name.replace(/[^\w\u4e00-\u9fa5\-]/g, '_') || 'wirenext';
       const uris = await docPicker.save({
-        newFileNames: [`${safeName}.conf`],
+        newFileNames: [`${safeName}${ext}`],
       });
       if (!uris || uris.length === 0) {
         return;
@@ -752,6 +849,10 @@ struct Index {
     this.pendingSheetAction = '';
     if (next === 'openEditor') {
       this.showEditorSheet = true;
+    } else if (next === 'openOvpn') {
+      this.showOvpnSheet = true;
+    } else if (next === 'openEasyTier') {
+      this.showEasyTierSheet = true;
     }
   }
 
@@ -768,11 +869,55 @@ struct Index {
   private importSheetBuilder() {
     ImportSheetContent({
       is2in1: this.store.is2in1,
-      onPickFile: () => { this.handlePickConfFile(); },
+      onPickFile: (protocol: TunnelProtocol) => { this.handlePickConfFile(protocol); },
       onPickQrImage: () => { this.handlePickQrImage(); },
       onScanQr: () => { this.handleScanQr(); },
-      onPasteConfig: () => { this.handlePasteConfig(); },
+      onPasteConfig: (protocol: TunnelProtocol) => { this.handlePasteConfig(protocol); },
       onCreateManual: () => { this.openNewEditor(); },
+      onCreateEasyTier: () => { this.openNewEasyTierSheet(); },
+    })
+  }
+
+  @Builder
+  private ovpnSheetBuilder() {
+    OpenVpnImportSheet({
+      initialName: this.ovpnPendingName,
+      ovpnText: this.ovpnPendingText,
+      summary: this.ovpnPendingSummary,
+      credentialsOnly: this.ovpnCredsOnly,
+      initialUsername: this.ovpnInitUser,
+      initialPassword: this.ovpnInitPass,
+      initialKeyPassword: this.ovpnInitKeyPass,
+      onCancel: () => { this.showOvpnSheet = false; },
+      onSaveImport: async (name: string, ovpnText: string, creds: OvpnCredentialsPayload): Promise<void> => {
+        await appController.importOpenVpnProfile(name, ovpnText, creds);
+        this.showOvpnSheet = false;
+        this.toast(`已导入「${name}」`);
+      },
+      onSaveCredentials: async (creds: OvpnCredentialsPayload): Promise<void> => {
+        if (this.ovpnEditProfileId) {
+          await appController.updateOpenVpnCredentials(this.ovpnEditProfileId, creds);
+        }
+        this.showOvpnSheet = false;
+        this.toast('已更新认证凭据');
+      },
+    })
+  }
+
+  @Builder
+  private easyTierSheetBuilder() {
+    EasyTierEditorSheet({
+      onDirtyChange: (dirty: boolean) => { this.etDirty = dirty; },
+      onCancel: () => {
+        this.etDirty = false;
+        this.showEasyTierSheet = false;
+      },
+      onSave: async (name: string, configJson: string): Promise<void> => {
+        await appController.importEasyTierProfile(name, configJson);
+        this.etDirty = false;
+        this.showEasyTierSheet = false;
+        this.toast(`已创建「${name}」`);
+      },
     })
   }
 
@@ -846,6 +991,7 @@ struct Index {
         },
         onShare: (id: string) => { this.confirmShare(id); },
         onEdit: (id: string) => { this.openEditFromDetail(id); },
+        onEditOvpnCreds: (id: string) => { this.openEditOvpnCredentials(id); },
         onExport: (id: string) => { this.confirmExport(id); },
         onDelete: (id: string) => { this.confirmDelete(id); },
       })
@@ -872,7 +1018,7 @@ struct Index {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
 
-      Text('导入 .conf、二维码或粘贴配置即可连接')
+      Text('支持 WireGuard、OpenVPN 与 EasyTier 异地组网')
         .fontSize(14)
         .fontColor($r('app.color.text_secondary'))
 
@@ -1227,6 +1373,7 @@ struct Index {
                   },
                   onShare: (id: string) => { this.confirmShare(id); },
                   onEdit: (id: string) => { this.openEditFromDetail(id); },
+                  onEditOvpnCreds: (id: string) => { this.openEditOvpnCredentials(id); },
                   onExport: (id: string) => { this.confirmExport(id); },
                   onDelete: (id: string) => { this.confirmDelete(id); },
                 })
@@ -1290,6 +1437,99 @@ struct Index {
           },
         })
       }
+
+      // Dedicated zero-size anchors: ArkUI permits only one bindSheet per node.
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showOvpnSheet, this.ovpnSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: !this.isWideSheet,
+          scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: this.ovpnCredsOnly ? '修改认证凭据' : '导入 OpenVPN 配置' },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          onWillDismiss: (action: DismissSheetAction) => {
+            action.dismiss();
+          },
+        })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showEasyTierSheet, this.easyTierSheetBuilder(), {
+          detents: [SheetSize.LARGE],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: !this.isWideSheet,
+          scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: '创建 EasyTier 组网' },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          onWillDismiss: (action: DismissSheetAction) => {
+            if (this.etDirty && action.reason !== DismissReason.CLOSE_BUTTON) {
+              this.getUIContext().showAlertDialog({
+                title: '放弃未保存内容？',
+                message: '返回将丢失当前填写的组网参数。',
+                autoCancel: true,
+                alignment: DialogAlignment.Center,
+                primaryButton: { value: '继续编辑', action: () => {} },
+                secondaryButton: {
+                  value: '放弃',
+                  fontColor: $r('app.color.status_failed'),
+                  action: () => {
+                    this.etDirty = false;
+                    action.dismiss();
+                  },
+                },
+              });
+            } else {
+              this.etDirty = false;
+              action.dismiss();
+            }
+          },
+        })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showEditorSheet, this.editorSheetBuilder(), {
+          detents: [SheetSize.LARGE],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: !this.isWideSheet,
+          scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: this.editingId ? '编辑隧道' : '新建隧道' },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          onWillDismiss: (action: DismissSheetAction) => {
+            if (this.editorDirty && action.reason !== DismissReason.CLOSE_BUTTON) {
+              this.getUIContext().showAlertDialog({
+                title: '放弃未保存修改？',
+                message: '返回将丢失当前填写的隧道参数。',
+                autoCancel: true,
+                alignment: DialogAlignment.Center,
+                primaryButton: { value: '继续编辑', action: () => {} },
+                secondaryButton: {
+                  value: '放弃',
+                  fontColor: $r('app.color.status_failed'),
+                  action: () => {
+                    this.editorDirty = false;
+                    action.dismiss();
+                  },
+                },
+              });
+            } else {
+              this.editorDirty = false;
+              action.dismiss();
+            }
+          },
+        })
     }
     .width('100%')
     .height('100%')
@@ -1302,38 +1542,6 @@ struct Index {
     })
     .onKeyEvent((event: KeyEvent) => {
       this.handleGlobalKeyEvent(event);
-    })
-    .bindSheet($$this.showEditorSheet, this.editorSheetBuilder(), {
-      detents: [SheetSize.LARGE],
-      preferType: this.sheetPreferType,
-      showClose: true,
-      dragBar: !this.isWideSheet,
-      scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
-      backgroundColor: $r('app.color.surface_sheet'),
-      title: { title: this.editingId ? '编辑隧道' : '新建隧道' },
-      keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
-      onWillDismiss: (action: DismissSheetAction) => {
-        if (this.editorDirty && action.reason !== DismissReason.CLOSE_BUTTON) {
-          this.getUIContext().showAlertDialog({
-            title: '放弃未保存修改？',
-            message: '返回将丢失当前填写的隧道参数。',
-            autoCancel: true,
-            alignment: DialogAlignment.Center,
-            primaryButton: { value: '继续编辑', action: () => {} },
-            secondaryButton: {
-              value: '放弃',
-              fontColor: $r('app.color.status_failed'),
-              action: () => {
-                this.editorDirty = false;
-                action.dismiss();
-              },
-            },
-          });
-        } else {
-          this.editorDirty = false;
-          action.dismiss();
-        }
-      },
     })
     }
   }

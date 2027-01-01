@@ -132,7 +132,7 @@ export async function shareConfViaSystemShare(
       utd: utd.UniformDataType.FILE_URI,
       uri: uri,
       title: `${safeName}.conf`,
-      description: 'WireGuard 配置文件',
+      description: '隧道配置文件',
     });
     controller = new systemShare.ShareController(sharedData);
     controller.on('dismiss', onDismiss);
@@ -186,7 +186,7 @@ export function registerKnockShare(
             utd: utd.UniformDataType.FILE_URI,
             uri: `file://${tempPath}`,
             title: `${safeName}.conf`,
-            description: 'WireGuard 配置文件',
+            description: '隧道配置文件',
           });
           target.share(sharedData);
         } catch (shareErr) {

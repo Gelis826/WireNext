@@ -1,4 +1,5 @@
 import {
+  getProtocolBadgeLabel,
   getStateLabel,
   isBusyState,
   TunnelProfileVM,
@@ -60,7 +61,42 @@ export struct ProfileRowCard {
   }
 
   @Computed
+  get protoBadgeFg(): Resource {
+    if (this.profile.protocol === 'openvpn') {
+      return $r('app.color.proto_ovpn_fg');
+    }
+    if (this.profile.protocol === 'easytier') {
+      return $r('app.color.proto_et_fg');
+    }
+    return $r('app.color.proto_wg_fg');
+  }
+
+  @Computed
+  get protoBadgeBg(): Resource {
+    if (this.profile.protocol === 'openvpn') {
+      return $r('app.color.proto_ovpn_bg');
+    }
+    if (this.profile.protocol === 'easytier') {
+      return $r('app.color.proto_et_bg');
+    }
+    return $r('app.color.proto_wg_bg');
+  }
+
+  @Computed
   get subtitleText(): string {
+    if (this.profile.protocol === 'openvpn') {
+      const ov = this.profile.ovpnSummary;
+      const proto = ov?.primaryProto ? ov.primaryProto.toUpperCase() : 'UDP';
+      const ep = this.profile.endpoint || '—';
+      const auth = ov?.requiresAuth ? ' · 账密' : '';
+      return `${ep} · ${proto}${auth}`;
+    }
+    if (this.profile.protocol === 'easytier') {
+      const ms = this.profile.meshSummary;
+      const net = ms?.networkName || 'Mesh';
+      const ip = (!ms || ms.dhcp) ? 'DHCP' : `${ms.virtualIpv4}/${ms.networkLength || 24}`;
+      return `${net} · ${ip}`;
+    }
     const ip = this.profile.addresses.length > 0 ? this.profile.addresses.join(', ') : '—';
     const routes = this.profile.allowedIps.length > 0 ? this.profile.allowedIps.join(', ') : '—';
     const psk = this.profile.hasPresharedKey ? ' · PSK' : '';
@@ -74,11 +110,13 @@ export struct ProfileRowCard {
         .onClick(() => { this.onToggle(this.profile.id); })
       MenuItem({ content: '查看详情' })
         .onClick(() => { this.onOpenDetail(this.profile.id); })
-      MenuItem({ content: '查看二维码' })
-        .onClick(() => { this.onShowQr(this.profile.id); })
-      MenuItem({ content: '编辑配置' })
-        .onClick(() => { this.onEdit(this.profile.id); })
-      MenuItem({ content: '导出 .conf' })
+      if (this.profile.protocol === 'wireguard') {
+        MenuItem({ content: '查看二维码' })
+          .onClick(() => { this.onShowQr(this.profile.id); })
+        MenuItem({ content: '编辑配置' })
+          .onClick(() => { this.onEdit(this.profile.id); })
+      }
+      MenuItem({ content: this.profile.protocol === 'openvpn' ? '导出 .ovpn' : (this.profile.protocol === 'easytier' ? '导出配置' : '导出 .conf') })
         .onClick(() => { this.onExport(this.profile.id); })
       MenuItem({ content: '删除' })
         .contentFontColor($r('app.color.status_failed'))
@@ -125,12 +163,25 @@ export struct ProfileRowCard {
           .height(18)
 
           Column({ space: 2 }) {
-            Text(this.profile.name)
-              .fontSize(15)
-              .fontWeight(this.isSelected || this.isPreviewed ? 600 : FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: 6 }) {
+              Text(this.profile.name)
+                .fontSize(15)
+                .fontWeight(this.isSelected || this.isPreviewed ? 600 : FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Text(getProtocolBadgeLabel(this.profile.protocol))
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.protoBadgeFg)
+                .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                .borderRadius(4)
+                .backgroundColor(this.protoBadgeBg)
+                .flexShrink(0)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
             Text(this.subtitleText)
               .fontSize(12)
               .fontColor($r('app.color.text_secondary'))

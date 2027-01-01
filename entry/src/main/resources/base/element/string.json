@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "WireNext WireGuard VPN Client"
+      "value": "WireNext 原生 VPN 客户端（WireGuard / OpenVPN / EasyTier）"
     },
     {
       "name": "entry_ability_desc",
@@ -10,7 +10,7 @@
     },
     {
       "name": "vpn_ext_desc",
-      "value": "WireNext WireGuard Tunnel Service"
+      "value": "WireNext L3 Tunnel Service (WireGuard / OpenVPN / EasyTier)"
     },
     {
       "name": "form_ext_desc",

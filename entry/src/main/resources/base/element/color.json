@@ -34,6 +34,12 @@
     { "name": "widget_pill_idle_bg", "value": "#F3E6E6" },
     { "name": "widget_btn_idle_bg", "value": "#9E181B" },
     { "name": "widget_btn_idle_fg", "value": "#FFFFFF" },
-    { "name": "widget_glow_idle", "value": "#149E181B" }
+    { "name": "widget_glow_idle", "value": "#149E181B" },
+    { "name": "proto_wg_fg", "value": "#8F161A" },
+    { "name": "proto_wg_bg", "value": "#F3E8E8" },
+    { "name": "proto_ovpn_fg", "value": "#2F5B87" },
+    { "name": "proto_ovpn_bg", "value": "#E8F0F7" },
+    { "name": "proto_et_fg", "value": "#1E6B5C" },
+    { "name": "proto_et_bg", "value": "#E6F3F0" }
   ]
 }

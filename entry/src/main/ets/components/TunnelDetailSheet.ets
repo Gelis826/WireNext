@@ -4,11 +4,13 @@ import {
   formatDuration,
   formatHandshakeAgo,
   formatRate,
+  getProtocolBadgeLabel,
   getStateColor,
   getStateLabel,
   getStateSoftColor,
   isBusyState,
   LiveTelemetryVM,
+  MeshPeerInfo,
   shortKey,
   TunnelProfileVM,
   TunnelState,
@@ -76,6 +78,84 @@ struct DetailInfoRow {
 }
 
 @ComponentV2
+struct MeshPeerRow {
+  @Param peer: MeshPeerInfo = {
+    peerId: 0,
+    hostname: '',
+    virtualIp: '',
+    latencyMs: -1,
+    connType: 'relay',
+    tunnelProto: '',
+    rxBytes: 0,
+    txBytes: 0,
+    proxyCidrs: [],
+    isPublicServer: false,
+  };
+  @Param isLast: boolean = false;
+
+  @Computed
+  get isP2p(): boolean {
+    return this.peer.connType === 'p2p';
+  }
+
+  @Computed
+  get latencyLabel(): string {
+    return this.peer.latencyMs >= 0 ? `${Math.round(this.peer.latencyMs)} ms` : '—';
+  }
+
+  build() {
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Text(this.peer.hostname || `节点 ${this.peer.peerId}`)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text(this.isP2p ? 'P2P' : '中继')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.isP2p ? $r('app.color.status_connected') : $r('app.color.status_pending'))
+              .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+              .borderRadius(4)
+              .backgroundColor(this.isP2p ? $r('app.color.status_connected_soft') : $r('app.color.status_pending_soft'))
+              .flexShrink(0)
+          }
+          .width('100%')
+
+          Text(`${this.peer.virtualIp || '无虚拟 IP'}  ·  ↓ ${formatBytes(this.peer.rxBytes)}  ↑ ${formatBytes(this.peer.txBytes)}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .fontFeature("'tnum' 1")
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(this.latencyLabel)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.peer.latencyMs >= 0 ? $r('app.color.text_primary') : $r('app.color.text_tertiary'))
+          .fontFeature("'tnum' 1")
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+
+      if (!this.isLast) {
+        Divider()
+          .color($r('app.color.divider'))
+          .strokeWidth(0.5)
+          .margin({ left: 16, right: 16 })
+      }
+    }
+  }
+}
+
+@ComponentV2
 export struct TunnelDetailSheet {
   @Param profile: TunnelProfileVM = new TunnelProfileVM();
   @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
@@ -91,6 +171,7 @@ export struct TunnelDetailSheet {
   @Event onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => void = () => {};
   @Event onShare: (id: string) => void = () => {};
   @Event onEdit: (id: string) => void = () => {};
+  @Event onEditOvpnCreds: (id: string) => void = () => {};
   @Event onExport: (id: string) => void = () => {};
   @Event onDelete: (id: string) => void = () => {};
 
@@ -244,6 +325,10 @@ export struct TunnelDetailSheet {
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(getStateColor(this.effectiveState))
+                Text(`· ${getProtocolBadgeLabel(this.profile.protocol)}`)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_secondary'))
               }
               .padding({ left: 10, right: 10, top: 4, bottom: 4 })
               .borderRadius(999)
@@ -346,79 +431,194 @@ export struct TunnelDetailSheet {
         .borderRadius(20)
         .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
 
-        // Safe config summary card (no secrets) — @ComponentV2 rows avoid @Builder primitive capture
-        Column() {
-          DetailInfoRow({ label: '虚拟 IP', value: this.profile.addresses.join(', ') })
-          DetailInfoRow({ label: '允许网段', value: this.profile.allowedIps.join(', ') })
-          DetailInfoRow({ label: 'DNS', value: this.profile.dns.length > 0 ? this.profile.dns.join(', ') : '未设置' })
-          DetailInfoRow({ label: 'MTU', value: this.profile.mtu > 0 ? `${this.profile.mtu}` : '系统默认' })
-          DetailInfoRow({ label: '预共享密钥', value: this.profile.hasPresharedKey ? '已启用' : '未启用' })
-          DetailInfoRow({ label: '保活间隔', value: this.profile.persistentKeepalive > 0 ? `${this.profile.persistentKeepalive} 秒` : '已关闭' })
-          if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.endpointResolved) {
-            DetailInfoRow({ label: '当前对端', value: this.telemetry.endpointResolved })
+        // Layered configuration card by protocol: Tunnel (WG/OpenVPN) vs Mesh (EasyTier)
+        if (this.profile.protocol === 'openvpn') {
+          if (this.profile.ovpnSummary?.tlsMinWarning) {
+            Text(this.profile.ovpnSummary.tlsMinWarning)
+              .fontSize(12.5)
+              .fontColor($r('app.color.status_pending'))
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+              .borderRadius(14)
+              .backgroundColor($r('app.color.status_pending_soft'))
           }
-          if (this.telemetry.activeTunnelId === this.profile.id) {
-            DetailInfoRow({ label: '数据包', value: `↓ ${this.telemetry.rxPackets}  ↑ ${this.telemetry.txPackets}` })
+          Column() {
+            DetailInfoRow({ label: '远程地址', value: this.profile.endpoint || '—' })
+            DetailInfoRow({ label: '传输协议', value: (this.profile.ovpnSummary?.primaryProto ?? 'udp').toUpperCase() })
+            if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.virtualIp) {
+              DetailInfoRow({ label: '虚拟 IP', value: this.telemetry.virtualIp })
+            }
+            DetailInfoRow({
+              label: '认证方式',
+              value: this.profile.ovpnSummary?.requiresAuth ? '账号密码（HUKS 加密）' : '证书自动认证',
+            })
+            DetailInfoRow({
+              label: '加密套件',
+              value: this.profile.ovpnSummary?.cipher || '服务端协商',
+            })
+            DetailInfoRow({
+              label: 'CA / 证书',
+              value: this.profile.ovpnSummary?.hasCa ? (this.profile.ovpnSummary?.hasCert ? '已内嵌 CA 与客户端证书' : '已内嵌 CA') : '未检测到内嵌 CA',
+            })
+            DetailInfoRow({
+              label: '控制通道',
+              value: this.profile.ovpnSummary?.hasTlsCrypt ? 'tls-crypt' : (this.profile.ovpnSummary?.hasTlsAuth ? 'tls-auth' : '标准 TLS'),
+              isLast: true,
+            })
           }
-          DetailInfoRow({ label: '本地公钥', value: shortKey(this.profile.publicKey), isLast: true })
-        }
-        .width('100%')
-        .borderRadius(20)
-        .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+        } else if (this.profile.protocol === 'easytier') {
+          Column() {
+            DetailInfoRow({ label: '网络名称', value: this.profile.meshSummary?.networkName || '—' })
+            DetailInfoRow({
+              label: '本机虚拟 IP',
+              value: (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.virtualIp)
+                ? this.telemetry.virtualIp
+                : (this.profile.meshSummary?.dhcp ? 'DHCP 自动分配' : this.profile.addresses.join(', ')),
+            })
+            DetailInfoRow({ label: '引导节点', value: this.profile.meshSummary?.peerUrls.join(', ') || '自动发现' })
+            DetailInfoRow({ label: '网络密钥', value: this.profile.meshSummary?.hasSecret ? '已设置（HUKS 加密）' : '未设置' })
+            DetailInfoRow({
+              label: '共享子网',
+              value: (this.profile.meshSummary?.proxyCidrs.length ?? 0) > 0
+                ? this.profile.meshSummary!.proxyCidrs.join(', ')
+                : '未配置',
+            })
+            DetailInfoRow({ label: 'MTU', value: this.profile.mtu > 0 ? `${this.profile.mtu}` : '1380', isLast: true })
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
 
-        // Share & QR + management actions (compact capsule bar on wide screens, stretched row on compact)
+          // EasyTier Peer list section
+          Column({ space: 0 }) {
+            Row() {
+              Text('Mesh 节点')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+              Text(`${this.telemetry.activeTunnelId === this.profile.id ? this.telemetry.meshPeers.length : 0}`)
+                .fontSize(12.5)
+                .fontColor($r('app.color.text_secondary'))
+                .fontFeature("'tnum' 1")
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 12, bottom: 8 })
+
+            if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.meshPeers.length > 0) {
+              Repeat<MeshPeerInfo>(this.telemetry.meshPeers)
+                .each((ri: RepeatItem<MeshPeerInfo>) => {
+                  MeshPeerRow({
+                    peer: ri.item,
+                    isLast: ri.index === this.telemetry.meshPeers.length - 1,
+                  })
+                })
+                .key((p: MeshPeerInfo) => `${p.peerId}`)
+            } else {
+              Text(this.isLive ? '暂未发现其他在线节点' : '连接后显示组网节点、延迟与 P2P/中继状态')
+                .fontSize(13)
+                .fontColor($r('app.color.text_tertiary'))
+                .width('100%')
+                .padding({ left: 16, right: 16, top: 8, bottom: 16 })
+            }
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+          .clip(true)
+        } else {
+          // Safe WireGuard config summary card (no secrets)
+          Column() {
+            DetailInfoRow({ label: '虚拟 IP', value: this.profile.addresses.join(', ') })
+            DetailInfoRow({ label: '允许网段', value: this.profile.allowedIps.join(', ') })
+            DetailInfoRow({ label: 'DNS', value: this.profile.dns.length > 0 ? this.profile.dns.join(', ') : '未设置' })
+            DetailInfoRow({ label: 'MTU', value: this.profile.mtu > 0 ? `${this.profile.mtu}` : '系统默认' })
+            DetailInfoRow({ label: '预共享密钥', value: this.profile.hasPresharedKey ? '已启用' : '未启用' })
+            DetailInfoRow({ label: '保活间隔', value: this.profile.persistentKeepalive > 0 ? `${this.profile.persistentKeepalive} 秒` : '已关闭' })
+            if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.endpointResolved) {
+              DetailInfoRow({ label: '当前对端', value: this.telemetry.endpointResolved })
+            }
+            if (this.telemetry.activeTunnelId === this.profile.id) {
+              DetailInfoRow({ label: '数据包', value: `↓ ${this.telemetry.rxPackets}  ↑ ${this.telemetry.txPackets}` })
+            }
+            DetailInfoRow({ label: '本地公钥', value: shortKey(this.profile.publicKey), isLast: true })
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+        }
+
+        // Management actions (QR & share for WG; Edit credentials for OpenVPN; Export/Delete for all)
         if (this.useCompactButtons) {
           Row({ space: 10 }) {
-            Button() {
-              Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.qrcode'))
-                  .fontSize(16)
-                  .fontColor([$r('app.color.brand')])
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                Text('查看二维码')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.brand'))
+            if (this.profile.protocol === 'wireguard') {
+              Button() {
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.qrcode'))
+                    .fontSize(16)
+                    .fontColor([$r('app.color.brand')])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  Text('查看二维码')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.brand'))
+                }
               }
-            }
-            .height(42)
-            .padding({ left: 18, right: 18 })
-            .borderRadius(21)
-            .backgroundColor($r('app.color.brand_soft'))
-            .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.confirmOpenQr())
+              .height(42)
+              .padding({ left: 18, right: 18 })
+              .borderRadius(21)
+              .backgroundColor($r('app.color.brand_soft'))
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.confirmOpenQr())
 
-            Button() {
-              Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.share'))
-                  .fontSize(16)
-                  .fontColor([$r('app.color.text_primary')])
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                Text('分享配置')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
+              Button() {
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.share'))
+                    .fontSize(16)
+                    .fontColor([$r('app.color.text_primary')])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  Text('分享配置')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                }
               }
+              .height(42)
+              .padding({ left: 18, right: 18 })
+              .borderRadius(21)
+              .backgroundColor($r('app.color.surface_card'))
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onShare(this.profile.id))
             }
-            .height(42)
-            .padding({ left: 18, right: 18 })
-            .borderRadius(21)
-            .backgroundColor($r('app.color.surface_card'))
-            .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.onShare(this.profile.id))
 
             Blank()
 
-            Button('编辑')
-              .height(42)
-              .padding({ left: 18, right: 18 })
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-              .backgroundColor($r('app.color.surface_card'))
-              .borderRadius(21)
-              .hoverEffect(HoverEffect.Highlight)
-              .onClick(() => this.onEdit(this.profile.id))
+            if (this.profile.protocol === 'openvpn') {
+              Button('修改凭据')
+                .height(42)
+                .padding({ left: 18, right: 18 })
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.brand'))
+                .backgroundColor($r('app.color.brand_soft'))
+                .borderRadius(21)
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => this.onEditOvpnCreds(this.profile.id))
+            } else if (this.profile.protocol === 'wireguard') {
+              Button('编辑')
+                .height(42)
+                .padding({ left: 18, right: 18 })
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .backgroundColor($r('app.color.surface_card'))
+                .borderRadius(21)
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => this.onEdit(this.profile.id))
+            }
 
             Button('导出')
               .height(42)
@@ -445,58 +645,73 @@ export struct TunnelDetailSheet {
           .width('100%')
           .padding({ top: 4, bottom: 28 })
         } else {
-          Row({ space: 10 }) {
-            Button() {
-              Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.qrcode'))
-                  .fontSize(16)
-                  .fontColor([$r('app.color.brand')])
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                Text('查看二维码')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.brand'))
+          if (this.profile.protocol === 'wireguard') {
+            Row({ space: 10 }) {
+              Button() {
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.qrcode'))
+                    .fontSize(16)
+                    .fontColor([$r('app.color.brand')])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  Text('查看二维码')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.brand'))
+                }
               }
-            }
-            .layoutWeight(1)
-            .height(44)
-            .borderRadius(22)
-            .backgroundColor($r('app.color.brand_soft'))
-            .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.confirmOpenQr())
-
-            Button() {
-              Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.share'))
-                  .fontSize(16)
-                  .fontColor([$r('app.color.text_primary')])
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                Text('分享配置')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-              }
-            }
-            .layoutWeight(1)
-            .height(44)
-            .borderRadius(22)
-            .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
-            .hoverEffect(HoverEffect.Highlight)
-            .onClick(() => this.onShare(this.profile.id))
-          }
-          .width('100%')
-
-          Row({ space: 10 }) {
-            Button('编辑')
               .layoutWeight(1)
               .height(44)
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-              .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
               .borderRadius(22)
+              .backgroundColor($r('app.color.brand_soft'))
               .hoverEffect(HoverEffect.Highlight)
-              .onClick(() => this.onEdit(this.profile.id))
+              .onClick(() => this.confirmOpenQr())
+
+              Button() {
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.share'))
+                    .fontSize(16)
+                    .fontColor([$r('app.color.text_primary')])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  Text('分享配置')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                }
+              }
+              .layoutWeight(1)
+              .height(44)
+              .borderRadius(22)
+              .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => this.onShare(this.profile.id))
+            }
+            .width('100%')
+          }
+
+          Row({ space: 10 }) {
+            if (this.profile.protocol === 'openvpn') {
+              Button('修改凭据')
+                .layoutWeight(1)
+                .height(44)
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.brand'))
+                .backgroundColor($r('app.color.brand_soft'))
+                .borderRadius(22)
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => this.onEditOvpnCreds(this.profile.id))
+            } else if (this.profile.protocol === 'wireguard') {
+              Button('编辑')
+                .layoutWeight(1)
+                .height(44)
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+                .borderRadius(22)
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => this.onEdit(this.profile.id))
+            }
 
             Button('导出')
               .layoutWeight(1)

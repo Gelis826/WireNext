@@ -7,8 +7,12 @@ import wg from 'libwg.so';
 import {
   LiveTelemetryVM,
   ManualTunnelDraft,
+  OvpnCredentialsPayload,
+  OvpnSummaryMeta,
+  ParseProfileResponse,
   StoredProfileMeta,
   TunnelProfileVM,
+  TunnelProtocol,
   TunnelState,
 } from '../models/TunnelModels';
 import { buildConfFromDraft, extractDraftFromConf, ProfileRepository } from '../storage/ProfileRepository';
@@ -343,7 +347,7 @@ export class AppController {
     if (!prev && enabled && this.isLiveState(this.store.telemetry.state) && this.keepAlive) {
       const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
       await this.keepAlive.forceRepublish({
-        tunnelName: prof?.name ?? 'WireGuard',
+        tunnelName: prof?.name ?? 'WireNext',
         state: this.store.telemetry.state,
       });
       this.store.keepAliveRunning = this.keepAlive.isRunning();
@@ -359,7 +363,7 @@ export class AppController {
     if (this.isLiveState(this.store.telemetry.state)) {
       const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
       const running = await this.keepAlive.syncAndHeal({
-        tunnelName: prof?.name ?? 'WireGuard',
+        tunnelName: prof?.name ?? 'WireNext',
         state: this.store.telemetry.state,
       });
       this.store.keepAliveRunning = running;
@@ -494,7 +498,7 @@ export class AppController {
       const prof = this.getProfileById(snap.activeTunnelId);
       if (prevState !== snap.state) {
         const notifSnap: NotificationStatusSnapshot = {
-          tunnelName: prof?.name ?? 'WireGuard',
+          tunnelName: prof?.name ?? 'WireNext',
           state: snap.state,
         };
         this.keepAlive.updateState(notifSnap);
@@ -614,7 +618,7 @@ export class AppController {
       return errMsg;
     }
     await this.keepAlive?.start({
-      tunnelName: prof?.name ?? 'WireGuard',
+      tunnelName: prof?.name ?? 'WireNext',
       state: curState,
     });
     this.store.keepAliveRunning = this.keepAlive?.isRunning() === true;
@@ -750,6 +754,65 @@ export class AppController {
       await this.repo.setActiveTunnelId(vm.id);
     }
     diagLogs.add('I', TAG, `Imported profile "${meta.name}" (peers=${meta.peerCount}, psk=${meta.hasPresharedKey})`);
+    this.pushFormSnapshot(true);
+    return vm;
+  }
+
+  async parseProtocolProfile(protocol: TunnelProtocol, rawText: string): Promise<ParseProfileResponse> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    return await this.repo.parseProtocolProfile(protocol, rawText);
+  }
+
+  async importOpenVpnProfile(
+    name: string,
+    ovpnText: string,
+    creds?: OvpnCredentialsPayload
+  ): Promise<TunnelProfileVM> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    const meta = await this.repo.createOpenVpnProfile(name, ovpnText, creds);
+    const vm = TunnelProfileVM.fromMeta(meta);
+    this.store.profiles = [vm, ...this.store.profiles];
+    if (!this.store.selectedId) {
+      this.store.selectedId = vm.id;
+      await this.repo.setActiveTunnelId(vm.id);
+    }
+    const ov = meta.ovpnSummary as OvpnSummaryMeta | undefined;
+    diagLogs.add('I', TAG, `Imported OpenVPN "${meta.name}" (${ov?.primaryProto ?? 'udp'}, auth=${ov?.requiresAuth ?? false})`);
+    this.pushFormSnapshot(true);
+    return vm;
+  }
+
+  async readOpenVpnCredentials(id: string): Promise<OvpnCredentialsPayload | null> {
+    if (!this.repo) {
+      return null;
+    }
+    return await this.repo.readOpenVpnCredentials(id);
+  }
+
+  async updateOpenVpnCredentials(id: string, creds: OvpnCredentialsPayload): Promise<void> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    await this.repo.updateOpenVpnCredentials(id, creds);
+    diagLogs.add('I', TAG, `Updated OpenVPN credentials for id=${id}`);
+  }
+
+  async importEasyTierProfile(name: string, configJsonOrToml: string): Promise<TunnelProfileVM> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    const meta = await this.repo.createEasyTierProfile(name, configJsonOrToml);
+    const vm = TunnelProfileVM.fromMeta(meta);
+    this.store.profiles = [vm, ...this.store.profiles];
+    if (!this.store.selectedId) {
+      this.store.selectedId = vm.id;
+      await this.repo.setActiveTunnelId(vm.id);
+    }
+    diagLogs.add('I', TAG, `Imported EasyTier "${meta.name}" (peers=${meta.peerCount})`);
     this.pushFormSnapshot(true);
     return vm;
   }

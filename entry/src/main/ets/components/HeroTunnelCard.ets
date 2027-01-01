@@ -75,6 +75,19 @@ export struct HeroTunnelCard {
 
   @Computed
   get metaSummary(): string {
+    if (this.profile.protocol === 'openvpn') {
+      const ov = this.profile.ovpnSummary;
+      const proto = ov?.primaryProto ? ov.primaryProto.toUpperCase() : 'UDP';
+      const ep = this.profile.endpoint || '—';
+      const auth = ov?.requiresAuth ? ' · 账密' : '';
+      return `OpenVPN · ${ep} · ${proto}${auth}`;
+    }
+    if (this.profile.protocol === 'easytier') {
+      const ms = this.profile.meshSummary;
+      const net = ms?.networkName || 'Mesh';
+      const ip = (!ms || ms.dhcp) ? 'DHCP 自动' : `${ms.virtualIpv4}/${ms.networkLength || 24}`;
+      return `EasyTier · ${net} · ${ip}`;
+    }
     const ip = this.profile.addresses.length > 0
       ? this.profile.addresses[0]
       : (this.profile.endpoint || '—');
