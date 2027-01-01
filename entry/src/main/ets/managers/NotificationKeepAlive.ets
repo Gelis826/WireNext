@@ -42,6 +42,7 @@ export class NotificationKeepAlive {
   private continuousNotifId: number = -1;
   private continuousTaskId: number = -1;
   private continuousSlotType: notificationManager.SlotType | null = null;
+  private continuousSlotUnknown: boolean = false;
   private fallbackPublished: boolean = false;
   private lastPublishedStateKey: string = '';
   private cachedOpenAgent: WantAgent | null = null;
@@ -74,10 +75,7 @@ export class NotificationKeepAlive {
     this.foreground = fg;
     if (becameForeground) {
       this.bgReacquireAttempts = 0;
-      if (this.active && (this.needsReacquire || !this.continuousRunning)) {
-        this.clearReacquireTimer();
-        this.syncAndHeal().catch(() => {});
-      }
+      this.clearReacquireTimer();
     }
   }
 
@@ -300,6 +298,20 @@ export class NotificationKeepAlive {
     }, delayMs);
   }
 
+  private adoptExistingTask(existing: backgroundTaskManager.ContinuousTaskInfo): void {
+    const sameTask = this.continuousTaskId >= 0 && existing.continuousTaskId === this.continuousTaskId;
+    this.continuousRunning = true;
+    this.needsReacquire = false;
+    this.continuousTaskId = existing.continuousTaskId;
+    if (existing.notificationId >= 0) {
+      this.continuousNotifId = existing.notificationId;
+    }
+    if (!sameTask || this.continuousSlotType === null) {
+      this.continuousSlotType = null;
+      this.continuousSlotUnknown = true;
+    }
+  }
+
   private captureContinuousNotif(res: backgroundTaskManager.ContinuousTaskNotification | void): void {
     if (!res) {
       return;
@@ -311,6 +323,7 @@ export class NotificationKeepAlive {
       this.continuousTaskId = res.continuousTaskId;
     }
     this.continuousSlotType = res.slotType;
+    this.continuousSlotUnknown = false;
     hilog.info(DOMAIN, TAG,
       'Continuous task started notifId=%{public}d taskId=%{public}d slotType=%{public}d contentType=%{public}d',
       this.continuousNotifId, this.continuousTaskId, res.slotType, res.contentType);
@@ -405,12 +418,7 @@ export class NotificationKeepAlive {
         if (!this.continuousRunning) {
           const existing = await this.queryOsContinuousTask();
           if (existing) {
-            this.continuousRunning = true;
-            this.needsReacquire = false;
-            this.continuousTaskId = existing.continuousTaskId;
-            if (existing.notificationId >= 0) {
-              this.continuousNotifId = existing.notificationId;
-            }
+            this.adoptExistingTask(existing);
             this.emitStatus(true, '');
           } else {
             const res = await backgroundTaskManager.startBackgroundRunning(
@@ -466,6 +474,12 @@ export class NotificationKeepAlive {
     if (!this.active) {
       return false;
     }
+    if (this.startInFlight) {
+      await this.startInFlight;
+      if (!this.active) {
+        return false;
+      }
+    }
     if (this.healInFlight) {
       return await this.healInFlight;
     }
@@ -473,13 +487,8 @@ export class NotificationKeepAlive {
     const run = (async (): Promise<boolean> => {
       const existing = await this.queryOsContinuousTask();
       if (existing) {
-        this.continuousRunning = true;
-        this.needsReacquire = false;
+        this.adoptExistingTask(existing);
         this.bgReacquireAttempts = 0;
-        this.continuousTaskId = existing.continuousTaskId;
-        if (existing.notificationId >= 0) {
-          this.continuousNotifId = existing.notificationId;
-        }
         this.emitStatus(true, '');
         const checkId = this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
         const stillShown = await this.isNotificationCurrentlyActive(checkId);
@@ -565,7 +574,10 @@ export class NotificationKeepAlive {
   }
 
   private async publishIfStateChanged(snapshot: NotificationStatusSnapshot): Promise<void> {
-    const targetId = this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID;
+    const useSeparateFallbackId = this.continuousSlotUnknown && this.continuousNotifId >= 0;
+    const targetId = useSeparateFallbackId
+      ? FALLBACK_NOTIFICATION_ID
+      : (this.continuousNotifId >= 0 ? this.continuousNotifId : FALLBACK_NOTIFICATION_ID);
     const bucket = this.stateBucket(snapshot.state);
     const stateKey = `${targetId}|${snapshot.tunnelName || 'WireGuard'}|${bucket}`;
     // Strictly one publish per semantic state transition (zero periodic vibration!)
@@ -691,13 +703,7 @@ export class NotificationKeepAlive {
     }
   }
 
-  async stop(): Promise<void> {
-    this.active = false;
-    this.bgReacquireAttempts = 0;
-    this.clearReacquireTimer();
-    this.lastSnapshot = null;
-    this.lastPublishedStateKey = '';
-
+  private clearCancelListener(): void {
     if (this.cancelRegistered) {
       try {
         if (this.cancelHandler) {
@@ -709,6 +715,28 @@ export class NotificationKeepAlive {
       this.cancelHandler = null;
       this.cancelRegistered = false;
     }
+  }
+
+  /**
+   * Detaches event listeners owned by this UIAbility instance without stopping
+   * an active continuous task that should survive UIAbility recreation.
+   */
+  detachListeners(): void {
+    this.clearReacquireTimer();
+    this.clearCancelListener();
+    this.teardownDisconnectSubscriber();
+    this.onDisconnectAction = null;
+    this.onStatusChange = null;
+  }
+
+  async stop(): Promise<void> {
+    this.active = false;
+    this.bgReacquireAttempts = 0;
+    this.clearReacquireTimer();
+    this.lastSnapshot = null;
+    this.lastPublishedStateKey = '';
+
+    this.clearCancelListener();
 
     const notifToCancel = this.continuousNotifId;
     if (this.continuousRunning) {
@@ -722,10 +750,10 @@ export class NotificationKeepAlive {
     }
 
     this.needsReacquire = false;
-    this.bgReacquireAttempts = 0;
     this.continuousNotifId = -1;
     this.continuousTaskId = -1;
     this.continuousSlotType = null;
+    this.continuousSlotUnknown = false;
     this.emitStatus(false, '');
 
     if (notifToCancel >= 0) {

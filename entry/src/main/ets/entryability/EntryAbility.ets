@@ -131,16 +131,12 @@ export default class EntryAbility extends UIAbility {
       };
       this.onWindowSizeChangeCb = (size: window.Size) => {
         this.updateBreakpoint(win, size.width, size.height);
-        this.updateWindowDecor(win);
       };
       this.onTitleBtnRectChangeCb = (rect: window.TitleButtonRect) => {
         this.applyTitleButtonRect(rect);
-        const devType = deviceInfo.deviceType;
-        if (devType === 'tablet') {
+        if (deviceInfo.deviceType === 'tablet') {
           appController.store.isFreeWindowDecorHidden =
-            appController.store.windowStatus === window.WindowStatusType.FLOATING ||
-            appController.store.windowStatus === window.WindowStatusType.MAXIMIZE ||
-            (rect !== undefined && rect.width > 0);
+            this.computeTabletDecorHidden(appController.store.windowStatus, rect);
         }
       };
       this.onWindowStatusChangeCb = (status: window.WindowStatusType) => {
@@ -207,19 +203,23 @@ export default class EntryAbility extends UIAbility {
     } catch (_) {}
   }
 
+  private computeTabletDecorHidden(status: number, rect?: window.TitleButtonRect): boolean {
+    return (
+      status === window.WindowStatusType.FLOATING ||
+      status === window.WindowStatusType.MAXIMIZE ||
+      (rect !== undefined && rect.width > 0)
+    );
+  }
+
   private applyTitleButtonRect(rect: window.TitleButtonRect | undefined): void {
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       appController.store.titleBtnRightVp = 0;
       appController.store.titleBtnMarginRightVp = 20;
-      appController.store.titleBtnTopVp = 0;
-      appController.store.titleBtnHeightVp = 0;
       return;
     }
     appController.store.titleBtnRightVp = Math.max(0, rect.width);
     // rect.right is typically distance from window right edge (~20vp); guard if a platform reports X coord
     appController.store.titleBtnMarginRightVp = (rect.right > 0 && rect.right < 120) ? rect.right : 20;
-    appController.store.titleBtnTopVp = Math.max(0, rect.top);
-    appController.store.titleBtnHeightVp = Math.max(0, rect.height);
   }
 
   private updateWindowDecor(win: window.Window): void {
@@ -263,10 +263,7 @@ export default class EntryAbility extends UIAbility {
       if (devType === '2in1') {
         appController.store.isFreeWindowDecorHidden = true;
       } else {
-        appController.store.isFreeWindowDecorHidden =
-          status === window.WindowStatusType.FLOATING ||
-          status === window.WindowStatusType.MAXIMIZE ||
-          (rect !== undefined && rect.width > 0);
+        appController.store.isFreeWindowDecorHidden = this.computeTabletDecorHidden(status, rect);
       }
 
       hilog.info(

@@ -49,8 +49,6 @@ export class AppStore {
   @Trace decorHeightVp: number = 0;
   @Trace titleBtnRightVp: number = 0;
   @Trace titleBtnMarginRightVp: number = 20;
-  @Trace titleBtnTopVp: number = 0;
-  @Trace titleBtnHeightVp: number = 0;
   @Trace isFreeWindowDecorHidden: boolean = false;
   @Trace windowStatus: number = 0;
   @Trace lastCrashed: boolean = false;
@@ -133,6 +131,8 @@ export class AppController {
     const filesDir = context.getApplicationContext().filesDir;
     this.repo = new ProfileRepository(filesDir);
     this.vpnClient = new VpnClient(context);
+    this.keepAlive?.detachListeners();
+    this.tray?.stop();
     this.keepAlive = new NotificationKeepAlive(context);
     this.keepAlive.setDisconnectHandler(() => {
       this.disconnectActiveFromNotification();
@@ -382,7 +382,7 @@ export class AppController {
     this.refreshNotificationPermission();
     const shouldReconnect = this.vpnClient?.isBound() === true || (await this.repo?.getRunningHint()) === true;
     if (shouldReconnect) {
-      await this.syncFromExtension(true);
+      await this.syncFromExtension(true, false);
     }
     if (this.isLiveState(this.store.telemetry.state)) {
       this.refreshKeepAliveStatus().catch(() => {});
@@ -402,6 +402,7 @@ export class AppController {
     this.foreground = false;
     this.stopForegroundPolling();
     this.tray?.stop();
+    this.keepAlive?.detachListeners();
     if (this.context) {
       cleanupCachedConfFiles(this.context).catch(() => {});
     }
@@ -455,11 +456,11 @@ export class AppController {
       effectiveState === TunnelState.CONNECTED ? this.store.telemetry.txRateBps : 0
     ).catch(() => {});
     if (force) {
-      this.syncTray(true);
+      this.syncTray(false);
     }
   }
 
-  async syncFromExtension(tryReconnect: boolean): Promise<void> {
+  async syncFromExtension(tryReconnect: boolean, allowKeepAliveHeal: boolean = true): Promise<void> {
     if (!this.vpnClient) {
       return;
     }
@@ -500,7 +501,7 @@ export class AppController {
       };
       if (prevState !== snap.state) {
         this.keepAlive.updateState(notifSnap);
-      } else if (this.foreground && !running) {
+      } else if (allowKeepAliveHeal && this.foreground && !running) {
         const now = Date.now();
         if (now - this.lastKeepAliveHealMs >= KEEP_ALIVE_HEAL_COOLDOWN_MS) {
           this.lastKeepAliveHealMs = now;

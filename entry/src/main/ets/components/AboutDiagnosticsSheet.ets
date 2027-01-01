@@ -217,42 +217,6 @@ export struct AboutDiagnosticsSheet {
   }
 
   @Builder
-  private legalSheetBuilder() {
-    LegalDocumentSheet({
-      docKind: this.legalDocKind,
-    })
-  }
-
-  @Builder
-  private kvRow(label: string, value: string, valueColor?: Resource, isLast: boolean = false) {
-    Column() {
-      Row({ space: 10 }) {
-        Text(label)
-          .fontSize(14)
-          .fontColor($r('app.color.text_secondary'))
-        Text(value)
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(valueColor ?? $r('app.color.text_primary'))
-          .fontFeature("'tnum' 1")
-          .layoutWeight(1)
-          .textAlign(TextAlign.End)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-
-      if (!isLast) {
-        Divider()
-          .color($r('app.color.divider'))
-          .strokeWidth(0.5)
-          .margin({ left: 16, right: 16 })
-      }
-    }
-  }
-
-  @Builder
   private guideLine(symbol: Resource, text: string, isLast: boolean = false) {
     Column() {
       Row({ space: 12 }) {

@@ -17,7 +17,6 @@ const TAG: string = 'StatusBarTray';
 const MAX_HOVER_LEN: number = 128;
 const MAX_SUBMENU_ITEMS: number = 20;
 const HOVER_REFRESH_THROTTLE_MS: number = 1500;
-const MENU_REFRESH_THROTTLE_MS: number = 300;
 const ICON_PX: number = 48;
 
 export interface TrayProfileBrief {
@@ -95,6 +94,7 @@ export class StatusBarTrayManager {
   private registered: boolean = false;
   private initInFlight: boolean = false;
   private probeFailedOnce: boolean = false;
+  private lifecycleEpoch: number = 0;
   private idleWhitePm: image.PixelMap | null = null;
   private idleBlackPm: image.PixelMap | null = null;
   private connWhitePm: image.PixelMap | null = null;
@@ -103,7 +103,6 @@ export class StatusBarTrayManager {
   private lastHoverText: string = '';
   private lastHoverPushMs: number = 0;
   private lastMenuSig: string = '';
-  private lastMenuPushMs: number = 0;
   private clickHandler: ((event: emitter.EventData) => void) | null = null;
   private rightMenuHandler: ((event: emitter.EventData) => void) | null = null;
   private hoverHandler: ((event: emitter.EventData) => void) | null = null;
@@ -133,7 +132,7 @@ export class StatusBarTrayManager {
     return this.registered;
   }
 
-  private async logCapabilityProbe(): Promise<boolean> {
+  private async logCapabilityProbe(): Promise<void> {
     let devType = 'unknown';
     let apiVer = 0;
     try {
@@ -141,12 +140,6 @@ export class StatusBarTrayManager {
       apiVer = deviceInfo.sdkApiVersion;
     } catch (_) {}
     const hasCap = StatusBarTrayManager.hasSystemCapability();
-    if (devType === 'phone') {
-      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=${hasCap} skipped=phone`;
-      hilog.info(DOMAIN, TAG, '%{public}s', msg);
-      diagLogs.add('I', TAG, msg);
-      return false;
-    }
     let supportedNote = 'not-called';
     if (apiVer >= 26) {
       try {
@@ -161,7 +154,6 @@ export class StatusBarTrayManager {
     const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=${hasCap} isSupported=${supportedNote}`;
     hilog.info(DOMAIN, TAG, '%{public}s', msg);
     diagLogs.add('I', TAG, msg);
-    return true;
   }
 
   private async decodeIcon(mediaName: string): Promise<image.PixelMap> {
@@ -185,14 +177,23 @@ export class StatusBarTrayManager {
     if (this.idleWhitePm && this.idleBlackPm && this.connWhitePm && this.connBlackPm) {
       return;
     }
-    const iw = await this.decodeIcon('tray_idle_white');
-    const ib = await this.decodeIcon('tray_idle_black');
-    const cw = await this.decodeIcon('tray_connected_white');
-    const cb = await this.decodeIcon('tray_connected_black');
-    this.idleWhitePm = iw;
-    this.idleBlackPm = ib;
-    this.connWhitePm = cw;
-    this.connBlackPm = cb;
+    try {
+      if (!this.idleWhitePm) {
+        this.idleWhitePm = await this.decodeIcon('tray_idle_white');
+      }
+      if (!this.idleBlackPm) {
+        this.idleBlackPm = await this.decodeIcon('tray_idle_black');
+      }
+      if (!this.connWhitePm) {
+        this.connWhitePm = await this.decodeIcon('tray_connected_white');
+      }
+      if (!this.connBlackPm) {
+        this.connBlackPm = await this.decodeIcon('tray_connected_black');
+      }
+    } catch (err) {
+      this.releaseAllIcons();
+      throw err instanceof Error ? err : new Error(String(err));
+    }
   }
 
   private releaseAllIcons(): void {
@@ -431,18 +432,28 @@ export class StatusBarTrayManager {
       return false;
     }
     if (StatusBarTrayManager.isPhoneDevice()) {
-      await this.logCapabilityProbe();
+      let apiVer = 0;
+      try {
+        apiVer = deviceInfo.sdkApiVersion;
+      } catch (_) {}
+      const msg = `Tray probe: dev=phone api=${apiVer} canIUse=${StatusBarTrayManager.hasSystemCapability()} skipped=phone`;
+      hilog.info(DOMAIN, TAG, '%{public}s', msg);
+      diagLogs.add('I', TAG, msg);
       this.probeFailedOnce = true;
       return false;
     }
+    const epoch = this.lifecycleEpoch;
     this.initInFlight = true;
     try {
-      const shouldAttempt = await this.logCapabilityProbe();
-      if (!shouldAttempt) {
-        this.probeFailedOnce = true;
+      await this.logCapabilityProbe();
+      if (epoch !== this.lifecycleEpoch) {
         return false;
       }
       await this.loadAllIcons();
+      if (epoch !== this.lifecycleEpoch) {
+        this.releaseAllIcons();
+        return false;
+      }
       const snap = this.callbacks.getSnapshot();
       const connected = snap.state === TunnelState.CONNECTED;
       const icons = this.getIconsForState(connected);
@@ -477,7 +488,6 @@ export class StatusBarTrayManager {
       this.lastHoverText = hover;
       this.lastHoverPushMs = Date.now();
       this.lastMenuSig = buildMenuSignature(snap);
-      this.lastMenuPushMs = Date.now();
       this.registerListeners();
       hilog.info(DOMAIN, TAG, 'addToStatusBar success connected=%{public}s menuGroups=%{public}d', String(connected), menus.length);
       diagLogs.add('I', TAG, `Status bar tray registered (groups=${menus.length})`);
@@ -541,10 +551,8 @@ export class StatusBarTrayManager {
     this.pushHoverTips(snap, forceHover);
 
     const menuSig = buildMenuSignature(snap);
-    const now = Date.now();
-    if (menuSig !== this.lastMenuSig && now - this.lastMenuPushMs >= MENU_REFRESH_THROTTLE_MS) {
+    if (menuSig !== this.lastMenuSig) {
       this.lastMenuSig = menuSig;
-      this.lastMenuPushMs = now;
       const menus = this.buildMenu(snap);
       try {
         statusBarManager.updateStatusBarMenu(this.context, menus);
@@ -556,6 +564,7 @@ export class StatusBarTrayManager {
   }
 
   stop(): void {
+    this.lifecycleEpoch += 1;
     if (!this.registered) {
       this.unregisterListeners();
       this.releaseAllIcons();

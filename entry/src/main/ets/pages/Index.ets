@@ -86,6 +86,21 @@ struct Index {
   }
 
   @Computed
+  get isWideSplitMode(): boolean {
+    return this.store.isWideSplit;
+  }
+
+  @Monitor('isWideSplitMode')
+  onWideSplitChanged(): void {
+    if (this.isWideSplitMode) {
+      if (this.showDetailSheet) {
+        this.showDetailSheet = false;
+      }
+      unregisterKnockShare();
+    }
+  }
+
+  @Computed
   get heroProfile(): TunnelProfileVM | undefined {
     if (this.store.selectedId) {
       const sel = this.store.profiles.find((p) => p.id === this.store.selectedId);
