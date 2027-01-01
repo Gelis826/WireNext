@@ -15,6 +15,7 @@ export default class EntryAbility extends UIAbility {
   private onWindowSizeChangeCb: ((size: window.Size) => void) | null = null;
   private onTitleBtnRectChangeCb: ((rect: window.TitleButtonRect) => void) | null = null;
   private onWindowStatusChangeCb: ((status: window.WindowStatusType) => void) | null = null;
+  private onWindowWillCloseCb: (() => Promise<boolean>) | null = null;
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
@@ -146,6 +147,12 @@ export default class EntryAbility extends UIAbility {
         appController.store.windowStatus = status;
         this.updateWindowDecor(win);
         this.updateAvoidAreas(win);
+        if (
+          deviceInfo.deviceType === 'tablet' &&
+          (status === window.WindowStatusType.FLOATING || status === window.WindowStatusType.MAXIMIZE)
+        ) {
+          appController.ensureTrayStarted(true);
+        }
       };
       win.on('avoidAreaChange', this.onAvoidAreaChangeCb);
       win.on('windowSizeChange', this.onWindowSizeChangeCb);
@@ -155,6 +162,34 @@ export default class EntryAbility extends UIAbility {
       try {
         win.on('windowStatusChange', this.onWindowStatusChangeCb);
       } catch (_) {}
+      if (deviceInfo.deviceType !== 'phone') {
+        this.onWindowWillCloseCb = async (): Promise<boolean> => {
+          if (!appController.shouldInterceptWindowClose()) {
+            hilog.info(DOMAIN, TAG, 'windowWillClose -> allow close');
+            return false;
+          }
+          hilog.info(DOMAIN, TAG, 'windowWillClose -> intercept & hide/minimize');
+          diagLogs.add('I', TAG, 'Close intercepted: hiding window to background');
+          try {
+            await this.context.hideAbility();
+            return true;
+          } catch (err) {
+            hilog.warn(DOMAIN, TAG, 'hideAbility failed, fallback to minimize: %{public}s', String(err));
+            try {
+              await win.minimize();
+              return true;
+            } catch (err2) {
+              hilog.warn(DOMAIN, TAG, 'minimize fallback failed: %{public}s', String(err2));
+              return false;
+            }
+          }
+        };
+        try {
+          win.on('windowWillClose', this.onWindowWillCloseCb);
+        } catch (err) {
+          hilog.debug(DOMAIN, TAG, 'windowWillClose skipped: %{public}s', String(err));
+        }
+      }
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'setupImmersiveWindow warn: %{public}s', JSON.stringify(err));
     }
@@ -365,10 +400,16 @@ export default class EntryAbility extends UIAbility {
           this.mainWindow.off('windowStatusChange', this.onWindowStatusChangeCb);
         }
       } catch (_) {}
+      try {
+        if (this.onWindowWillCloseCb) {
+          this.mainWindow.off('windowWillClose', this.onWindowWillCloseCb);
+        }
+      } catch (_) {}
       this.onAvoidAreaChangeCb = null;
       this.onWindowSizeChangeCb = null;
       this.onTitleBtnRectChangeCb = null;
       this.onWindowStatusChangeCb = null;
+      this.onWindowWillCloseCb = null;
       this.mainWindow = null;
     }
     appController.setMainWindow(null);

@@ -70,6 +70,7 @@ export class AppController {
   private vpnClient: VpnClient | null = null;
   private keepAlive: NotificationKeepAlive | null = null;
   private tray: StatusBarTrayManager | null = null;
+  private allowWindowClose: boolean = false;
   private pollTimer: number = -1;
   private foreground: boolean = false;
   private lastFormUpdateMs: number = 0;
@@ -195,6 +196,20 @@ export class AppController {
     this.tray?.sync(this.buildTraySnapshot(), forceHover);
   }
 
+  shouldInterceptWindowClose(): boolean {
+    if (this.allowWindowClose) {
+      return false;
+    }
+    return this.isLiveState(this.store.telemetry.state) || this.tray?.isActive() === true;
+  }
+
+  ensureTrayStarted(forceRetry: boolean = false): void {
+    if (!this.tray || this.tray.isActive() || StatusBarTrayManager.isPhoneDevice()) {
+      return;
+    }
+    this.tray.start(forceRetry).catch(() => {});
+  }
+
   private raiseMainWindow(): void {
     const win = this.mainWindow;
     if (win) {
@@ -210,11 +225,15 @@ export class AppController {
       ctx.startAbility({
         bundleName: ctx.abilityInfo.bundleName,
         abilityName: 'EntryAbility',
+        moduleName: 'entry',
       }).catch(() => {});
     }
   }
 
   private async quitFromTray(): Promise<void> {
+    this.allowWindowClose = true;
+    // Remove tray icon while window is still alive to avoid error 1010710004
+    this.tray?.stop();
     if (this.isLiveState(this.store.telemetry.state)) {
       try {
         await this.vpnClient?.stopTunnel();
@@ -228,7 +247,10 @@ export class AppController {
       this.store.keepAliveRunning = false;
       this.store.telemetry.resetToIdle();
     }
-    this.tray?.stop();
+    // Brief settle window before terminating so StatusBarManager IPC completes cleanly
+    await new Promise<void>((resolve) => {
+      setTimeout(() => { resolve(); }, 120);
+    });
     this.context?.terminateSelf().catch(() => {});
   }
 
@@ -365,9 +387,7 @@ export class AppController {
     if (this.isLiveState(this.store.telemetry.state)) {
       this.refreshKeepAliveStatus().catch(() => {});
     }
-    if (this.tray && !this.tray.isActive() && StatusBarTrayManager.hasSystemCapability()) {
-      this.tray.start().catch(() => {});
-    }
+    this.ensureTrayStarted(false);
     this.startForegroundPolling();
   }
 

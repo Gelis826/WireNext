@@ -94,6 +94,7 @@ export class StatusBarTrayManager {
   private callbacks: TrayCallbacks;
   private registered: boolean = false;
   private initInFlight: boolean = false;
+  private probeFailedOnce: boolean = false;
   private idleWhitePm: image.PixelMap | null = null;
   private idleBlackPm: image.PixelMap | null = null;
   private connWhitePm: image.PixelMap | null = null;
@@ -120,11 +121,19 @@ export class StatusBarTrayManager {
     }
   }
 
+  static isPhoneDevice(): boolean {
+    try {
+      return deviceInfo.deviceType === 'phone';
+    } catch (_) {
+      return false;
+    }
+  }
+
   isActive(): boolean {
     return this.registered;
   }
 
-  private async checkSupported(): Promise<boolean> {
+  private async logCapabilityProbe(): Promise<boolean> {
     let devType = 'unknown';
     let apiVer = 0;
     try {
@@ -132,28 +141,26 @@ export class StatusBarTrayManager {
       apiVer = deviceInfo.sdkApiVersion;
     } catch (_) {}
     const hasCap = StatusBarTrayManager.hasSystemCapability();
-    if (!hasCap) {
-      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=false`;
+    if (devType === 'phone') {
+      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=${hasCap} skipped=phone`;
       hilog.info(DOMAIN, TAG, '%{public}s', msg);
       diagLogs.add('I', TAG, msg);
       return false;
     }
-    try {
-      if (apiVer >= 26) {
+    let supportedNote = 'not-called';
+    if (apiVer >= 26) {
+      try {
         const supported = await statusBarManager.isStatusBarCapabilitySupported(this.context);
-        const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=true isSupported=${supported}`;
-        hilog.info(DOMAIN, TAG, '%{public}s', msg);
-        diagLogs.add('I', TAG, msg);
-        return supported;
+        supportedNote = String(supported);
+      } catch (err) {
+        supportedNote = `err:${String(err)}`;
       }
-      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=true isSupported=assumed`;
-      hilog.info(DOMAIN, TAG, '%{public}s', msg);
-      diagLogs.add('I', TAG, msg);
-    } catch (err) {
-      const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=true isSupportedErr=${String(err)}`;
-      hilog.warn(DOMAIN, TAG, '%{public}s', msg);
-      diagLogs.add('W', TAG, msg);
     }
+    // Do NOT short-circuit on canIUse=false or isSupported=false for tablet/2in1;
+    // follow dshm practice and probe addToStatusBar directly on non-phone devices.
+    const msg = `Tray probe: dev=${devType} api=${apiVer} canIUse=${hasCap} isSupported=${supportedNote}`;
+    hilog.info(DOMAIN, TAG, '%{public}s', msg);
+    diagLogs.add('I', TAG, msg);
     return true;
   }
 
@@ -413,17 +420,26 @@ export class StatusBarTrayManager {
     }
   }
 
-  async start(): Promise<boolean> {
+  async start(forceRetry: boolean = false): Promise<boolean> {
     if (this.registered) {
       return true;
     }
     if (this.initInFlight) {
       return false;
     }
+    if (this.probeFailedOnce && !forceRetry) {
+      return false;
+    }
+    if (StatusBarTrayManager.isPhoneDevice()) {
+      await this.logCapabilityProbe();
+      this.probeFailedOnce = true;
+      return false;
+    }
     this.initInFlight = true;
     try {
-      const supported = await this.checkSupported();
-      if (!supported) {
+      const shouldAttempt = await this.logCapabilityProbe();
+      if (!shouldAttempt) {
+        this.probeFailedOnce = true;
         return false;
       }
       await this.loadAllIcons();
@@ -431,6 +447,7 @@ export class StatusBarTrayManager {
       const connected = snap.state === TunnelState.CONNECTED;
       const icons = this.getIconsForState(connected);
       if (!icons) {
+        this.probeFailedOnce = true;
         return false;
       }
       const hover = buildHoverText(snap);
@@ -446,8 +463,16 @@ export class StatusBarTrayManager {
         statusBarGroupMenu: menus,
         hoverTips: hover,
       };
+      // Pre-clean any zombie icon left by crash/overwrite install AFTER idempotency check
+      try {
+        statusBarManager.removeFromStatusBar(this.context);
+        hilog.info(DOMAIN, TAG, 'pre-clean removeFromStatusBar done');
+      } catch (cleanErr) {
+        hilog.debug(DOMAIN, TAG, 'pre-clean removeFromStatusBar skipped: %{public}s', String(cleanErr));
+      }
       statusBarManager.addToStatusBar(this.context, item);
       this.registered = true;
+      this.probeFailedOnce = false;
       this.lastIconConnected = connected;
       this.lastHoverText = hover;
       this.lastHoverPushMs = Date.now();
@@ -458,8 +483,9 @@ export class StatusBarTrayManager {
       diagLogs.add('I', TAG, `Status bar tray registered (groups=${menus.length})`);
       return true;
     } catch (err) {
+      this.probeFailedOnce = true;
       hilog.warn(DOMAIN, TAG, 'addToStatusBar failed: %{public}s', String(err));
-      diagLogs.add('W', TAG, `Status bar tray unavailable: ${String(err)}`);
+      diagLogs.add('W', TAG, `Status bar tray addToStatusBar err: ${String(err)}`);
       this.releaseAllIcons();
       return false;
     } finally {
@@ -537,10 +563,8 @@ export class StatusBarTrayManager {
     }
     this.unregisterListeners();
     try {
-      if (StatusBarTrayManager.hasSystemCapability()) {
-        statusBarManager.removeFromStatusBar(this.context);
-        hilog.info(DOMAIN, TAG, 'removeFromStatusBar ok');
-      }
+      statusBarManager.removeFromStatusBar(this.context);
+      hilog.info(DOMAIN, TAG, 'removeFromStatusBar ok');
     } catch (err) {
       // Error 1010710004 occurs when no window is in foreground during teardown; safe to ignore
       hilog.warn(DOMAIN, TAG, 'removeFromStatusBar warn: %{public}s', String(err));
