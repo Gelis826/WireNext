@@ -10,7 +10,7 @@
   <p><strong>Native WireGuard® Client for HarmonyOS NEXT</strong><br />Rust BoringTun Core · Phone / Tablet / 2-in-1</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-V_1.0.0-9E181B?style=flat-square" alt="Version V 1.0.0" />
+    <img src="https://img.shields.io/badge/Version-V_1.0.1-9E181B?style=flat-square" alt="Version V 1.0.1" />
     <img src="https://img.shields.io/badge/HarmonyOS_NEXT-API_23%2B-16A34A?style=flat-square" alt="HarmonyOS NEXT API 23+" />
     <img src="https://img.shields.io/badge/Rust-BoringTun_0.7-DEA584?style=flat-square" alt="Rust BoringTun 0.7" />
     <img src="https://img.shields.io/badge/Permissions-Zero_ACL-0A59F7?style=flat-square" alt="Zero ACL Permissions" />

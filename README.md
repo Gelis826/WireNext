@@ -10,7 +10,7 @@
   <p><strong>面向 HarmonyOS NEXT 的纯血原生 WireGuard® 客户端</strong><br />Rust BoringTun 内核 · 手机 / 平板 / 二合一</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-V_1.0.0-9E181B?style=flat-square" alt="Version V 1.0.0" />
+    <img src="https://img.shields.io/badge/Version-V_1.0.1-9E181B?style=flat-square" alt="Version V 1.0.1" />
     <img src="https://img.shields.io/badge/HarmonyOS_NEXT-API_23%2B-16A34A?style=flat-square" alt="HarmonyOS NEXT API 23+" />
     <img src="https://img.shields.io/badge/Rust-BoringTun_0.7-DEA584?style=flat-square" alt="Rust BoringTun 0.7" />
     <img src="https://img.shields.io/badge/Permissions-Zero_ACL-0A59F7?style=flat-square" alt="Zero ACL Permissions" />
@@ -36,7 +36,7 @@
 
 **WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与 **Rust BoringTun 0.7** 构建的 HarmonyOS NEXT 原生 WireGuard® 客户端。无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
 
-> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=aef8c12da904ab994768d6cf75e838ac&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（版本 `1.0.0` / `1000000`，支持 HarmonyOS 手机 / 平板 / PC(2in1)）
+> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（版本 `1.0.1` / `1000001`，支持 HarmonyOS 手机 / 平板 / PC(2in1)）
 >
 > **相关文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [技术方案（docs/architecture.md）](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
@@ -103,9 +103,9 @@ flowchart LR
 
 ### 普通用户
 
-- **华为应用市场邀请测试（推荐）**：打开 [邀请测试链接](https://appgallery.huawei.com/link/invite-test-wap?taskId=aef8c12da904ab994768d6cf75e838ac&invitationCode=VjVBq8bDPn) 直接加入并从应用市场安装（无需编译或重签名）。
+- **华为应用市场邀请测试（推荐）**：打开 [邀请测试链接](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) 直接加入并从应用市场安装（无需编译或重签名）。
   - 邀请码：`VjVBq8bDPn`
-  - 测试版本：`1.0.0`（`versionCode: 1000000`）
+  - 测试版本：`1.0.1`（`versionCode: 1000001`）
   - 支持设备：HarmonyOS 手机 / 平板 / PC(2in1)
 
 ### 开发者本地构建（3 步）
