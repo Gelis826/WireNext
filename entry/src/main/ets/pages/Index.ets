@@ -70,6 +70,7 @@ struct Index {
   @Local editorDraft: ManualTunnelDraft = emptyDraft();
   @Local editorDirty: boolean = false;
   @Local etDirty: boolean = false;
+  @Local ovpnDirty: boolean = false;
   @Local ovpnPendingName: string = '';
   @Local ovpnPendingText: string = '';
   @Local ovpnPendingSummary: OvpnSummaryMeta | undefined = undefined;
@@ -551,6 +552,7 @@ struct Index {
     this.ovpnInitUser = '';
     this.ovpnInitPass = '';
     this.ovpnInitKeyPass = '';
+    this.ovpnDirty = false;
     if (this.showImportSheet) {
       this.pendingSheetAction = 'openOvpn';
       this.showImportSheet = false;
@@ -573,6 +575,7 @@ struct Index {
     this.ovpnInitUser = existing?.username ?? '';
     this.ovpnInitPass = existing?.password ?? '';
     this.ovpnInitKeyPass = existing?.privateKeyPassword ?? '';
+    this.ovpnDirty = false;
     if (this.store.isWideSplit && !this.showDetailSheet) {
       this.showOvpnSheet = true;
     } else {
@@ -878,6 +881,34 @@ struct Index {
     })
   }
 
+  private confirmDiscardAndClose(
+    dirty: boolean,
+    resetDirty: () => void,
+    closeFn: () => void,
+    message: string
+  ): void {
+    if (!dirty) {
+      resetDirty();
+      closeFn();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '放弃未保存内容？',
+      message: message,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '继续编辑', action: () => {} },
+      secondaryButton: {
+        value: '放弃',
+        fontColor: $r('app.color.status_failed'),
+        action: () => {
+          resetDirty();
+          closeFn();
+        },
+      },
+    });
+  }
+
   @Builder
   private ovpnSheetBuilder() {
     OpenVpnImportSheet({
@@ -888,9 +919,18 @@ struct Index {
       initialUsername: this.ovpnInitUser,
       initialPassword: this.ovpnInitPass,
       initialKeyPassword: this.ovpnInitKeyPass,
-      onCancel: () => { this.showOvpnSheet = false; },
+      onDirtyChange: (dirty: boolean) => { this.ovpnDirty = dirty; },
+      onCancel: () => {
+        this.confirmDiscardAndClose(
+          this.ovpnDirty,
+          () => { this.ovpnDirty = false; },
+          () => { this.showOvpnSheet = false; },
+          '关闭将丢失当前填写的认证凭据或名称修改。'
+        );
+      },
       onSaveImport: async (name: string, ovpnText: string, creds: OvpnCredentialsPayload): Promise<void> => {
         await appController.importOpenVpnProfile(name, ovpnText, creds);
+        this.ovpnDirty = false;
         this.showOvpnSheet = false;
         this.toast(`已导入「${name}」`);
       },
@@ -898,6 +938,7 @@ struct Index {
         if (this.ovpnEditProfileId) {
           await appController.updateOpenVpnCredentials(this.ovpnEditProfileId, creds);
         }
+        this.ovpnDirty = false;
         this.showOvpnSheet = false;
         this.toast('已更新认证凭据');
       },
@@ -909,8 +950,12 @@ struct Index {
     EasyTierEditorSheet({
       onDirtyChange: (dirty: boolean) => { this.etDirty = dirty; },
       onCancel: () => {
-        this.etDirty = false;
-        this.showEasyTierSheet = false;
+        this.confirmDiscardAndClose(
+          this.etDirty,
+          () => { this.etDirty = false; },
+          () => { this.showEasyTierSheet = false; },
+          '关闭将丢失当前填写的组网参数。'
+        );
       },
       onSave: async (name: string, configJson: string): Promise<void> => {
         await appController.importEasyTierProfile(name, configJson);
@@ -928,8 +973,12 @@ struct Index {
       initialDraft: this.editorDraft,
       onDirtyChange: (dirty: boolean) => { this.editorDirty = dirty; },
       onCancel: () => {
-        this.editorDirty = false;
-        this.showEditorSheet = false;
+        this.confirmDiscardAndClose(
+          this.editorDirty,
+          () => { this.editorDirty = false; },
+          () => { this.showEditorSheet = false; },
+          '关闭将丢失当前填写的隧道参数。'
+        );
       },
       onSave: async (id: string, draft: ManualTunnelDraft): Promise<string> => {
         try {
@@ -1453,7 +1502,12 @@ struct Index {
           title: { title: this.ovpnCredsOnly ? '修改认证凭据' : '导入 OpenVPN 配置' },
           keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
           onWillDismiss: (action: DismissSheetAction) => {
-            action.dismiss();
+            this.confirmDiscardAndClose(
+              this.ovpnDirty,
+              () => { this.ovpnDirty = false; },
+              () => { action.dismiss(); },
+              '关闭将丢失当前填写的认证凭据或名称修改。'
+            );
           },
         })
 
@@ -1471,26 +1525,12 @@ struct Index {
           title: { title: '创建 EasyTier 组网' },
           keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
           onWillDismiss: (action: DismissSheetAction) => {
-            if (this.etDirty && action.reason !== DismissReason.CLOSE_BUTTON) {
-              this.getUIContext().showAlertDialog({
-                title: '放弃未保存内容？',
-                message: '返回将丢失当前填写的组网参数。',
-                autoCancel: true,
-                alignment: DialogAlignment.Center,
-                primaryButton: { value: '继续编辑', action: () => {} },
-                secondaryButton: {
-                  value: '放弃',
-                  fontColor: $r('app.color.status_failed'),
-                  action: () => {
-                    this.etDirty = false;
-                    action.dismiss();
-                  },
-                },
-              });
-            } else {
-              this.etDirty = false;
-              action.dismiss();
-            }
+            this.confirmDiscardAndClose(
+              this.etDirty,
+              () => { this.etDirty = false; },
+              () => { action.dismiss(); },
+              '关闭将丢失当前填写的组网参数。'
+            );
           },
         })
 
@@ -1508,26 +1548,12 @@ struct Index {
           title: { title: this.editingId ? '编辑隧道' : '新建隧道' },
           keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
           onWillDismiss: (action: DismissSheetAction) => {
-            if (this.editorDirty && action.reason !== DismissReason.CLOSE_BUTTON) {
-              this.getUIContext().showAlertDialog({
-                title: '放弃未保存修改？',
-                message: '返回将丢失当前填写的隧道参数。',
-                autoCancel: true,
-                alignment: DialogAlignment.Center,
-                primaryButton: { value: '继续编辑', action: () => {} },
-                secondaryButton: {
-                  value: '放弃',
-                  fontColor: $r('app.color.status_failed'),
-                  action: () => {
-                    this.editorDirty = false;
-                    action.dismiss();
-                  },
-                },
-              });
-            } else {
-              this.editorDirty = false;
-              action.dismiss();
-            }
+            this.confirmDiscardAndClose(
+              this.editorDirty,
+              () => { this.editorDirty = false; },
+              () => { action.dismiss(); },
+              '关闭将丢失当前填写的隧道参数。'
+            );
           },
         })
     }

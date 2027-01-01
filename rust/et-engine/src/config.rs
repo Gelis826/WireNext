@@ -84,6 +84,106 @@ pub struct MeshPeerInfo {
     pub is_public_server: bool,
 }
 
+/// Sanitize a peer URI so only `scheme://host[:port]` is retained in plaintext summaries.
+/// Strips any embedded userinfo (`user:pass@`), path, query (`?token=...`), and fragment (`#...`).
+pub fn sanitize_peer_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("节点地址缺少协议头（如 tcp:// 或 udp://）".to_string());
+    };
+    let scheme_lc = scheme.trim().to_ascii_lowercase();
+    if scheme_lc.is_empty()
+        || !scheme_lc
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return Err("节点地址协议头无效".to_string());
+    }
+
+    // Strip path, query, and fragment first.
+    let authority_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+
+    // Strip userinfo (everything up to and including the last '@').
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    }
+    .trim();
+
+    if host_port.is_empty() {
+        return Err("节点地址缺少主机名".to_string());
+    }
+
+    // Validate host[:port], supporting bracketed IPv6 literals like `[::1]:11010`.
+    let clean_host_port = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((v6_host, after_close)) = after_open.split_once(']') else {
+            return Err("节点 IPv6 地址格式无效".to_string());
+        };
+        if v6_host.trim().is_empty() {
+            return Err("节点 IPv6 地址为空".to_string());
+        }
+        if after_close.is_empty() {
+            format!("[{}]", v6_host.trim())
+        } else if let Some(port_str) = after_close.strip_prefix(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| "节点端口无效".to_string())?;
+            format!("[{}]:{}", v6_host.trim(), port)
+        } else {
+            return Err("节点地址格式无效".to_string());
+        }
+    } else if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.trim().is_empty() {
+            return Err("节点地址缺少主机名".to_string());
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "节点端口无效".to_string())?;
+        format!("{}:{}", host.trim(), port)
+    } else {
+        host_port.to_string()
+    };
+
+    Ok(format!("{scheme_lc}://{clean_host_port}"))
+}
+
+/// Convert a byte offset inside `text` to 1-based `(line, column)`.
+fn byte_offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(text.len());
+    let prefix = &text[..clamped];
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in prefix.chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else if ch != '\r' {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Format a TOML syntax error strictly with line/column only (never echoing source lines).
+pub fn format_toml_error(raw: &str, byte_offset: Option<usize>) -> String {
+    match byte_offset {
+        Some(pos) => {
+            let (line, col) = byte_offset_to_line_col(raw, pos);
+            format!("TOML 语法错误（第 {line} 行第 {col} 列）")
+        }
+        None => "TOML 语法错误".to_string(),
+    }
+}
+
+/// Strictly parse full TOML text without leaking any source lines or secret values.
+pub fn validate_toml_strict(toml_text: &str) -> Result<toml::Table, String> {
+    toml::from_str::<toml::Table>(toml_text)
+        .map_err(|e| format_toml_error(toml_text, e.span().map(|s| s.start)))
+}
+
 /// Parse either JSON (`EasyTierProfileInput`) or raw EasyTier TOML into a safe summary + normalized TOML.
 pub fn parse_easytier_input(raw: &str) -> Result<(EasyTierSummary, String), String> {
     let trimmed = raw.trim();
@@ -92,14 +192,19 @@ pub fn parse_easytier_input(raw: &str) -> Result<(EasyTierSummary, String), Stri
     }
 
     if trimmed.starts_with('{') {
-        let input: EasyTierProfileInput =
-            serde_json::from_str(trimmed).map_err(|e| format!("EasyTier JSON 配置无效: {e}"))?;
+        let input: EasyTierProfileInput = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "EasyTier JSON 配置无效（第 {} 行第 {} 列）",
+                e.line(),
+                e.column()
+            )
+        })?;
         let summary = summarize_input(&input)?;
         let toml = build_toml_from_input(&input)?;
         return Ok((summary, toml));
     }
 
-    // Minimal TOML summary extraction for imported `.toml` configs
+    // Strictly parse & validate full TOML before extracting secret-free summary.
     let summary = parse_toml_summary(trimmed)?;
     Ok((summary, trimmed.to_string()))
 }
@@ -110,17 +215,16 @@ pub fn summarize_input(input: &EasyTierProfileInput) -> Result<EasyTierSummary, 
         return Err("请输入 EasyTier 网络名称（network_name）".to_string());
     }
 
-    let peer_urls: Vec<String> = input
+    let raw_peer_urls: Vec<String> = input
         .peer_urls
         .iter()
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty())
         .collect();
 
-    for url in &peer_urls {
-        if !url.contains("://") {
-            return Err(format!("节点地址缺少协议头（如 tcp:// 或 udp://）: {url}"));
-        }
+    let mut sanitized_peer_urls: Vec<String> = Vec::with_capacity(raw_peer_urls.len());
+    for url in &raw_peer_urls {
+        sanitized_peer_urls.push(sanitize_peer_uri(url)?);
     }
 
     let ipv4 = input.virtual_ipv4.trim().to_string();
@@ -131,7 +235,7 @@ pub fn summarize_input(input: &EasyTierProfileInput) -> Result<EasyTierSummary, 
         input.network_length
     };
     if !dhcp && !is_valid_ipv4(&ipv4) {
-        return Err(format!("无效的虚拟 IPv4 地址: {ipv4}"));
+        return Err("无效的虚拟 IPv4 地址".to_string());
     }
 
     let mtu = input.mtu.unwrap_or(1380).clamp(576, 1500);
@@ -142,8 +246,8 @@ pub fn summarize_input(input: &EasyTierProfileInput) -> Result<EasyTierSummary, 
         dhcp,
         virtual_ipv4: if dhcp { String::new() } else { ipv4 },
         network_length: net_len,
-        peer_count: peer_urls.len(),
-        peer_urls,
+        peer_count: sanitized_peer_urls.len(),
+        peer_urls: sanitized_peer_urls,
         hostname: input.hostname.trim().to_string(),
         proxy_cidrs: input
             .proxy_cidrs
@@ -163,6 +267,12 @@ pub fn summarize_input(input: &EasyTierProfileInput) -> Result<EasyTierSummary, 
 
 pub fn build_toml_from_input(input: &EasyTierProfileInput) -> Result<String, String> {
     let summary = summarize_input(input)?;
+    let raw_peer_urls: Vec<String> = input
+        .peer_urls
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
     let mut lines: Vec<String> = Vec::new();
     if !summary.hostname.is_empty() {
         lines.push(format!("hostname = \"{}\"", escape_toml(&summary.hostname)));
@@ -188,7 +298,8 @@ pub fn build_toml_from_input(input: &EasyTierProfileInput) -> Result<String, Str
             escape_toml(&input.network_secret)
         ));
     }
-    for url in &summary.peer_urls {
+    // Preserve full original peer URIs inside the encrypted TOML only.
+    for url in &raw_peer_urls {
         lines.push(String::new());
         lines.push("[[peer]]".to_string());
         lines.push(format!("uri = \"{}\"", escape_toml(url)));
@@ -219,51 +330,96 @@ pub fn build_toml_from_input(input: &EasyTierProfileInput) -> Result<String, Str
 }
 
 fn parse_toml_summary(toml_text: &str) -> Result<EasyTierSummary, String> {
+    let table = validate_toml_strict(toml_text)?;
     let mut summary = EasyTierSummary {
         dhcp: true,
         network_length: 24,
         mtu: 1380,
         ..Default::default()
     };
-    let mut section = String::new();
-    for raw_line in toml_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+
+    if let Some(ni) = table.get("network_identity").and_then(|v| v.as_table()) {
+        if let Some(name) = ni.get("network_name").and_then(|v| v.as_str()) {
+            summary.network_name = name.trim().to_string();
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.trim_matches(|c| c == '[' || c == ']').trim().to_ascii_lowercase();
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim().trim_matches('"').trim_matches('\'');
-        match (section.as_str(), key.as_str()) {
-            ("network_identity", "network_name") => summary.network_name = val.to_string(),
-            ("network_identity", "network_secret") => summary.has_secret = !val.is_empty(),
-            ("", "hostname") => summary.hostname = val.to_string(),
-            ("", "dhcp") => summary.dhcp = val.eq_ignore_ascii_case("true"),
-            ("", "ipv4") => {
-                if let Some((ip, len)) = val.split_once('/') {
-                    summary.virtual_ipv4 = ip.trim().to_string();
-                    summary.network_length = len.trim().parse::<u8>().unwrap_or(24);
-                } else {
-                    summary.virtual_ipv4 = val.to_string();
-                }
-                summary.dhcp = false;
+        if let Some(secret) = ni.get("network_secret") {
+            match secret.as_str() {
+                Some(s) => summary.has_secret = !s.is_empty(),
+                None => return Err("TOML 配置中 network_secret 必须是字符串".to_string()),
             }
-            ("peer", "uri") if !val.is_empty() => summary.peer_urls.push(val.to_string()),
-            ("proxy_network", "cidr") if !val.is_empty() => summary.proxy_cidrs.push(val.to_string()),
-            ("flags", "mtu") => {
-                if let Ok(m) = val.parse::<u16>() {
-                    summary.mtu = m.clamp(576, 1500);
-                }
-            }
-            _ => {}
         }
     }
+
+    if let Some(hostname) = table.get("hostname").and_then(|v| v.as_str()) {
+        summary.hostname = hostname.trim().to_string();
+    }
+    if let Some(dhcp) = table.get("dhcp").and_then(|v| v.as_bool()) {
+        summary.dhcp = dhcp;
+    }
+    if let Some(ipv4_raw) = table.get("ipv4").and_then(|v| v.as_str()) {
+        let trimmed = ipv4_raw.trim();
+        if !trimmed.is_empty() {
+            let (ip, len) = match trimmed.split_once('/') {
+                Some((i, l)) => {
+                    let prefix = l
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|_| "TOML 配置中 ipv4 前缀长度无效".to_string())?;
+                    if prefix == 0 || prefix > 32 {
+                        return Err("TOML 配置中 ipv4 前缀长度无效".to_string());
+                    }
+                    (i.trim(), prefix)
+                }
+                None => (trimmed, 24u8),
+            };
+            if !is_valid_ipv4(ip) {
+                return Err("TOML 配置中 ipv4 地址无效".to_string());
+            }
+            summary.virtual_ipv4 = ip.to_string();
+            summary.network_length = len;
+            summary.dhcp = false;
+        }
+    }
+
+    if let Some(peers) = table.get("peer").and_then(|v| v.as_array()) {
+        for peer in peers {
+            if let Some(uri) = peer.get("uri").and_then(|v| v.as_str()) {
+                let t = uri.trim();
+                if !t.is_empty() {
+                    summary.peer_urls.push(sanitize_peer_uri(t)?);
+                }
+            }
+        }
+    }
+
+    if let Some(proxies) = table.get("proxy_network").and_then(|v| v.as_array()) {
+        for p in proxies {
+            if let Some(cidr) = p.get("cidr").and_then(|v| v.as_str()) {
+                let t = cidr.trim();
+                if !t.is_empty() {
+                    summary.proxy_cidrs.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(flags) = table.get("flags").and_then(|v| v.as_table()) {
+        if let Some(mtu_val) = flags.get("mtu").and_then(|v| v.as_integer()) {
+            let clamped = mtu_val.clamp(576, 1500) as u16;
+            summary.mtu = clamped;
+        }
+        if let Some(routes) = flags.get("manual_routes").and_then(|v| v.as_array()) {
+            for r in routes {
+                if let Some(rs) = r.as_str() {
+                    let t = rs.trim();
+                    if !t.is_empty() {
+                        summary.routes.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     if summary.network_name.is_empty() {
         return Err("TOML 配置中缺少 [network_identity] network_name".to_string());
     }
@@ -355,5 +511,67 @@ uri = "udp://relay.example.com:11010"
         assert_eq!(classify_conn_type(1, false), "p2p");
         assert_eq!(classify_conn_type(2, true), "p2p");
         assert_eq!(classify_conn_type(2, false), "relay");
+    }
+
+    #[test]
+    fn sanitizes_peer_uri_userinfo_query_fragment() {
+        assert_eq!(
+            sanitize_peer_uri("tcp://admin:s3cr3t@relay.example.com:11010/path?token=abc#frag")
+                .unwrap(),
+            "tcp://relay.example.com:11010"
+        );
+        assert_eq!(
+            sanitize_peer_uri("wss://user:pw@[2001:db8::1]:11011?k=v").unwrap(),
+            "wss://[2001:db8::1]:11011"
+        );
+        assert_eq!(
+            sanitize_peer_uri("udp://relay.example.com").unwrap(),
+            "udp://relay.example.com"
+        );
+        assert!(sanitize_peer_uri("user:pass@relay.example.com:11010").is_err());
+
+        let json = r#"{
+            "networkName": "home-nas",
+            "networkSecret": "sec",
+            "peerUrls": ["tcp://alice:pw999@peer.example.com:11010?token=tok888#x"]
+        }"#;
+        let (summary, toml) = parse_easytier_input(json).expect("valid json");
+        assert_eq!(summary.peer_urls, vec!["tcp://peer.example.com:11010"]);
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_json.contains("pw999"));
+        assert!(!summary_json.contains("tok888"));
+        // Full URI stays preserved inside encrypted TOML payload only.
+        assert!(toml.contains("alice:pw999@peer.example.com:11010?token=tok888#x"));
+
+        let raw_toml = r#"
+[network_identity]
+network_name = "corp"
+network_secret = "sec"
+[[peer]]
+uri = "tcp://bob:hidden@gw.example.com:11010?token=secret_tok"
+"#;
+        let (toml_summary, _) = parse_easytier_input(raw_toml).expect("valid toml");
+        assert_eq!(toml_summary.peer_urls, vec!["tcp://gw.example.com:11010"]);
+        let tj = serde_json::to_string(&toml_summary).unwrap();
+        assert!(!tj.contains("hidden"));
+        assert!(!tj.contains("secret_tok"));
+    }
+
+    #[test]
+    fn strict_toml_rejects_broken_secret_line_without_leaking_source() {
+        let broken = "[network_identity]\nnetwork_name = \"corp\"\nnetwork_secret = \"MY_TOP_SECRET_123\n";
+        let err = parse_easytier_input(broken).expect_err("must reject unclosed quote");
+        assert!(err.contains("TOML 语法错误"), "unexpected err: {err}");
+        assert!(err.contains("第 3 行"), "missing line number: {err}");
+        assert!(!err.contains("MY_TOP_SECRET_123"), "leaked secret: {err}");
+        assert!(!err.contains("network_secret"), "leaked key name: {err}");
+    }
+
+    #[test]
+    fn json_syntax_error_does_not_leak_secret_value() {
+        let bad_json = "{\"networkName\":\"a\",\"networkSecret\":\"LEAK_ME_999\"";
+        let err = parse_easytier_input(bad_json).expect_err("must reject bad json");
+        assert!(!err.contains("LEAK_ME_999"), "leaked secret: {err}");
+        assert!(err.contains("EasyTier JSON 配置无效"), "unexpected err: {err}");
     }
 }

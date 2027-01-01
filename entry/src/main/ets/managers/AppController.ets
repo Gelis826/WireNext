@@ -507,9 +507,14 @@ export class AppController {
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&
       this.keepAlive
     ) {
+      const transitionedFromLive = this.isLiveState(prevState);
       this.repo?.setRunningHint(false);
       this.keepAlive.stop();
       this.store.keepAliveRunning = false;
+      // Cleanly release terminal/failed native handle so same-ID retry starts fresh (P1 #2).
+      if (transitionedFromLive && !this.store.actionBusy && snap.activeTunnelId.length > 0) {
+        this.vpnClient?.stopTunnel().catch(() => {});
+      }
     }
   }
 
@@ -610,6 +615,7 @@ export class AppController {
       const errMsg = this.store.telemetry.errorMessage || '隧道启动失败';
       this.store.telemetry.state = TunnelState.FAILED;
       this.store.telemetry.errorMessage = errMsg;
+      await this.vpnClient.stopTunnel().catch(() => {});
       await this.repo.setRunningHint(false);
       await this.keepAlive?.stop();
       this.store.keepAliveRunning = false;

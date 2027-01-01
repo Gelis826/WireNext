@@ -166,6 +166,7 @@ struct SharedState {
     connected_at_sec: AtomicU64,
     stop_flag: AtomicBool,
     event_cb: AtomicPtr<()>,
+    finished: AtomicBool,
     tun_spec: Mutex<PendingTunSpec>,
     tun_fd_wait: (Mutex<Option<i32>>, Condvar),
 }
@@ -182,6 +183,7 @@ impl SharedState {
             connected_at_sec: AtomicU64::new(0),
             stop_flag: AtomicBool::new(false),
             event_cb: AtomicPtr::new(std::ptr::null_mut()),
+            finished: AtomicBool::new(false),
             tun_spec: Mutex::new(PendingTunSpec::default()),
             tun_fd_wait: (Mutex::new(None), Condvar::new()),
         }
@@ -619,8 +621,12 @@ impl OvpnSession {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
-        if self.worker.is_some() {
-            return Err("OpenVPN 会话已启动".to_string());
+        let cur = TunnelState::from_i32(self.shared.state.load(Ordering::SeqCst));
+        if self.worker.is_some()
+            || self.shared.finished.load(Ordering::Acquire)
+            || cur == TunnelState::Failed
+        {
+            return Err("OpenVPN 会话已启动或已处于终态，请先停止后重试".to_string());
         }
         self.shared.stop_flag.store(false, Ordering::SeqCst);
         self.shared.set_state(TunnelState::Connecting);
@@ -653,11 +659,19 @@ impl OvpnSession {
                         }
                     }
                 }
+                shared.finished.store(true, Ordering::Release);
+                shared.provide_tun_fd(-1);
+                ohos_netconn::disable_socket_protect();
             })
             .map_err(|e| format!("启动 OpenVPN 线程失败: {e}"))?;
 
         self.worker = Some(worker);
         Ok(())
+    }
+
+    pub fn is_live(&self) -> bool {
+        let st = TunnelState::from_i32(self.shared.state.load(Ordering::SeqCst));
+        !self.shared.finished.load(Ordering::Acquire) && is_live_state(st)
     }
 
     pub fn provide_tun_fd(&self, tun_fd: i32) {
@@ -748,4 +762,43 @@ fn now_epoch_sec() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Returns true only while the session is actively preparing, connecting, connected, or reconnecting.
+pub fn is_live_state(state: TunnelState) -> bool {
+    matches!(
+        state,
+        TunnelState::Preparing
+            | TunnelState::Connecting
+            | TunnelState::Connected
+            | TunnelState::Reconnecting
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_and_failed_states_are_not_live() {
+        assert!(!is_live_state(TunnelState::Disconnected));
+        assert!(!is_live_state(TunnelState::Stopping));
+        assert!(!is_live_state(TunnelState::Failed));
+        assert!(is_live_state(TunnelState::Preparing));
+        assert!(is_live_state(TunnelState::Connecting));
+        assert!(is_live_state(TunnelState::Connected));
+        assert!(is_live_state(TunnelState::Reconnecting));
+    }
+
+    #[test]
+    fn shared_state_blocks_restart_after_finished_or_failed() {
+        let shared = SharedState::new(1);
+        shared.set_error(-401, "AUTH_FAILED");
+        shared.set_state(TunnelState::Failed);
+        shared.finished.store(true, Ordering::Release);
+        assert!(!is_live_state(TunnelState::from_i32(
+            shared.state.load(Ordering::SeqCst)
+        )));
+        assert!(shared.wait_for_tun_fd(Duration::from_millis(5)).is_none());
+    }
 }

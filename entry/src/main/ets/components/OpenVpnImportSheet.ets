@@ -15,6 +15,7 @@ export struct OpenVpnImportSheet {
   @Event onSaveImport: (name: string, ovpnText: string, creds: OvpnCredentialsPayload) => Promise<void> = async () => {};
   @Event onSaveCredentials: (creds: OvpnCredentialsPayload) => Promise<void> = async () => {};
   @Event onCancel: () => void = () => {};
+  @Event onDirtyChange: (dirty: boolean) => void = () => {};
 
   @Local profileName: string = '';
   @Local username: string = '';
@@ -114,7 +115,7 @@ export struct OpenVpnImportSheet {
                 .backgroundColor($r('app.color.surface_subtle'))
                 .fontColor($r('app.color.text_primary'))
                 .placeholderColor($r('app.color.text_tertiary'))
-                .onChange((v: string) => { this.profileName = v; })
+                .onChange((v: string) => { this.profileName = v; this.onDirtyChange(true); })
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
@@ -131,7 +132,7 @@ export struct OpenVpnImportSheet {
                 .backgroundColor($r('app.color.surface_subtle'))
                 .fontColor($r('app.color.text_primary'))
                 .placeholderColor($r('app.color.text_tertiary'))
-                .onChange((v: string) => { this.username = v; })
+                .onChange((v: string) => { this.username = v; this.onDirtyChange(true); })
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
@@ -147,7 +148,7 @@ export struct OpenVpnImportSheet {
                 .backgroundColor($r('app.color.surface_subtle'))
                 .fontColor($r('app.color.text_primary'))
                 .placeholderColor($r('app.color.text_tertiary'))
-                .onChange((v: string) => { this.password = v; })
+                .onChange((v: string) => { this.password = v; this.onDirtyChange(true); })
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
@@ -165,7 +166,7 @@ export struct OpenVpnImportSheet {
                 .backgroundColor($r('app.color.surface_subtle'))
                 .fontColor($r('app.color.text_primary'))
                 .placeholderColor($r('app.color.text_tertiary'))
-                .onChange((v: string) => { this.keyPassword = v; })
+                .onChange((v: string) => { this.keyPassword = v; this.onDirtyChange(true); })
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)

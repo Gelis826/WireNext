@@ -125,6 +125,17 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private recovering: boolean = false;
   private dynamicTunLock: AsyncLock = new AsyncLock();
   private hasCreatedDynamicTun: boolean = false;
+  private sessionGen: number = 0;
+  private tunOwnerGen: number = 0;
+
+  private isLiveState(state: number): boolean {
+    return (
+      state === TunnelState.PREPARING ||
+      state === TunnelState.CONNECTING ||
+      state === TunnelState.CONNECTED ||
+      state === TunnelState.RECONNECTING
+    );
+  }
 
   onCreate(_want: Want): void {
     hilog.info(DOMAIN, TAG, 'VpnExtAbility created (wg=%{public}s)', wg.getVersion());
@@ -188,15 +199,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return { ok: false, error: '未指定隧道 ID' };
       }
       if (this.nativeHandle > 0 && this.activeTunnelId === tunnelId) {
-        return { ok: true, error: '' };
-      }
-      if (this.nativeHandle > 0) {
-        await this.teardownLocked();
+        // Refresh native state before deciding idempotent reuse (P1 #2).
+        const snap = this.getStatsSnapshot();
+        if (this.isLiveState(snap.state)) {
+          return { ok: true, error: '' };
+        }
+        await this.teardownLocked(false);
+      } else if (this.nativeHandle > 0) {
+        await this.teardownLocked(false);
       }
       await this.bringUpLocked(tunnelId);
       return { ok: true, error: '' };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : JSON.stringify(err);
+      const msg = this.sanitizeErrorForLog(err instanceof Error ? err.message : JSON.stringify(err));
       hilog.error(DOMAIN, TAG, 'startByTunnelId failed: %{public}s', msg);
       this.lastError = msg;
       this.currentState = TunnelState.FAILED;
@@ -205,6 +220,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     } finally {
       release();
     }
+  }
+
+  private sanitizeErrorForLog(raw: string): string {
+    const lower = raw.toLowerCase();
+    if (lower.includes('network_secret') || lower.includes('toml parse error')) {
+      return '配置参数无效（详情已脱敏）';
+    }
+    return raw;
   }
 
   async stopActiveTunnel(): Promise<RpcActionResult> {
@@ -222,6 +245,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   private async bringUpLocked(tunnelId: string): Promise<void> {
+    this.sessionGen += 1;
+    const expectedGen = this.sessionGen;
     this.currentState = TunnelState.PREPARING;
     this.lastError = '';
     this.activeTunnelId = tunnelId;
@@ -229,12 +254,15 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const appFilesDir = this.context.getApplicationContext().filesDir;
     const repo = new ProfileRepository(appFilesDir);
     const profiles = await repo.list();
+    if (expectedGen !== this.sessionGen) {
+      return;
+    }
     const meta = profiles.find((p) => p.id === tunnelId);
     const protocol: TunnelProtocol = normalizeProtocol(meta?.protocol);
     this.activeProtocol = protocol;
 
     if (protocol === 'openvpn' || protocol === 'easytier') {
-      await this.bringUpDynamicLocked(tunnelId, protocol, appFilesDir);
+      await this.bringUpDynamicLocked(tunnelId, protocol, appFilesDir, expectedGen);
       return;
     }
 
@@ -330,15 +358,25 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private async bringUpDynamicLocked(
     tunnelId: string,
     protocol: TunnelProtocol,
-    appFilesDir: string
+    appFilesDir: string,
+    expectedGen: number
   ): Promise<void> {
     const vault = new SecretVault(appFilesDir);
     const secretText = await vault.loadDecryptedConfig(tunnelId);
+    if (expectedGen !== this.sessionGen) {
+      return;
+    }
     const physicalNetId = await this.queryPhysicalNetIdHint();
+    if (expectedGen !== this.sessionGen) {
+      return;
+    }
 
     let optionsJson: string = JSON.stringify({ physicalNetId: physicalNetId });
     if (protocol === 'openvpn') {
       const credsRaw = await vault.loadDecryptedCredentials(tunnelId);
+      if (expectedGen !== this.sessionGen) {
+        return;
+      }
       if (credsRaw) {
         try {
           const creds = JSON.parse(credsRaw) as OvpnCredentialsPayload;
@@ -360,37 +398,46 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const prepRaw = await wg.prepareSession(protocol, secretText, optionsJson);
     const prep = JSON.parse(prepRaw) as PrepareSessionResponse;
     if (!prep.ok || prep.handle <= 0) {
-      throw new Error(prep.error || `初始化 ${protocol} 引擎失败`);
+      throw new Error(this.sanitizeErrorForLog(prep.error || `初始化 ${protocol} 引擎失败`));
+    }
+    if (expectedGen !== this.sessionGen) {
+      await wg.stopSession(prep.handle);
+      return;
     }
     this.nativeHandle = prep.handle;
 
     const sessionHandle = prep.handle;
     wg.registerSessionEventCb(sessionHandle, (eventType: string, payloadJson: string) => {
-      this.handleDynamicSessionEvent(sessionHandle, protocol, eventType, payloadJson);
+      this.handleDynamicSessionEvent(sessionHandle, expectedGen, protocol, eventType, payloadJson);
     });
 
     this.currentState = TunnelState.CONNECTING;
     const startRaw = await wg.startSession(sessionHandle);
     const startRes = JSON.parse(startRaw) as BasicNativeResponse;
     if (!startRes.ok) {
-      throw new Error(startRes.error || `启动 ${protocol} 会话失败`);
+      throw new Error(this.sanitizeErrorForLog(startRes.error || `启动 ${protocol} 会话失败`));
+    }
+    if (expectedGen !== this.sessionGen) {
+      return;
     }
 
     this.watchNetwork();
-    hilog.info(DOMAIN, TAG, '%{public}s dynamic session started handle=%{public}d', protocol, sessionHandle);
+    hilog.info(DOMAIN, TAG, '%{public}s dynamic session started handle=%{public}d gen=%{public}d',
+      protocol, sessionHandle, expectedGen);
   }
 
   private handleDynamicSessionEvent(
     sessionHandle: number,
+    expectedGen: number,
     protocol: TunnelProtocol,
     eventType: string,
     payloadJson: string
   ): void {
-    if (this.nativeHandle !== sessionHandle) {
+    if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle) {
       return;
     }
     if (eventType === 'tun_spec_ready') {
-      this.applyDynamicTunSpec(sessionHandle, protocol, payloadJson);
+      this.applyDynamicTunSpec(sessionHandle, expectedGen, protocol, payloadJson);
     } else if (eventType === 'state_changed') {
       try {
         const parsed = JSON.parse(payloadJson) as Record<string, Object>;
@@ -402,9 +449,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     } else if (eventType === 'auth_failed' || eventType === 'error') {
       try {
         const parsed = JSON.parse(payloadJson) as Record<string, Object>;
-        const msg = String(parsed['message'] ?? '');
-        if (msg) {
-          this.lastError = msg;
+        const rawMsg = String(parsed['message'] ?? '');
+        if (rawMsg) {
+          this.lastError = this.sanitizeErrorForLog(rawMsg);
         }
       } catch (_) {}
       if (eventType === 'auth_failed') {
@@ -413,42 +460,93 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  private async stopFailedDynamicSession(sessionHandle: number, expectedGen: number, errMsg: string): Promise<void> {
+    const release = await this.lock.acquire();
+    try {
+      if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle) {
+        return;
+      }
+      this.lastError = this.sanitizeErrorForLog(errMsg);
+      this.currentState = TunnelState.FAILED;
+      await this.teardownLocked(true);
+    } finally {
+      release();
+    }
+  }
+
   private async applyDynamicTunSpec(
     sessionHandle: number,
+    expectedGen: number,
     protocol: TunnelProtocol,
     payloadJson: string
   ): Promise<void> {
     const release = await this.dynamicTunLock.acquire();
+    let createdLocal = false;
     try {
-      if (this.nativeHandle !== sessionHandle || !this.vpnConnection) {
+      if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle || !this.vpnConnection) {
         return;
       }
       const spec = JSON.parse(payloadJson) as PendingTunSpec;
       const vpnConfig = this.buildVpnConfigFromSpec(spec);
 
-      // Rebuild TUN only when EasyTier DHCP/routes change after initial attach
-      if (this.hasCreatedDynamicTun && protocol === 'easytier') {
+      // Rebuild TUN only when EasyTier DHCP/routes change after initial attach owned by this gen
+      if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen && protocol === 'easytier') {
         try {
           await this.vpnConnection.destroy();
         } catch (_) {}
+        this.hasCreatedDynamicTun = false;
+        this.tunOwnerGen = 0;
       }
 
-      const tunFd = await this.vpnConnection.create(vpnConfig);
-      if (this.nativeHandle !== sessionHandle) {
+      if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle || !this.vpnConnection) {
+        return;
+      }
+
+      const localConn = this.vpnConnection;
+      const tunFd = await localConn.create(vpnConfig);
+      createdLocal = tunFd >= 0;
+
+      // Re-check session generation after await so stale callbacks NEVER touch a newer session (P1 #1).
+      if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle) {
+        if (createdLocal && this.tunOwnerGen !== this.sessionGen) {
+          try {
+            await localConn.destroy();
+          } catch (_) {}
+        }
+        return;
+      }
+
+      if (tunFd < 0) {
+        throw new Error('系统创建 TUN 虚拟网卡失败');
+      }
+
+      this.hasCreatedDynamicTun = true;
+      this.tunOwnerGen = expectedGen;
+
+      const rc = wg.provideTunFd(sessionHandle, tunFd);
+      hilog.info(DOMAIN, TAG, '%{public}s dynamic TUN created fd=%{public}d mtu=%{public}d routes=%{public}d provideRc=%{public}d gen=%{public}d',
+        protocol, tunFd, vpnConfig.mtu ?? DEFAULT_MTU, vpnConfig.routes?.length ?? 0, rc, expectedGen);
+      if (rc !== 0) {
+        throw new Error(`交付 TUN 句柄失败（code=${rc}）`);
+      }
+    } catch (err) {
+      const msg = this.sanitizeErrorForLog(err instanceof Error ? err.message : JSON.stringify(err));
+      hilog.error(DOMAIN, TAG, 'applyDynamicTunSpec failed: %{public}s', msg);
+      if (createdLocal && this.tunOwnerGen === expectedGen && this.vpnConnection) {
         try {
           await this.vpnConnection.destroy();
         } catch (_) {}
-        return;
+        this.hasCreatedDynamicTun = false;
+        this.tunOwnerGen = 0;
       }
-      this.hasCreatedDynamicTun = true;
-      const rc = wg.provideTunFd(sessionHandle, tunFd);
-      hilog.info(DOMAIN, TAG, '%{public}s dynamic TUN created fd=%{public}d mtu=%{public}d routes=%{public}d provideRc=%{public}d',
-        protocol, tunFd, vpnConfig.mtu ?? DEFAULT_MTU, vpnConfig.routes?.length ?? 0, rc);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : JSON.stringify(err);
-      hilog.error(DOMAIN, TAG, 'applyDynamicTunSpec failed: %{public}s', msg);
-      this.lastError = msg;
-      wg.provideTunFd(sessionHandle, -1);
+      if (this.sessionGen === expectedGen && this.nativeHandle === sessionHandle) {
+        this.lastError = msg;
+        this.currentState = TunnelState.FAILED;
+        try {
+          wg.provideTunFd(sessionHandle, -1);
+        } catch (_) {}
+        this.stopFailedDynamicSession(sessionHandle, expectedGen, msg);
+      }
     } finally {
       release();
     }
@@ -515,37 +613,46 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   private async teardownLocked(preserveFailed: boolean = false): Promise<void> {
+    // Bump generation FIRST so any in-flight dynamic TUN callback immediately becomes stale (P1 #1).
+    this.sessionGen += 1;
     this.unwatchNetwork();
     const handle = this.nativeHandle;
+    const protocol = this.activeProtocol;
     this.nativeHandle = 0;
 
-    // 1. Stop Rust thread FIRST (eventfd wakeup + join) before destroying TUN
+    // 1. Stop Rust thread FIRST (eventfd / condvar wakeup + join) before waiting/destroying TUN
     if (handle > 0) {
       this.currentState = TunnelState.STOPPING;
       try {
-        if (this.activeProtocol === 'wireguard') {
+        if (protocol === 'wireguard') {
           await wg.stopTunnel(handle);
         } else {
           await wg.stopSession(handle);
         }
         hilog.info(DOMAIN, TAG, 'Rust session handle=%{public}d (%{public}s) stopped and joined',
-          handle, this.activeProtocol);
+          handle, protocol);
       } catch (err) {
         hilog.warn(DOMAIN, TAG, 'stopSession err: %{public}s', JSON.stringify(err));
       }
     }
 
-    // 2. Destroy system TUN interface (ArkTS owns tunFd lifecycle)
-    if (this.vpnConnection) {
-      try {
-        await this.vpnConnection.destroy();
-        hilog.info(DOMAIN, TAG, 'VpnConnection destroyed');
-      } catch (err) {
-        hilog.debug(DOMAIN, TAG, 'vpnConnection.destroy skipped: %{public}s', JSON.stringify(err));
+    // 2. Drain any in-flight applyDynamicTunSpec before destroying system TUN interface
+    const releaseDyn = await this.dynamicTunLock.acquire();
+    try {
+      if (this.vpnConnection) {
+        try {
+          await this.vpnConnection.destroy();
+          hilog.info(DOMAIN, TAG, 'VpnConnection destroyed');
+        } catch (err) {
+          hilog.debug(DOMAIN, TAG, 'vpnConnection.destroy skipped: %{public}s', JSON.stringify(err));
+        }
       }
+      this.hasCreatedDynamicTun = false;
+      this.tunOwnerGen = 0;
+    } finally {
+      releaseDyn();
     }
 
-    this.hasCreatedDynamicTun = false;
     this.activeProtocol = 'wireguard';
     this.activeSummary = null;
     this.lastResolvedKey = '';

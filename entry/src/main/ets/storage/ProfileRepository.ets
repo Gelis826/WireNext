@@ -145,6 +145,51 @@ export function extractDraftFromConf(name: string, confText: string): ManualTunn
 }
 
 /**
+ * Strip userinfo (`user:pass@`), path, query (`?token=...`), and fragment (`#...`)
+ * from an EasyTier peer URI before writing plaintext metadata to `profiles.json`.
+ */
+export function sanitizePeerUri(raw: string): string {
+  const trimmed = raw.trim();
+  const sepIdx = trimmed.indexOf('://');
+  if (sepIdx <= 0) {
+    return trimmed;
+  }
+  const scheme = trimmed.slice(0, sepIdx).toLowerCase();
+  const rest = trimmed.slice(sepIdx + 3);
+  let authorityEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch === '/' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authorityEnd);
+  const atIdx = authority.lastIndexOf('@');
+  const hostPort = (atIdx >= 0 ? authority.slice(atIdx + 1) : authority).trim();
+  return hostPort.length > 0 ? `${scheme}://${hostPort}` : '';
+}
+
+function sanitizeEasyTierSummary(raw: EasyTierSummaryMeta): EasyTierSummaryMeta {
+  const safePeers = Array.isArray(raw.peerUrls)
+    ? raw.peerUrls.map((u: string): string => sanitizePeerUri(u)).filter((u: string): boolean => u.length > 0)
+    : [];
+  return {
+    networkName: raw.networkName,
+    hasSecret: raw.hasSecret,
+    dhcp: raw.dhcp,
+    virtualIpv4: raw.virtualIpv4,
+    networkLength: raw.networkLength,
+    peerUrls: safePeers,
+    peerCount: safePeers.length > 0 ? safePeers.length : raw.peerCount,
+    hostname: raw.hostname,
+    proxyCidrs: Array.isArray(raw.proxyCidrs) ? raw.proxyCidrs.slice() : [],
+    routes: Array.isArray(raw.routes) ? raw.routes.slice() : [],
+    mtu: raw.mtu,
+  };
+}
+
+/**
  * Single-writer metadata repository in the main UI process.
  * Metadata (`profiles.json`) stores zero secrets; full WireGuard `.conf`
  * payloads are encrypted with HUKS AES-256-GCM via SecretVault.
@@ -178,6 +223,14 @@ export class ProfileRepository {
       }
       return parsed.map((item: StoredProfileMeta): StoredProfileMeta => {
         item.protocol = normalizeProtocol(item.protocol);
+        if (item.protocol === 'easytier') {
+          if (item.endpoint) {
+            item.endpoint = sanitizePeerUri(item.endpoint);
+          }
+          if (item.meshSummary) {
+            item.meshSummary = sanitizeEasyTierSummary(item.meshSummary);
+          }
+        }
         return item;
       });
     } catch (e) {
@@ -250,7 +303,7 @@ export class ProfileRepository {
     if (!cleanName) {
       throw new Error('请输入组网名称');
     }
-    const summary = parsed.summary as EasyTierSummaryMeta;
+    const summary = sanitizeEasyTierSummary(parsed.summary as EasyTierSummaryMeta);
     const now = Date.now();
     const id = `et_${now.toString(36)}_${Math.floor(Math.random() * 100000).toString(36)}`;
     const addresses: string[] = (!summary.dhcp && summary.virtualIpv4)
@@ -265,7 +318,7 @@ export class ProfileRepository {
       dns: [],
       mtu: summary.mtu,
       allowedIps: summary.proxyCidrs.slice(),
-      endpoint: summary.peerUrls.length > 0 ? summary.peerUrls[0] : '',
+      endpoint: summary.peerUrls.length > 0 ? sanitizePeerUri(summary.peerUrls[0]) : '',
       peerCount: summary.peerCount,
       hasPresharedKey: summary.hasSecret,
       meshSummary: summary,

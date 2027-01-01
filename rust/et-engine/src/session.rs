@@ -1,4 +1,6 @@
-use crate::config::{MeshPeerInfo, classify_conn_type, parse_easytier_input};
+use crate::config::{
+    MeshPeerInfo, classify_conn_type, parse_easytier_input, validate_toml_strict,
+};
 use async_trait::async_trait;
 use easytier::common::config::{ConfigLoader, TomlConfigLoader};
 use easytier::common::global_ctx::GlobalCtxEvent;
@@ -213,6 +215,8 @@ struct SharedState {
     mtu: u16,
     last_routes: Mutex<Vec<String>>,
     tun_attached: AtomicBool,
+    tun_ready: AtomicBool,
+    tun_failed: AtomicBool,
 }
 
 impl SharedState {
@@ -230,7 +234,19 @@ impl SharedState {
             mtu,
             last_routes: Mutex::new(Vec::new()),
             tun_attached: AtomicBool::new(false),
+            tun_ready: AtomicBool::new(false),
+            tun_failed: AtomicBool::new(false),
         }
+    }
+
+    fn set_error(&self, code: i32, msg: impl Into<String>) {
+        let safe = sanitize_runtime_error(&msg.into());
+        self.error_code.store(code, Ordering::SeqCst);
+        if let Ok(mut guard) = self.error_message.lock() {
+            *guard = safe.clone();
+        }
+        let payload = serde_json::json!({ "code": code, "message": safe }).to_string();
+        self.emit_event("error", &payload);
     }
 
     fn set_state(&self, st: TunnelState) {
@@ -332,9 +348,11 @@ pub struct EasyTierSession {
 impl EasyTierSession {
     pub fn prepare(handle: u64, raw_config: &str, physical_net_id: i32) -> Result<Self, String> {
         let (summary, toml_text) = parse_easytier_input(raw_config)?;
-        // Validate via upstream TomlConfigLoader so syntax errors fail early
+        // Validate strict TOML syntax first so upstream error diagnostics can never leak secrets.
+        let _ = validate_toml_strict(&toml_text)?;
+        // Also validate via upstream TomlConfigLoader, mapping any error to a secret-free message.
         let _ = TomlConfigLoader::new_from_str(&toml_text)
-            .map_err(|e| format!("EasyTier 配置解析失败: {e}"))?;
+            .map_err(|_| "EasyTier 配置校验失败（参数格式无效）".to_string())?;
 
         if physical_net_id > 0 {
             ohos_netconn::set_physical_net_id_hint(physical_net_id);
@@ -372,17 +390,23 @@ impl EasyTierSession {
         if self.instance_id.is_some() {
             return Err("EasyTier 会话已启动".to_string());
         }
+        let _ = validate_toml_strict(&self.toml_text)?;
         let cfg = TomlConfigLoader::new_from_str(&self.toml_text)
-            .map_err(|e| format!("EasyTier 配置加载失败: {e}"))?;
+            .map_err(|_| "EasyTier 配置加载失败（参数格式无效）".to_string())?;
         let id = cfg.get_id();
         self.shared.stop_flag.store(false, Ordering::SeqCst);
+        self.shared.tun_attached.store(false, Ordering::Release);
+        self.shared.tun_ready.store(false, Ordering::Release);
+        self.shared.tun_failed.store(false, Ordering::Release);
         self.shared.set_state(TunnelState::Connecting);
 
         self.manager
             .run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)
             .map_err(|e| {
+                let safe = sanitize_runtime_error(&e.to_string());
+                self.shared.set_error(-1, safe.clone());
                 self.shared.set_state(TunnelState::Failed);
-                format!("启动 EasyTier 实例失败: {e}")
+                format!("启动 EasyTier 实例失败: {safe}")
             })?;
         self.instance_id = Some(id);
 
@@ -441,9 +465,25 @@ impl EasyTierSession {
                                             }
                                         }
                                     }
+                                    GlobalCtxEvent::TunDeviceReady(dev) => {
+                                        shared.tun_ready.store(true, Ordering::Release);
+                                        shared.tun_failed.store(false, Ordering::Release);
+                                        log_msg(4, &format!("[et] TUN device ready: {dev}"));
+                                    }
+                                    GlobalCtxEvent::TunDeviceError(_) => {
+                                        shared.tun_ready.store(false, Ordering::Release);
+                                        shared.tun_failed.store(true, Ordering::Release);
+                                        shared.set_error(-2, "EasyTier 虚拟网卡初始化失败");
+                                        shared.set_state(TunnelState::Failed);
+                                    }
                                     GlobalCtxEvent::PeerConnAdded(_)
                                     | GlobalCtxEvent::PeerAdded(_) => {
-                                        shared.set_state(TunnelState::Connected);
+                                        // Gate Connected on confirmed TunDeviceReady (P1 #3).
+                                        if shared.tun_ready.load(Ordering::Acquire)
+                                            && !shared.tun_failed.load(Ordering::Acquire)
+                                        {
+                                            shared.set_state(TunnelState::Connected);
+                                        }
                                     }
                                     _ => {}
                                 },
@@ -460,18 +500,28 @@ impl EasyTierSession {
     }
 
     /// Borrow `tun_fd` from ArkTS (`close_fd_on_drop(false)` in EasyTier `virtual_nic.rs`).
+    /// Does not mark `tun_ready` until EasyTier emits `GlobalCtxEvent::TunDeviceReady`.
     pub fn provide_tun_fd(&self, tun_fd: i32) -> Result<(), String> {
         let Some(id) = self.instance_id else {
             return Err("EasyTier 实例尚未启动".to_string());
         };
         if tun_fd < 0 {
+            self.shared.tun_ready.store(false, Ordering::Release);
+            self.shared.tun_failed.store(true, Ordering::Release);
+            self.shared.set_error(-2, "无效的 TUN 文件描述符");
+            self.shared.set_state(TunnelState::Failed);
             return Err("无效的 TUN 文件描述符".to_string());
         }
-        self.manager
-            .attach_tun_fd(id, tun_fd)
-            .map_err(|e| format!("EasyTier attach_tun_fd 失败: {e}"))?;
+        self.shared.tun_ready.store(false, Ordering::Release);
+        self.shared.tun_failed.store(false, Ordering::Release);
+        self.manager.attach_tun_fd(id, tun_fd).map_err(|_| {
+            self.shared.tun_failed.store(true, Ordering::Release);
+            self.shared.set_error(-2, "EasyTier 挂载 TUN 句柄失败");
+            self.shared.set_state(TunnelState::Failed);
+            "EasyTier 挂载 TUN 句柄失败".to_string()
+        })?;
         self.shared.tun_attached.store(true, Ordering::Release);
-        log_msg(4, &format!("[et] attached borrowed tunFd={tun_fd} to {id}"));
+        log_msg(4, &format!("[et] queued borrowed tunFd={tun_fd} for {id}"));
         Ok(())
     }
 
@@ -508,7 +558,7 @@ impl EasyTierSession {
                 if let Some(info) = infos.get(&id) {
                     if let Some(ref e) = info.error_msg {
                         if !e.is_empty() {
-                            err_msg = e.clone();
+                            err_msg = sanitize_runtime_error(e);
                         }
                     }
                     if let Some(ref my) = info.my_node_info {
@@ -598,8 +648,16 @@ impl EasyTierSession {
                         });
                     }
 
-                    if info.running && (!mesh_peers.is_empty() || !vip.is_empty()) {
-                        self.shared.set_state(TunnelState::Connected);
+                    let cur = TunnelState::from_i32(self.shared.state.load(Ordering::SeqCst));
+                    let next = compute_et_effective_state(
+                        cur,
+                        info.running,
+                        self.shared.tun_ready.load(Ordering::Acquire),
+                        self.shared.tun_failed.load(Ordering::Acquire),
+                        !mesh_peers.is_empty() || !vip.is_empty(),
+                    );
+                    if next != cur {
+                        self.shared.set_state(next);
                     }
                 }
             }
@@ -698,4 +756,88 @@ fn now_epoch_sec() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Gate EasyTier `Connected` transition strictly on confirmed TUN installation (`tun_ready`).
+pub fn compute_et_effective_state(
+    current: TunnelState,
+    running: bool,
+    tun_ready: bool,
+    tun_failed: bool,
+    has_peer_or_vip: bool,
+) -> TunnelState {
+    if matches!(
+        current,
+        TunnelState::Stopping | TunnelState::Disconnected | TunnelState::Failed
+    ) {
+        return current;
+    }
+    if tun_failed {
+        return TunnelState::Failed;
+    }
+    if running && tun_ready && has_peer_or_vip {
+        return TunnelState::Connected;
+    }
+    if current == TunnelState::Connected && !tun_ready {
+        return TunnelState::Connecting;
+    }
+    current
+}
+
+/// Scrub potential TOML source lines, `network_secret`, or URI credentials from runtime errors.
+pub fn sanitize_runtime_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("network_secret")
+        || lower.contains("toml parse error")
+        || (raw.contains('\n') && raw.contains(" | "))
+    {
+        return "EasyTier 配置或参数无效（详情已脱敏）".to_string();
+    }
+    let single = raw.lines().next().unwrap_or("").trim();
+    if single.contains("://") && single.contains('@') {
+        return "EasyTier 连接节点失败（含凭证的地址已脱敏）".to_string();
+    }
+    single.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_reports_connected_without_tun_ready() {
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Connecting, true, false, false, true),
+            TunnelState::Connecting
+        );
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Connecting, true, true, false, true),
+            TunnelState::Connected
+        );
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Connecting, true, false, true, true),
+            TunnelState::Failed
+        );
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Connected, true, false, false, true),
+            TunnelState::Connecting
+        );
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Failed, true, true, false, true),
+            TunnelState::Failed
+        );
+    }
+
+    #[test]
+    fn scrubs_secret_from_runtime_errors() {
+        let leaked = "TOML parse error at line 5, column 1\n  |\n5 | network_secret = \"top-secret\"\n  |";
+        let scrubbed = sanitize_runtime_error(leaked);
+        assert!(!scrubbed.contains("top-secret"));
+        assert!(!scrubbed.contains("network_secret"));
+
+        let uri_err = "connect failed: tcp://admin:pw123@host:11010?token=xyz";
+        let scrubbed_uri = sanitize_runtime_error(uri_err);
+        assert!(!scrubbed_uri.contains("pw123"));
+        assert!(!scrubbed_uri.contains("token=xyz"));
+    }
 }
