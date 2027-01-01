@@ -6,6 +6,9 @@ export enum VpnRpcCode {
   GET_STATS = 3,
   TRIGGER_RECONNECT = 4,
   PING = 5,
+  GET_PENDING_INTERACTION = 6,
+  SUBMIT_AUTH_RESPONSE = 7,
+  CONFIRM_SERVER_CERT = 8,
 }
 
 export interface RpcActionResult {

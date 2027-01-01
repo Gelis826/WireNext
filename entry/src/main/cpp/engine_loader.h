@@ -14,6 +14,8 @@ enum class EngineProtocol : uint8_t {
     WireGuard = 1,
     OpenVpn = 2,
     EasyTier = 3,
+    Tailscale = 4,
+    OpenConnect = 5,
 };
 
 struct DynamicEngineVTable {
@@ -32,6 +34,12 @@ struct DynamicEngineVTable {
     int32_t (*reconnect_session)(uint64_t) = nullptr;
     char* (*get_stats)(uint64_t) = nullptr;
     int32_t (*stop_session)(uint64_t) = nullptr;
+
+    // Optional extensions (Tailscale / OpenConnect); null on legacy engines
+    void (*set_physical_net_id)(int32_t) = nullptr;
+    int32_t (*submit_auth_response)(uint64_t, const char*) = nullptr;
+    int32_t (*confirm_server_cert)(uint64_t, const char*, int32_t) = nullptr;
+    void (*trim_memory)() = nullptr;
 };
 
 EngineProtocol ParseProtocolName(const std::string& name);

@@ -6,13 +6,18 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import AbilityConstant from '@ohos.app.ability.AbilityConstant';
 import wg from 'libwg.so';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import {
   BasicNativeResponse,
   ConfigSummary,
   createEmptyStats,
   normalizeProtocol,
+  OcAuthChallengePayload,
+  OcCertConfirmPayload,
+  OcCredentialsPayload,
   OvpnCredentialsPayload,
   ParseConfigResponse,
+  PendingInteractionPayload,
   PendingTunSpec,
   PrepareSessionResponse,
   PrepareTunnelResponse,
@@ -103,6 +108,21 @@ class VpnServiceStub extends rpc.RemoteObject {
         return true;
       });
     }
+    if (code === VpnRpcCode.GET_PENDING_INTERACTION) {
+      reply.writeString(JSON.stringify(this.owner.getPendingInteraction()));
+      return true;
+    }
+    if (code === VpnRpcCode.SUBMIT_AUTH_RESPONSE) {
+      const responseJson = data.readString();
+      reply.writeString(JSON.stringify(this.owner.submitAuthResponse(responseJson)));
+      return true;
+    }
+    if (code === VpnRpcCode.CONFIRM_SERVER_CERT) {
+      const sha256 = data.readString();
+      const trust = data.readInt() === 1;
+      reply.writeString(JSON.stringify(this.owner.confirmServerCert(sha256, trust)));
+      return true;
+    }
     return false;
   }
 }
@@ -127,6 +147,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private hasCreatedDynamicTun: boolean = false;
   private sessionGen: number = 0;
   private tunOwnerGen: number = 0;
+  private pendingInteraction: PendingInteractionPayload = { kind: 'none', tunnelId: '' };
+  private tempCertFiles: string[] = [];
 
   private isLiveState(state: number): boolean {
     return (
@@ -157,6 +179,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     hilog.warn(DOMAIN, TAG, 'onMemoryLevel=%{public}d', level);
+    if (this.activeProtocol === 'tailscale') {
+      try {
+        wg.trimEngineMemory('tailscale');
+      } catch (_) {}
+    }
   }
 
   onDestroy(): void {
@@ -222,12 +249,51 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  getPendingInteraction(): PendingInteractionPayload {
+    return this.pendingInteraction;
+  }
+
+  submitAuthResponse(responseJson: string): RpcActionResult {
+    if (this.nativeHandle <= 0) {
+      return { ok: false, error: '当前无活动会话' };
+    }
+    const rc = wg.submitSessionAuthResponse(this.nativeHandle, responseJson);
+    if (rc === 0) {
+      this.pendingInteraction = { kind: 'none', tunnelId: '' };
+      return { ok: true, error: '' };
+    }
+    return { ok: false, error: `提交认证响应失败（code=${rc}）` };
+  }
+
+  confirmServerCert(sha256: string, trust: boolean): RpcActionResult {
+    if (this.nativeHandle <= 0) {
+      return { ok: false, error: '当前无活动会话' };
+    }
+    const rc = wg.confirmSessionServerCert(this.nativeHandle, sha256, trust);
+    if (rc === 0) {
+      this.pendingInteraction = { kind: 'none', tunnelId: '' };
+      if (trust && this.activeProtocol === 'openconnect' && this.activeTunnelId) {
+        const appFilesDir = this.context.getApplicationContext().filesDir;
+        const repo = new ProfileRepository(appFilesDir);
+        repo.updateOpenConnectTrustedCert(this.activeTunnelId, sha256).catch(() => {});
+      }
+      return { ok: true, error: '' };
+    }
+    return { ok: false, error: `确认证书失败（code=${rc}）` };
+  }
+
   private sanitizeErrorForLog(raw: string): string {
-    const lower = raw.toLowerCase();
+    let s = raw;
+    const lower = s.toLowerCase();
     if (lower.includes('network_secret') || lower.includes('toml parse error')) {
       return '配置参数无效（详情已脱敏）';
     }
-    return raw;
+    s = s.replace(/tskey-[a-z0-9_-]+/gi, 'tskey-***');
+    s = s.replace(/(nodekey|privkey|mkey|discokey):[a-z0-9+/=_-]+/gi, '$1:***');
+    s = s.replace(/bearer\s+[a-z0-9._~+/=-]+/gi, 'Bearer ***');
+    s = s.replace(/\b(authkey|auth_key|password|passcode|otp|cookie|webvpn|token|secret)\s*([=:])\s*[^\s;,&"'\}]+/gi, '$1$2***');
+    s = s.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1***@');
+    return s;
   }
 
   async stopActiveTunnel(): Promise<RpcActionResult> {
@@ -261,7 +327,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const protocol: TunnelProtocol = normalizeProtocol(meta?.protocol);
     this.activeProtocol = protocol;
 
-    if (protocol === 'openvpn' || protocol === 'easytier') {
+    if (protocol === 'openvpn' || protocol === 'easytier' || protocol === 'tailscale' || protocol === 'openconnect') {
       await this.bringUpDynamicLocked(tunnelId, protocol, appFilesDir, expectedGen);
       return;
     }
@@ -388,6 +454,44 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           });
         } catch (_) {}
       }
+    } else if (protocol === 'tailscale') {
+      const stateJson = await vault.loadDecryptedState(tunnelId);
+      if (expectedGen !== this.sessionGen) {
+        return;
+      }
+      optionsJson = JSON.stringify({
+        physicalNetId: physicalNetId,
+        stateJson: stateJson ?? '',
+      });
+    } else if (protocol === 'openconnect') {
+      const credsRaw = await vault.loadDecryptedCredentials(tunnelId);
+      if (expectedGen !== this.sessionGen) {
+        return;
+      }
+      if (credsRaw) {
+        try {
+          const creds = JSON.parse(credsRaw) as OcCredentialsPayload;
+          let clientCertPath = '';
+          let clientKeyPath = '';
+          if (creds.clientCertPem) {
+            clientCertPath = `${this.context.cacheDir}/oc_${expectedGen}.crt`;
+            await this.writeTempSecretFile(clientCertPath, creds.clientCertPem);
+          }
+          if (creds.clientKeyPem) {
+            clientKeyPath = `${this.context.cacheDir}/oc_${expectedGen}.key`;
+            await this.writeTempSecretFile(clientKeyPath, creds.clientKeyPem);
+          }
+          optionsJson = JSON.stringify({
+            username: creds.username ?? '',
+            password: creds.password ?? '',
+            privateKeyPassword: creds.privateKeyPassword ?? '',
+            authGroup: creds.authGroup ?? '',
+            clientCertPath: clientCertPath,
+            clientKeyPath: clientKeyPath,
+            physicalNetId: physicalNetId,
+          });
+        } catch (_) {}
+      }
     }
 
     if (!this.vpnConnection) {
@@ -446,6 +550,47 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           this.currentState = st;
         }
       } catch (_) {}
+    } else if (eventType === 'state_persist') {
+      if (protocol === 'tailscale' && this.activeTunnelId) {
+        try {
+          const parsed = JSON.parse(payloadJson) as Record<string, Object>;
+          const stateJson = String(parsed['stateJson'] ?? '');
+          if (stateJson) {
+            const vault = new SecretVault(this.context.getApplicationContext().filesDir);
+            vault.saveEncryptedState(this.activeTunnelId, stateJson).catch(() => {});
+          }
+        } catch (_) {}
+      }
+    } else if (eventType === 'auth_url_ready') {
+      try {
+        const parsed = JSON.parse(payloadJson) as Record<string, Object>;
+        const authUrl = String(parsed['url'] ?? '');
+        if (authUrl) {
+          this.pendingInteraction = {
+            kind: 'auth_url',
+            tunnelId: this.activeTunnelId,
+            authUrl: authUrl,
+          };
+        }
+      } catch (_) {}
+    } else if (eventType === 'auth_challenge') {
+      try {
+        const challenge = JSON.parse(payloadJson) as OcAuthChallengePayload;
+        this.pendingInteraction = {
+          kind: 'auth_challenge',
+          tunnelId: this.activeTunnelId,
+          authChallenge: challenge,
+        };
+      } catch (_) {}
+    } else if (eventType === 'cert_confirm') {
+      try {
+        const cert = JSON.parse(payloadJson) as OcCertConfirmPayload;
+        this.pendingInteraction = {
+          kind: 'cert_confirm',
+          tunnelId: this.activeTunnelId,
+          certConfirm: cert,
+        };
+      } catch (_) {}
     } else if (eventType === 'auth_failed' || eventType === 'error') {
       try {
         const parsed = JSON.parse(payloadJson) as Record<string, Object>;
@@ -489,8 +634,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const spec = JSON.parse(payloadJson) as PendingTunSpec;
       const vpnConfig = this.buildVpnConfigFromSpec(spec);
 
-      // Rebuild TUN only when EasyTier DHCP/routes change after initial attach owned by this gen
-      if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen && protocol === 'easytier') {
+      // Rebuild TUN when dynamic DHCP/routes/MagicDNS update after initial attach owned by this gen
+      if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen &&
+        (protocol === 'easytier' || protocol === 'tailscale')) {
         try {
           await this.vpnConnection.destroy();
         } catch (_) {}
@@ -656,10 +802,34 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.activeProtocol = 'wireguard';
     this.activeSummary = null;
     this.lastResolvedKey = '';
+    this.pendingInteraction = { kind: 'none', tunnelId: '' };
+    await this.cleanupTempCertFiles();
     if (!preserveFailed) {
       this.activeTunnelId = '';
       this.lastError = '';
       this.currentState = TunnelState.DISCONNECTED;
+    }
+  }
+
+  private async writeTempSecretFile(path: string, content: string): Promise<void> {
+    const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      await fs.write(file.fd, content);
+      await fs.fsync(file.fd);
+    } finally {
+      await fs.close(file);
+    }
+    this.tempCertFiles.push(path);
+  }
+
+  private async cleanupTempCertFiles(): Promise<void> {
+    const list = this.tempCertFiles.splice(0, this.tempCertFiles.length);
+    for (const p of list) {
+      try {
+        if (await fs.access(p)) {
+          await fs.unlink(p);
+        }
+      } catch (_) {}
     }
   }
 

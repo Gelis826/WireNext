@@ -1,0 +1,20 @@
+{
+  global:
+    oc_set_log_cb;
+    oc_engine_version;
+    oc_free_string;
+    oc_parse_profile;
+    oc_prepare_session;
+    oc_set_event_cb;
+    oc_start_session;
+    oc_provide_tun_fd;
+    oc_submit_auth_response;
+    oc_confirm_server_cert;
+    oc_set_physical_net_id;
+    oc_trim_memory;
+    oc_reconnect_session;
+    oc_get_stats;
+    oc_stop_session;
+  local:
+    *;
+};

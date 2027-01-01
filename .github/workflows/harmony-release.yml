@@ -118,13 +118,32 @@ jobs:
         with:
           workspaces: "rust -> target"
 
-      - name: Install native build dependencies (protoc, libprotobuf-dev, libclang, cmake, ninja, lz4)
+      - name: Setup Go toolchain (1.27.5 for ts-engine)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: engines/ts-engine/go.sum
+
+      - name: Install native build dependencies (protoc, libprotobuf-dev, libclang, cmake, ninja, lz4, autotools)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev protobuf-compiler libprotobuf-dev libclang-dev cmake ninja-build liblz4-dev
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev protobuf-compiler libprotobuf-dev libclang-dev cmake ninja-build liblz4-dev autoconf automake libtool pkg-config gettext
 
       - name: Run Rust unit tests (all engines)
         run: cargo test --manifest-path rust/Cargo.toml --workspace --lib
+
+      - name: Run Go & C unit tests (ts-engine + oc-engine helpers)
+        run: |
+          (cd engines/ts-engine && go test -v .)
+          clang -O2 -Iengines/oc-engine engines/oc-engine/oc_helpers.c engines/oc-engine/test_oc_helpers.c -o /tmp/test_oc_helpers
+          /tmp/test_oc_helpers
+
+      - name: Cache OpenConnect static dependencies
+        uses: actions/cache@v4
+        with:
+          path: /tmp/wirenext-oc-build/stage-*
+          key: oc-static-v9.21-ossl3.5.10-xml2.15.4-z1.3.1-${{ hashFiles('scripts/build-openconnect.sh') }}
 
       - name: Setup HarmonyOS CLI tools
         uses: ErBWs/setup-ohos@v2.0.0
@@ -134,6 +153,12 @@ jobs:
 
       - name: Cross-compile Rust engines (wgcore + ovpn-engine + et-engine, arm64-v8a + x86_64)
         run: bash scripts/build-rust.sh --profile release --arch all --engine all
+
+      - name: Cross-compile Tailscale engine (libts_engine.so, arm64-v8a + x86_64)
+        run: bash scripts/build-ts.sh --arch all
+
+      - name: Cross-compile OpenConnect engine (liboc_engine.so, arm64-v8a + x86_64)
+        run: bash scripts/build-openconnect.sh --arch all --work /tmp/wirenext-oc-build
 
       - name: Install HarmonyOS ohpm packages
         run: ohpm install --all
@@ -154,9 +179,13 @@ jobs:
                   "libs/arm64-v8a/libwg.so",
                   "libs/arm64-v8a/libovpn_engine.so",
                   "libs/arm64-v8a/libet_engine.so",
+                  "libs/arm64-v8a/libts_engine.so",
+                  "libs/arm64-v8a/liboc_engine.so",
                   "libs/x86_64/libwg.so",
                   "libs/x86_64/libovpn_engine.so",
                   "libs/x86_64/libet_engine.so",
+                  "libs/x86_64/libts_engine.so",
+                  "libs/x86_64/liboc_engine.so",
               ):
                   assert req in names, f"Missing native library: {req}"
               bad = [n for n in names if re.search(r"\.(p7b|cer|p12|pem|sf|rsa)$", n, re.I)]

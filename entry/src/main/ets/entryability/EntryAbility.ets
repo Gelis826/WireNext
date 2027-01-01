@@ -2,6 +2,7 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hiAppEvent, hilog } from '@kit.PerformanceAnalysisKit';
+import wg from 'libwg.so';
 import { appController } from '../managers/AppController';
 import { diagLogs } from '../utils/LogBuffer';
 
@@ -77,12 +78,35 @@ export default class EntryAbility extends UIAbility {
     this.captureIncomingWant(want);
   }
 
+  private runEngineProbe(): void {
+    hilog.info(DOMAIN, TAG, 'ENGINE_PROBE start');
+    const targets: string[] = ['tailscale', 'openconnect'];
+    for (const proto of targets) {
+      wg.probeEngine(proto).then((res: string) => {
+        hilog.info(DOMAIN, TAG, 'ENGINE_PROBE %{public}s => %{public}s', proto, res);
+      }).catch((e: Error) => {
+        hilog.error(DOMAIN, TAG, 'ENGINE_PROBE %{public}s err=%{public}s', proto, e.message);
+      });
+    }
+    wg.parseProfile('tailscale', JSON.stringify({ controlUrl: 'https://hs.example.com:8443', acceptDns: true }))
+      .then((res: string) => {
+        hilog.info(DOMAIN, TAG, 'ENGINE_PROBE_PARSE ts => %{public}s', res);
+      });
+    wg.parseProfile('openconnect', JSON.stringify({ serverUrl: 'https://vpn.example.com:443/corp', allowDtls: true }))
+      .then((res: string) => {
+        hilog.info(DOMAIN, TAG, 'ENGINE_PROBE_PARSE oc => %{public}s', res);
+      });
+  }
+
   private captureIncomingWant(want: Want | undefined): void {
     if (!want) {
       return;
     }
     const params = want.parameters;
     if (params) {
+      if (params['probeEngines'] === 'true') {
+        this.runEngineProbe();
+      }
       const actionVal = params['shortcutAction'];
       const tunnelIdVal = params['tunnelId'];
       if (typeof actionVal === 'string' && actionVal.length > 0 && actionVal !== 'open_home') {

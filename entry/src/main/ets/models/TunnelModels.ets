@@ -1,4 +1,4 @@
-export type TunnelProtocol = 'wireguard' | 'openvpn' | 'easytier';
+export type TunnelProtocol = 'wireguard' | 'openvpn' | 'easytier' | 'tailscale' | 'openconnect';
 
 export function normalizeProtocol(raw?: string): TunnelProtocol {
   if (raw === 'openvpn' || raw === 'ovpn') {
@@ -6,6 +6,12 @@ export function normalizeProtocol(raw?: string): TunnelProtocol {
   }
   if (raw === 'easytier' || raw === 'et') {
     return 'easytier';
+  }
+  if (raw === 'tailscale' || raw === 'headscale' || raw === 'ts') {
+    return 'tailscale';
+  }
+  if (raw === 'openconnect' || raw === 'anyconnect' || raw === 'oc') {
+    return 'openconnect';
   }
   return 'wireguard';
 }
@@ -18,7 +24,78 @@ export function getProtocolBadgeLabel(raw?: string): string {
   if (p === 'easytier') {
     return 'ET';
   }
+  if (p === 'tailscale') {
+    return 'TS';
+  }
+  if (p === 'openconnect') {
+    return 'OC';
+  }
   return 'WG';
+}
+
+export interface TailscaleSummaryMeta {
+  controlUrl: string;
+  controlHost: string;
+  isHeadscale: boolean;
+  hasAuthKey: boolean;
+  acceptRoutes: boolean;
+  acceptDns: boolean;
+  exitNodeId?: string;
+  exitNodeIp?: string;
+  hostname?: string;
+}
+
+export interface OpenConnectSummaryMeta {
+  serverUrl: string;
+  host: string;
+  port: number;
+  path: string;
+  authGroup: string;
+  username: string;
+  trustedSha256: string;
+  allowDtls: boolean;
+}
+
+export interface OcCredentialsPayload {
+  username: string;
+  password: string;
+  privateKeyPassword?: string;
+  authGroup?: string;
+  clientCertPem?: string;
+  clientKeyPem?: string;
+}
+
+export interface OcAuthChoice {
+  name: string;
+  label: string;
+}
+
+export interface OcAuthField {
+  name: string;
+  label: string;
+  type: 'text' | 'password' | 'select' | 'token';
+  secondAuth: boolean;
+  choices?: OcAuthChoice[];
+}
+
+export interface OcAuthChallengePayload {
+  banner: string;
+  fields: OcAuthField[];
+}
+
+export interface OcCertConfirmPayload {
+  host: string;
+  port: number;
+  sha256: string;
+  reason: string;
+}
+
+export interface PendingInteractionPayload {
+  kind: 'none' | 'auth_url' | 'auth_challenge' | 'cert_confirm';
+  tunnelId: string;
+  authUrl?: string;
+  authChallenge?: OcAuthChallengePayload;
+  certConfirm?: OcCertConfirmPayload;
 }
 
 export interface OvpnRemoteMeta {
@@ -106,7 +183,7 @@ export interface PendingTunSpec {
 export interface ParseProfileResponse {
   ok: boolean;
   protocol?: TunnelProtocol;
-  summary?: ConfigSummary | OvpnSummaryMeta | EasyTierSummaryMeta;
+  summary?: ConfigSummary | OvpnSummaryMeta | EasyTierSummaryMeta | TailscaleSummaryMeta | OpenConnectSummaryMeta;
   rawAddresses?: string[];
   error?: string;
 }
@@ -229,6 +306,8 @@ export interface StoredProfileMeta {
   persistentKeepalive?: number;
   ovpnSummary?: OvpnSummaryMeta;
   meshSummary?: EasyTierSummaryMeta;
+  tailscaleSummary?: TailscaleSummaryMeta;
+  openconnectSummary?: OpenConnectSummaryMeta;
   createdAt: number;
   updatedAt: number;
 }
@@ -262,6 +341,8 @@ export class TunnelProfileVM {
   @Trace persistentKeepalive: number = 0;
   @Trace ovpnSummary?: OvpnSummaryMeta = undefined;
   @Trace meshSummary?: EasyTierSummaryMeta = undefined;
+  @Trace tailscaleSummary?: TailscaleSummaryMeta = undefined;
+  @Trace openconnectSummary?: OpenConnectSummaryMeta = undefined;
   @Trace createdAt: number = 0;
   @Trace updatedAt: number = 0;
 
@@ -281,6 +362,8 @@ export class TunnelProfileVM {
     vm.persistentKeepalive = meta.persistentKeepalive ?? 0;
     vm.ovpnSummary = meta.ovpnSummary;
     vm.meshSummary = meta.meshSummary;
+    vm.tailscaleSummary = meta.tailscaleSummary;
+    vm.openconnectSummary = meta.openconnectSummary;
     vm.createdAt = meta.createdAt;
     vm.updatedAt = meta.updatedAt;
     return vm;
@@ -302,6 +385,8 @@ export class TunnelProfileVM {
       persistentKeepalive: this.persistentKeepalive > 0 ? this.persistentKeepalive : undefined,
       ovpnSummary: this.ovpnSummary,
       meshSummary: this.meshSummary,
+      tailscaleSummary: this.tailscaleSummary,
+      openconnectSummary: this.openconnectSummary,
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };

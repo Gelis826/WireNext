@@ -6,11 +6,14 @@ import {
   EasyTierSummaryMeta,
   ManualTunnelDraft,
   normalizeProtocol,
+  OcCredentialsPayload,
+  OpenConnectSummaryMeta,
   OvpnCredentialsPayload,
   OvpnSummaryMeta,
   ParseConfigResponse,
   ParseProfileResponse,
   StoredProfileMeta,
+  TailscaleSummaryMeta,
   TunnelProtocol,
 } from '../models/TunnelModels';
 import { SecretVault } from './SecretVault';
@@ -231,6 +234,22 @@ export class ProfileRepository {
             item.meshSummary = sanitizeEasyTierSummary(item.meshSummary);
           }
         }
+        if (item.protocol === 'tailscale') {
+          if (item.endpoint) {
+            item.endpoint = sanitizePeerUri(item.endpoint);
+          }
+          if (item.tailscaleSummary?.controlUrl) {
+            item.tailscaleSummary.controlUrl = sanitizePeerUri(item.tailscaleSummary.controlUrl);
+          }
+        }
+        if (item.protocol === 'openconnect') {
+          if (item.endpoint) {
+            item.endpoint = sanitizePeerUri(item.endpoint);
+          }
+          if (item.openconnectSummary?.serverUrl) {
+            item.openconnectSummary.serverUrl = sanitizePeerUri(item.openconnectSummary.serverUrl);
+          }
+        }
         return item;
       });
     } catch (e) {
@@ -346,6 +365,114 @@ export class ProfileRepository {
 
   async updateOpenVpnCredentials(id: string, creds: OvpnCredentialsPayload): Promise<void> {
     await this.vault.saveEncryptedCredentials(id, JSON.stringify(creds));
+  }
+
+  async createTailscaleProfile(name: string, configJson: string): Promise<StoredProfileMeta> {
+    const parsed = await this.parseProtocolProfile('tailscale', configJson);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || 'Tailscale 配置校验失败');
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error('请输入组网名称');
+    }
+    const raw = parsed.summary as TailscaleSummaryMeta;
+    const summary: TailscaleSummaryMeta = {
+      controlUrl: sanitizePeerUri(raw.controlUrl),
+      controlHost: raw.controlHost,
+      isHeadscale: raw.isHeadscale,
+      hasAuthKey: raw.hasAuthKey,
+      acceptRoutes: raw.acceptRoutes,
+      acceptDns: raw.acceptDns,
+      exitNodeId: raw.exitNodeId,
+      exitNodeIp: raw.exitNodeIp,
+      hostname: raw.hostname,
+    };
+    const now = Date.now();
+    const id = `ts_${now.toString(36)}_${Math.floor(Math.random() * 100000).toString(36)}`;
+    const meta: StoredProfileMeta = {
+      id: id,
+      name: cleanName,
+      protocol: 'tailscale',
+      publicKey: '',
+      addresses: [],
+      dns: summary.acceptDns ? ['100.100.100.100'] : [],
+      allowedIps: summary.acceptRoutes ? ['子网路由'] : [],
+      endpoint: summary.controlUrl,
+      peerCount: 0,
+      hasPresharedKey: summary.hasAuthKey,
+      tailscaleSummary: summary,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.vault.saveEncryptedConfig(id, configJson);
+    const list = await this.list();
+    list.unshift(meta);
+    await this.saveMetadataList(list);
+    return meta;
+  }
+
+  async createOpenConnectProfile(
+    name: string,
+    configJson: string,
+    creds?: OcCredentialsPayload
+  ): Promise<StoredProfileMeta> {
+    const parsed = await this.parseProtocolProfile('openconnect', configJson);
+    if (!parsed.ok || !parsed.summary) {
+      throw new Error(parsed.error || 'OpenConnect 配置校验失败');
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error('请输入隧道名称');
+    }
+    const raw = parsed.summary as OpenConnectSummaryMeta;
+    const safeUrl = sanitizePeerUri(raw.serverUrl);
+    const summary: OpenConnectSummaryMeta = {
+      serverUrl: safeUrl,
+      host: raw.host,
+      port: raw.port,
+      path: raw.path,
+      authGroup: raw.authGroup,
+      username: raw.username,
+      trustedSha256: raw.trustedSha256,
+      allowDtls: raw.allowDtls,
+    };
+    const now = Date.now();
+    const id = `oc_${now.toString(36)}_${Math.floor(Math.random() * 100000).toString(36)}`;
+    const meta: StoredProfileMeta = {
+      id: id,
+      name: cleanName,
+      protocol: 'openconnect',
+      publicKey: '',
+      addresses: [],
+      dns: [],
+      allowedIps: [],
+      endpoint: safeUrl,
+      peerCount: 1,
+      hasPresharedKey: Boolean(creds?.clientCertPem),
+      openconnectSummary: summary,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.vault.saveEncryptedConfig(id, configJson);
+    if (creds && (creds.username || creds.password || creds.privateKeyPassword || creds.clientCertPem)) {
+      await this.vault.saveEncryptedCredentials(id, JSON.stringify(creds));
+    }
+    const list = await this.list();
+    list.unshift(meta);
+    await this.saveMetadataList(list);
+    return meta;
+  }
+
+  async updateOpenConnectTrustedCert(id: string, sha256: string): Promise<void> {
+    const list = await this.list();
+    const idx = list.findIndex((p) => p.id === id);
+    if (idx < 0 || !list[idx].openconnectSummary) {
+      return;
+    }
+    list[idx].openconnectSummary!.trustedSha256 = sha256;
+    list[idx].updatedAt = Date.now();
+    await this.saveMetadataList(list);
   }
 
   async createProfile(name: string, confText: string): Promise<StoredProfileMeta> {

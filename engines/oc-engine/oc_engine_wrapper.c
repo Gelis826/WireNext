@@ -1,0 +1,968 @@
+#include "oc_helpers.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "openconnect.h"
+
+#ifndef OC_FORM_OPT_SECOND_AUTH
+#define OC_FORM_OPT_SECOND_AUTH 0x8000
+#endif
+
+#define OC_STATE_DISCONNECTED 0
+#define OC_STATE_PREPARING    1
+#define OC_STATE_CONNECTING   2
+#define OC_STATE_CONNECTED    3
+#define OC_STATE_RECONNECTING 4
+#define OC_STATE_STOPPING     5
+#define OC_STATE_FAILED       6
+
+#define MAX_SESSIONS 16
+
+typedef struct {
+    int32_t net_id;
+} NetConn_NetHandle;
+
+extern int32_t OH_NetConn_BindSocket(int32_t socketFd, NetConn_NetHandle* netHandle);
+
+typedef void (*oc_log_cb_t)(int32_t level, const char* msg);
+typedef void (*oc_event_cb_t)(uint64_t handle, const char* event_type, const char* payload_json);
+
+typedef struct {
+    uint64_t handle;
+    int in_use;
+    int stopping;
+    int failed;
+    int started;
+    int tun_attached;
+    int dup_tun_fd;
+    int cmd_fd;
+    int state;
+    int64_t connected_at;
+    char last_error[512];
+    char server_url[512];
+    char server_host[256];
+    int32_t server_port;
+    char server_path[256];
+    char auth_group[128];
+    char username[128];
+    char password[256];
+    char key_password[256];
+    char trusted_sha256[128];
+    char cert_file[512];
+    char key_file[512];
+    char virtual_ip[64];
+    int allow_dtls;
+
+    struct openconnect_info* vpninfo;
+    pthread_t worker;
+    int worker_started;
+    pthread_mutex_t mu;
+    pthread_cond_t cond;
+    oc_event_cb_t event_cb;
+
+    /* Interactive auth_challenge handoff */
+    int waiting_auth;
+    int auth_ready;
+    int auth_cancelled;
+    char auth_response_json[2048];
+
+    /* Interactive cert_confirm handoff */
+    int waiting_cert;
+    int cert_ready;
+    int cert_trusted;
+} oc_session_t;
+
+static pthread_mutex_t g_mgr_mu = PTHREAD_MUTEX_INITIALIZER;
+static oc_session_t g_sessions[MAX_SESSIONS];
+static uint64_t g_next_handle = 1;
+static oc_log_cb_t g_log_cb = NULL;
+static int32_t g_physical_net_id = 0;
+
+static void emit_log(int32_t level, const char* msg) {
+    if (!msg) return;
+    oc_log_cb_t cb = g_log_cb;
+    if (!cb) return;
+    char safe[512];
+    oc_sanitize_error(msg, safe, sizeof(safe));
+    cb(level, safe);
+}
+
+static void emit_event(oc_session_t* s, const char* ev, const char* payload) {
+    if (!s || !ev) return;
+    pthread_mutex_lock(&s->mu);
+    oc_event_cb_t cb = s->stopping ? NULL : s->event_cb;
+    uint64_t h = s->handle;
+    pthread_mutex_unlock(&s->mu);
+    if (cb) {
+        cb(h, ev, payload ? payload : "{}");
+    }
+}
+
+/* Minimal JSON extractors (no external dependency) */
+static int json_get_string(const char* json, const char* key, char* out, size_t out_len) {
+    if (!json || !key || !out || out_len == 0) return 0;
+    out[0] = '\0';
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char* p = strstr(json, needle);
+    if (!p) return 0;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"' && j + 1 < out_len) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            switch (*p) {
+                case 'n': out[j++] = '\n'; break;
+                case 'r': out[j++] = '\r'; break;
+                case 't': out[j++] = '\t'; break;
+                case '\\': out[j++] = '\\'; break;
+                case '"': out[j++] = '"'; break;
+                default: out[j++] = *p; break;
+            }
+            p++;
+        } else {
+            out[j++] = *p++;
+        }
+    }
+    out[j] = '\0';
+    return 1;
+}
+
+static int json_get_bool(const char* json, const char* key, int default_val) {
+    if (!json || !key) return default_val;
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char* p = strstr(json, needle);
+    if (!p) return default_val;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return default_val;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "true", 4) == 0) return 1;
+    if (strncmp(p, "false", 5) == 0) return 0;
+    return default_val;
+}
+
+static int json_get_int(const char* json, const char* key, int default_val) {
+    if (!json || !key) return default_val;
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char* p = strstr(json, needle);
+    if (!p) return default_val;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return default_val;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return atoi(p);
+}
+
+static oc_session_t* find_session_locked(uint64_t handle) {
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (g_sessions[i].in_use && g_sessions[i].handle == handle) {
+            return &g_sessions[i];
+        }
+    }
+    return NULL;
+}
+
+static void cleanup_temp_files(oc_session_t* s) {
+    if (s->cert_file[0]) {
+        unlink(s->cert_file);
+        s->cert_file[0] = '\0';
+    }
+    if (s->key_file[0]) {
+        unlink(s->key_file);
+        s->key_file[0] = '\0';
+    }
+}
+
+static void set_state(oc_session_t* s, int new_state) {
+    pthread_mutex_lock(&s->mu);
+    int changed = (s->state != new_state);
+    s->state = new_state;
+    if (new_state == OC_STATE_CONNECTED && s->connected_at == 0) {
+        s->connected_at = (int64_t)time(NULL);
+    }
+    pthread_mutex_unlock(&s->mu);
+    if (changed) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "{\"state\":%d}", new_state);
+        emit_event(s, "state_changed", buf);
+    }
+}
+
+static void protect_socket_cb(void* privdata, int fd) {
+    (void)privdata;
+    int32_t nid = __atomic_load_n(&g_physical_net_id, __ATOMIC_ACQUIRE);
+    if (nid > 0 && fd >= 0) {
+        NetConn_NetHandle h = { .net_id = nid };
+        int32_t rc = OH_NetConn_BindSocket(fd, &h);
+        if (rc != 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "OH_NetConn_BindSocket(fd=%d, netId=%d) rc=%d", fd, nid, rc);
+            emit_log(5, msg);
+        }
+    }
+}
+
+static void progress_cb(void* privdata, int level, const char* fmt, ...) {
+    (void)privdata;
+    if (level > PRG_INFO) return;
+    char raw[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(raw, sizeof(raw), fmt, ap);
+    va_end(ap);
+    int32_t hilog_lvl = (level == PRG_ERR) ? 6 : (level == PRG_INFO ? 4 : 3);
+    emit_log(hilog_lvl, raw);
+}
+
+static int validate_peer_cert_cb(void* privdata, const char* reason) {
+    oc_session_t* s = (oc_session_t*)privdata;
+    if (!s || !s->vpninfo) return -1;
+
+    const char* hash = openconnect_get_peer_cert_hash(s->vpninfo);
+    if (hash && s->trusted_sha256[0] && strcasecmp(hash, s->trusted_sha256) == 0) {
+        return 0;
+    }
+
+    char esc_reason[256];
+    char esc_hash[192];
+    char esc_host[300];
+    oc_json_escape(reason ? reason : "untrusted", esc_reason, sizeof(esc_reason));
+    oc_json_escape(hash ? hash : "", esc_hash, sizeof(esc_hash));
+    oc_json_escape(s->server_host, esc_host, sizeof(esc_host));
+
+    char payload[1024];
+    snprintf(payload, sizeof(payload),
+             "{\"host\":\"%s\",\"port\":%d,\"sha256\":\"%s\",\"reason\":\"%s\"}",
+             esc_host, s->server_port, esc_hash, esc_reason);
+
+    pthread_mutex_lock(&s->mu);
+    if (s->stopping) {
+        pthread_mutex_unlock(&s->mu);
+        return -1;
+    }
+    s->waiting_cert = 1;
+    s->cert_ready = 0;
+    s->cert_trusted = 0;
+    pthread_mutex_unlock(&s->mu);
+
+    emit_event(s, "cert_confirm", payload);
+
+    pthread_mutex_lock(&s->mu);
+    while (!s->cert_ready && !s->stopping) {
+        pthread_cond_wait(&s->cond, &s->mu);
+    }
+    int trusted = (!s->stopping && s->cert_trusted);
+    s->waiting_cert = 0;
+    if (trusted && hash) {
+        snprintf(s->trusted_sha256, sizeof(s->trusted_sha256), "%s", hash);
+    }
+    pthread_mutex_unlock(&s->mu);
+    return trusted ? 0 : -1;
+}
+
+static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
+    oc_session_t* s = (oc_session_t*)privdata;
+    if (!s || !form) return OC_FORM_RESULT_CANCELLED;
+
+    /* Auto-fill pre-supplied credentials once when no OTP/group prompt is required */
+    int needs_prompt = 0;
+    for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
+        if (opt->flags & OC_FORM_OPT_IGNORE) continue;
+        if (opt->type == OC_FORM_OPT_SELECT) {
+            if (s->auth_group[0]) {
+                openconnect_set_option_value(opt, s->auth_group);
+            } else {
+                needs_prompt = 1;
+            }
+        } else if (opt->type == OC_FORM_OPT_TEXT) {
+            if (s->username[0]) {
+                openconnect_set_option_value(opt, s->username);
+            } else {
+                needs_prompt = 1;
+            }
+        } else if (opt->type == OC_FORM_OPT_PASSWORD) {
+            if ((opt->flags & OC_FORM_OPT_SECOND_AUTH) || !s->password[0]) {
+                needs_prompt = 1;
+            } else {
+                openconnect_set_option_value(opt, s->password);
+                oc_secure_zero(s->password, sizeof(s->password)); /* consume once */
+            }
+        } else if (opt->type == OC_FORM_OPT_TOKEN) {
+            needs_prompt = 1;
+        }
+    }
+
+    if (!needs_prompt) {
+        return OC_FORM_RESULT_OK;
+    }
+
+    /* Serialize auth form options for ArkTS interactive dialog */
+    char payload[3072];
+    size_t pos = 0;
+    char esc_banner[256];
+    oc_json_escape(form->banner ? form->banner : "", esc_banner, sizeof(esc_banner));
+    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                            "{\"banner\":\"%s\",\"fields\":[", esc_banner);
+    int first_field = 1;
+    for (struct oc_form_opt* opt = form->opts; opt && pos + 256 < sizeof(payload); opt = opt->next) {
+        if (opt->flags & OC_FORM_OPT_IGNORE) continue;
+        if (opt->type == OC_FORM_OPT_HIDDEN) continue;
+        const char* kind = "text";
+        if (opt->type == OC_FORM_OPT_PASSWORD) kind = "password";
+        else if (opt->type == OC_FORM_OPT_SELECT) kind = "select";
+        else if (opt->type == OC_FORM_OPT_TOKEN) kind = "token";
+
+        char esc_name[128], esc_label[192];
+        oc_json_escape(opt->name ? opt->name : "", esc_name, sizeof(esc_name));
+        oc_json_escape(opt->label ? opt->label : "", esc_label, sizeof(esc_label));
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s",
+                                first_field ? "" : ",",
+                                esc_name, esc_label, kind,
+                                (opt->flags & OC_FORM_OPT_SECOND_AUTH) ? "true" : "false");
+        first_field = 0;
+        if (opt->type == OC_FORM_OPT_SELECT) {
+            struct oc_form_opt_select* sel = (struct oc_form_opt_select*)opt;
+            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, ",\"choices\":[");
+            for (int c = 0; c < sel->nr_choices && pos + 128 < sizeof(payload); c++) {
+                char esc_cn[128], esc_cl[128];
+                oc_json_escape(sel->choices[c]->name ? sel->choices[c]->name : "", esc_cn, sizeof(esc_cn));
+                oc_json_escape(sel->choices[c]->label ? sel->choices[c]->label : "", esc_cl, sizeof(esc_cl));
+                pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                        "%s{\"name\":\"%s\",\"label\":\"%s\"}",
+                                        c == 0 ? "" : ",", esc_cn, esc_cl);
+            }
+            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "]");
+        }
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "}");
+    }
+    snprintf(payload + pos, sizeof(payload) - pos, "]}");
+
+    pthread_mutex_lock(&s->mu);
+    if (s->stopping) {
+        pthread_mutex_unlock(&s->mu);
+        return OC_FORM_RESULT_CANCELLED;
+    }
+    s->waiting_auth = 1;
+    s->auth_ready = 0;
+    s->auth_cancelled = 0;
+    oc_secure_zero(s->auth_response_json, sizeof(s->auth_response_json));
+    pthread_mutex_unlock(&s->mu);
+
+    emit_event(s, "auth_challenge", payload);
+
+    pthread_mutex_lock(&s->mu);
+    while (!s->auth_ready && !s->stopping) {
+        pthread_cond_wait(&s->cond, &s->mu);
+    }
+    int cancelled = (s->stopping || s->auth_cancelled);
+    char resp_copy[2048];
+    memcpy(resp_copy, s->auth_response_json, sizeof(resp_copy));
+    oc_secure_zero(s->auth_response_json, sizeof(s->auth_response_json));
+    s->waiting_auth = 0;
+    pthread_mutex_unlock(&s->mu);
+
+    if (cancelled) {
+        oc_secure_zero(resp_copy, sizeof(resp_copy));
+        return OC_FORM_RESULT_CANCELLED;
+    }
+
+    int changed_group = json_get_bool(resp_copy, "newGroup", 0);
+    for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
+        if (opt->flags & OC_FORM_OPT_IGNORE) continue;
+        if (!opt->name) continue;
+        char val[256];
+        if (json_get_string(resp_copy, opt->name, val, sizeof(val))) {
+            openconnect_set_option_value(opt, val);
+            if (opt->type == OC_FORM_OPT_SELECT) {
+                snprintf(s->auth_group, sizeof(s->auth_group), "%s", val);
+            }
+            oc_secure_zero(val, sizeof(val));
+        }
+    }
+    oc_secure_zero(resp_copy, sizeof(resp_copy));
+    return changed_group ? OC_FORM_RESULT_NEWGROUP : OC_FORM_RESULT_OK;
+}
+
+static void emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info* info) {
+    if (!info) return;
+    char payload[4096];
+    size_t pos = 0;
+    int mtu = (info->mtu >= 576 && info->mtu <= 1500) ? info->mtu : 1400;
+    int has_v4 = (info->addr && info->addr[0]);
+    int has_v6 = (info->addr6 && info->addr6[0]);
+
+    if (has_v4) {
+        snprintf(s->virtual_ip, sizeof(s->virtual_ip), "%s", info->addr);
+    } else if (has_v6) {
+        snprintf(s->virtual_ip, sizeof(s->virtual_ip), "%s", info->addr6);
+    }
+
+    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                            "{\"sessionName\":\"WireNext-OC\",\"addresses\":[");
+    int addr_count = 0;
+    if (has_v4) {
+        int prefix = oc_netmask_to_prefix(info->netmask);
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                "{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":false}",
+                                info->addr, prefix);
+        addr_count++;
+    }
+    if (has_v6) {
+        int prefix6 = 128;
+        char addr6_copy[128];
+        snprintf(addr6_copy, sizeof(addr6_copy), "%s", info->addr6);
+        char* slash = strchr(addr6_copy, '/');
+        if (slash) {
+            *slash = '\0';
+            prefix6 = atoi(slash + 1);
+            if (prefix6 < 0 || prefix6 > 128) prefix6 = 128;
+        }
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":true}",
+                                addr_count > 0 ? "," : "", addr6_copy, prefix6);
+    }
+
+    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "],\"routes\":[");
+    int rt_count = 0;
+    if (info->split_includes) {
+        for (struct oc_split_include* r = info->split_includes; r && pos + 160 < sizeof(payload); r = r->next) {
+            if (!r->route) continue;
+            char rc[128];
+            snprintf(rc, sizeof(rc), "%s", r->route);
+            char* sl = strchr(rc, '/');
+            int pref = 32;
+            int is6 = (strchr(rc, ':') != NULL);
+            if (sl) {
+                *sl = '\0';
+                pref = is6 ? atoi(sl + 1) : oc_netmask_to_prefix(sl + 1);
+            } else {
+                pref = is6 ? 128 : 32;
+            }
+            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                    "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":false}",
+                                    rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false");
+            rt_count++;
+        }
+    } else if (has_v4) {
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                "{\"address\":\"0.0.0.0\",\"prefixLength\":0,\"ipv6\":false,\"excluded\":false}");
+        rt_count++;
+    }
+    if (info->split_excludes) {
+        for (struct oc_split_include* r = info->split_excludes; r && pos + 160 < sizeof(payload); r = r->next) {
+            if (!r->route) continue;
+            char rc[128];
+            snprintf(rc, sizeof(rc), "%s", r->route);
+            char* sl = strchr(rc, '/');
+            int pref = 32;
+            int is6 = (strchr(rc, ':') != NULL);
+            if (sl) {
+                *sl = '\0';
+                pref = is6 ? atoi(sl + 1) : oc_netmask_to_prefix(sl + 1);
+            }
+            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                    "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":true}",
+                                    rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false");
+            rt_count++;
+        }
+    }
+
+    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "],\"dnsAddresses\":[");
+    int dns_count = 0;
+    for (int i = 0; i < 3; i++) {
+        if (info->dns[i] && info->dns[i][0]) {
+            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
+                                    "%s\"%s\"", dns_count > 0 ? "," : "", info->dns[i]);
+            dns_count++;
+        }
+    }
+
+    char esc_dom[256];
+    oc_json_escape(info->domain ? info->domain : "", esc_dom, sizeof(esc_dom));
+    snprintf(payload + pos, sizeof(payload) - pos,
+             "],\"searchDomains\":[%s%s%s],\"mtu\":%d,\"allowIpv4\":%s,\"allowIpv6\":%s}",
+             esc_dom[0] ? "\"" : "", esc_dom, esc_dom[0] ? "\"" : "",
+             mtu, has_v4 ? "true" : "false", has_v6 ? "true" : "false");
+
+    emit_event(s, "tun_spec_ready", payload);
+}
+
+static void* worker_main(void* arg) {
+    oc_session_t* s = (oc_session_t*)arg;
+    set_state(s, OC_STATE_CONNECTING);
+
+    int rc = openconnect_obtain_cookie(s->vpninfo);
+    if (rc != 0) {
+        if (!s->stopping) {
+            char err[256];
+            snprintf(err, sizeof(err), "认证失败（code=%d）", rc);
+            pthread_mutex_lock(&s->mu);
+            s->failed = 1;
+            snprintf(s->last_error, sizeof(s->last_error), "%s", err);
+            pthread_mutex_unlock(&s->mu);
+            set_state(s, OC_STATE_FAILED);
+            char ev[320];
+            snprintf(ev, sizeof(ev), "{\"message\":\"%s\"}", err);
+            emit_event(s, "auth_failed", ev);
+        }
+        cleanup_temp_files(s);
+        return NULL;
+    }
+
+    rc = openconnect_make_cstp_connection(s->vpninfo);
+    if (rc != 0) {
+        if (!s->stopping) {
+            pthread_mutex_lock(&s->mu);
+            s->failed = 1;
+            snprintf(s->last_error, sizeof(s->last_error), "HTTPS CSTP 建连失败（code=%d）", rc);
+            pthread_mutex_unlock(&s->mu);
+            set_state(s, OC_STATE_FAILED);
+            emit_event(s, "error", "{\"message\":\"HTTPS CSTP 建连失败\"}");
+        }
+        cleanup_temp_files(s);
+        return NULL;
+    }
+
+    if (s->allow_dtls) {
+        /* DTLS failure gracefully falls back to HTTPS CSTP/TCP */
+        if (openconnect_setup_dtls(s->vpninfo, 60) != 0) {
+            emit_log(5, "DTLS unavailable, falling back to HTTPS CSTP/TCP");
+        }
+    }
+
+    const struct oc_ip_info* ipinfo = NULL;
+    if (openconnect_get_ip_info(s->vpninfo, &ipinfo, NULL, NULL) == 0 && ipinfo != NULL) {
+        emit_tun_spec_from_ip_info(s, ipinfo);
+    }
+
+    /* Strictly wait for ArkTS to deliver dup'd TUN fd before entering mainloop or reporting Connected */
+    pthread_mutex_lock(&s->mu);
+    while (!s->tun_attached && !s->stopping) {
+        pthread_cond_wait(&s->cond, &s->mu);
+    }
+    int dup_fd = s->dup_tun_fd;
+    int abort_now = s->stopping || dup_fd < 0;
+    pthread_mutex_unlock(&s->mu);
+
+    if (abort_now) {
+        cleanup_temp_files(s);
+        return NULL;
+    }
+
+    if (openconnect_setup_tun_fd(s->vpninfo, dup_fd) != 0) {
+        pthread_mutex_lock(&s->mu);
+        s->failed = 1;
+        snprintf(s->last_error, sizeof(s->last_error), "挂载 OpenConnect TUN 句柄失败");
+        pthread_mutex_unlock(&s->mu);
+        set_state(s, OC_STATE_FAILED);
+        cleanup_temp_files(s);
+        return NULL;
+    }
+
+    set_state(s, OC_STATE_CONNECTED);
+    (void)openconnect_mainloop(s->vpninfo, 60, 10);
+
+    if (!s->stopping) {
+        set_state(s, OC_STATE_DISCONNECTED);
+    }
+    cleanup_temp_files(s);
+    return NULL;
+}
+
+void oc_set_log_cb(oc_log_cb_t cb) {
+    g_log_cb = cb;
+}
+
+char* oc_engine_version(void) {
+    const char* v = openconnect_get_version();
+    char* out = (char*)malloc(128);
+    if (out) snprintf(out, 128, "oc-engine/0.1.0 (openconnect %s + openssl 3.5)", v ? v : "unknown");
+    return out;
+}
+
+void oc_free_string(char* p) {
+    free(p);
+}
+
+void oc_set_physical_net_id(int32_t net_id) {
+    __atomic_store_n(&g_physical_net_id, net_id, __ATOMIC_RELEASE);
+}
+
+void oc_trim_memory(void) {
+    /* Pure C engine releases per-session allocations deterministically on stop */
+}
+
+char* oc_parse_profile(const char* raw) {
+    if (!raw || raw[0] == '\0') {
+        return strdup("{\"ok\":false,\"protocol\":\"openconnect\",\"error\":\"配置内容为空\"}");
+    }
+    char server_raw[512];
+    if (!json_get_string(raw, "serverUrl", server_raw, sizeof(server_raw)) &&
+        !json_get_string(raw, "server", server_raw, sizeof(server_raw))) {
+        snprintf(server_raw, sizeof(server_raw), "%s", raw);
+    }
+
+    char scheme[16], host[256], path[256];
+    int32_t port = 443;
+    if (oc_parse_server_url(server_raw, scheme, sizeof(scheme), host, sizeof(host),
+                            &port, path, sizeof(path)) != 0) {
+        return strdup("{\"ok\":false,\"protocol\":\"openconnect\",\"error\":\"服务器地址格式无效\"}");
+    }
+
+    char group[128], user[128], sha[128];
+    json_get_string(raw, "authGroup", group, sizeof(group));
+    json_get_string(raw, "username", user, sizeof(user));
+    json_get_string(raw, "trustedSha256", sha, sizeof(sha));
+    int allow_dtls = json_get_bool(raw, "allowDtls", 1);
+
+    char esc_scheme[32], esc_host[300], esc_path[300], esc_group[160], esc_user[160], esc_sha[160];
+    oc_json_escape(scheme, esc_scheme, sizeof(esc_scheme));
+    oc_json_escape(host, esc_host, sizeof(esc_host));
+    oc_json_escape(path, esc_path, sizeof(esc_path));
+    oc_json_escape(group, esc_group, sizeof(esc_group));
+    oc_json_escape(user, esc_user, sizeof(esc_user));
+    oc_json_escape(sha, esc_sha, sizeof(esc_sha));
+
+    char* out = (char*)malloc(2048);
+    if (!out) return strdup("{\"ok\":false,\"error\":\"oom\"}");
+    snprintf(out, 2048,
+             "{\"ok\":true,\"protocol\":\"openconnect\",\"summary\":{"
+             "\"serverUrl\":\"%s://%s:%d%s\",\"host\":\"%s\",\"port\":%d,\"path\":\"%s\","
+             "\"authGroup\":\"%s\",\"username\":\"%s\",\"trustedSha256\":\"%s\","
+             "\"allowDtls\":%s},\"error\":\"\"}",
+             esc_scheme, esc_host, port, esc_path,
+             esc_host, port, esc_path,
+             esc_group, esc_user, esc_sha,
+             allow_dtls ? "true" : "false");
+    return out;
+}
+
+char* oc_prepare_session(const char* secret_text, const char* options_json) {
+    if (!secret_text || secret_text[0] == '\0') {
+        return strdup("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"缺少配置\"}");
+    }
+
+    char server_raw[512];
+    if (!json_get_string(secret_text, "serverUrl", server_raw, sizeof(server_raw)) &&
+        !json_get_string(secret_text, "server", server_raw, sizeof(server_raw))) {
+        snprintf(server_raw, sizeof(server_raw), "%s", secret_text);
+    }
+
+    char scheme[16], host[256], path[256];
+    int32_t port = 443;
+    if (oc_parse_server_url(server_raw, scheme, sizeof(scheme), host, sizeof(host),
+                            &port, path, sizeof(path)) != 0) {
+        return strdup("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"服务器地址格式无效\"}");
+    }
+
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = NULL;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (!g_sessions[i].in_use) {
+            s = &g_sessions[i];
+            memset(s, 0, sizeof(*s));
+            s->in_use = 1;
+            s->handle = g_next_handle++;
+            s->dup_tun_fd = -1;
+            s->cmd_fd = -1;
+            pthread_mutex_init(&s->mu, NULL);
+            pthread_cond_init(&s->cond, NULL);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mgr_mu);
+
+    if (!s) {
+        return strdup("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"活动会话已满\"}");
+    }
+
+    snprintf(s->server_host, sizeof(s->server_host), "%s", host);
+    s->server_port = port;
+    snprintf(s->server_path, sizeof(s->server_path), "%s", path);
+    snprintf(s->server_url, sizeof(s->server_url), "%s://%s:%d%s", scheme, host, port, path);
+    s->allow_dtls = json_get_bool(secret_text, "allowDtls", 1);
+    json_get_string(secret_text, "authGroup", s->auth_group, sizeof(s->auth_group));
+    json_get_string(secret_text, "username", s->username, sizeof(s->username));
+    json_get_string(secret_text, "trustedSha256", s->trusted_sha256, sizeof(s->trusted_sha256));
+
+    if (options_json) {
+        int32_t nid = json_get_int(options_json, "physicalNetId", 0);
+        if (nid > 0) oc_set_physical_net_id(nid);
+        char tmp_val[256];
+        if (json_get_string(options_json, "username", tmp_val, sizeof(tmp_val)) && tmp_val[0]) {
+            snprintf(s->username, sizeof(s->username), "%s", tmp_val);
+        }
+        if (json_get_string(options_json, "password", s->password, sizeof(s->password))) {
+            /* Kept only until first auth form submission, then zeroed */
+        }
+        if (json_get_string(options_json, "privateKeyPassword", s->key_password, sizeof(s->key_password))) {
+        }
+        if (json_get_string(options_json, "authGroup", tmp_val, sizeof(tmp_val)) && tmp_val[0]) {
+            snprintf(s->auth_group, sizeof(s->auth_group), "%s", tmp_val);
+        }
+        if (json_get_string(options_json, "trustedSha256", tmp_val, sizeof(tmp_val)) && tmp_val[0]) {
+            snprintf(s->trusted_sha256, sizeof(s->trusted_sha256), "%s", tmp_val);
+        }
+        json_get_string(options_json, "clientCertPath", s->cert_file, sizeof(s->cert_file));
+        json_get_string(options_json, "clientKeyPath", s->key_file, sizeof(s->key_file));
+        oc_secure_zero(tmp_val, sizeof(tmp_val));
+    }
+
+    s->vpninfo = openconnect_vpninfo_new(
+        "AnyConnect HarmonyOS 2.0",
+        validate_peer_cert_cb,
+        NULL,
+        process_auth_form_cb,
+        progress_cb,
+        s);
+    if (!s->vpninfo) {
+        cleanup_temp_files(s);
+        pthread_mutex_destroy(&s->mu);
+        pthread_cond_destroy(&s->cond);
+        s->in_use = 0;
+        return strdup("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"初始化 OpenConnect 失败\"}");
+    }
+
+    openconnect_set_protocol(s->vpninfo, "anyconnect");
+    openconnect_set_protect_socket_handler(s->vpninfo, protect_socket_cb);
+    openconnect_parse_url(s->vpninfo, s->server_url);
+    if (s->cert_file[0]) {
+        openconnect_set_client_cert(s->vpninfo, s->cert_file, s->key_file[0] ? s->key_file : NULL);
+    }
+    if (s->key_password[0]) {
+        openconnect_set_key_password(s->vpninfo, s->key_password);
+        oc_secure_zero(s->key_password, sizeof(s->key_password));
+    }
+    s->cmd_fd = openconnect_setup_cmd_pipe(s->vpninfo);
+    s->state = OC_STATE_PREPARING;
+
+    char* out = (char*)malloc(160);
+    if (!out) return strdup("{\"ok\":false,\"error\":\"oom\"}");
+    snprintf(out, 160,
+             "{\"ok\":true,\"handle\":%llu,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"\"}",
+             (unsigned long long)s->handle);
+    return out;
+}
+
+int32_t oc_set_event_cb(uint64_t handle, oc_event_cb_t cb) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    if (!s) {
+        pthread_mutex_unlock(&g_mgr_mu);
+        return -1;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->event_cb = cb;
+    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&g_mgr_mu);
+    return 0;
+}
+
+char* oc_start_session(uint64_t handle) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    pthread_mutex_unlock(&g_mgr_mu);
+    if (!s) {
+        return strdup("{\"ok\":false,\"error\":\"会话不存在\"}");
+    }
+    pthread_mutex_lock(&s->mu);
+    if (s->started) {
+        pthread_mutex_unlock(&s->mu);
+        return strdup("{\"ok\":true,\"error\":\"\"}");
+    }
+    s->started = 1;
+    pthread_mutex_unlock(&s->mu);
+
+    if (pthread_create(&s->worker, NULL, worker_main, s) != 0) {
+        s->failed = 1;
+        return strdup("{\"ok\":false,\"error\":\"启动工作线程失败\"}");
+    }
+    s->worker_started = 1;
+    return strdup("{\"ok\":true,\"error\":\"\"}");
+}
+
+int32_t oc_provide_tun_fd(uint64_t handle, int32_t tun_fd) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    pthread_mutex_unlock(&g_mgr_mu);
+    if (!s) return -1;
+
+    if (tun_fd < 0) {
+        pthread_mutex_lock(&s->mu);
+        s->stopping = 1;
+        s->failed = 1;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->mu);
+        return -2;
+    }
+
+    int dup_fd = fcntl(tun_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return -3;
+
+    pthread_mutex_lock(&s->mu);
+    if (s->dup_tun_fd >= 0) {
+        close(s->dup_tun_fd);
+    }
+    s->dup_tun_fd = dup_fd;
+    s->tun_attached = 1;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+int32_t oc_submit_auth_response(uint64_t handle, const char* json) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    pthread_mutex_unlock(&g_mgr_mu);
+    if (!s) return -1;
+
+    pthread_mutex_lock(&s->mu);
+    if (json && json[0]) {
+        snprintf(s->auth_response_json, sizeof(s->auth_response_json), "%s", json);
+        s->auth_cancelled = json_get_bool(json, "cancel", 0);
+    } else {
+        s->auth_cancelled = 1;
+    }
+    s->auth_ready = 1;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+int32_t oc_confirm_server_cert(uint64_t handle, const char* sha256, int32_t trust) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    pthread_mutex_unlock(&g_mgr_mu);
+    if (!s) return -1;
+
+    pthread_mutex_lock(&s->mu);
+    if (trust && sha256 && sha256[0]) {
+        snprintf(s->trusted_sha256, sizeof(s->trusted_sha256), "%s", sha256);
+    }
+    s->cert_trusted = trust ? 1 : 0;
+    s->cert_ready = 1;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+int32_t oc_reconnect_session(uint64_t handle) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    pthread_mutex_unlock(&g_mgr_mu);
+    if (!s || s->cmd_fd < 0) return -1;
+    char cmd = OC_CMD_STATS;
+    (void)write(s->cmd_fd, &cmd, 1);
+    return 0;
+}
+
+char* oc_get_stats(uint64_t handle) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    pthread_mutex_unlock(&g_mgr_mu);
+    if (!s) {
+        return strdup("{\"ok\":false,\"state\":0,\"errorMessage\":\"会话不存在\"}");
+    }
+
+    pthread_mutex_lock(&s->mu);
+    int st = s->state;
+    int64_t conn_at = s->connected_at;
+    char esc_err[512], esc_vip[80], esc_ep[320];
+    oc_json_escape(s->last_error, esc_err, sizeof(esc_err));
+    oc_json_escape(s->virtual_ip, esc_vip, sizeof(esc_vip));
+    oc_json_escape(s->server_host, esc_ep, sizeof(esc_ep));
+    int port = s->server_port;
+    pthread_mutex_unlock(&s->mu);
+
+    int64_t uptime = (st == OC_STATE_CONNECTED && conn_at > 0) ? ((int64_t)time(NULL) - conn_at) : 0;
+    if (uptime < 0) uptime = 0;
+
+    char* out = (char*)malloc(1536);
+    if (!out) return strdup("{\"ok\":false,\"state\":0}");
+    snprintf(out, 1536,
+             "{\"protocol\":5,\"state\":%d,\"stateName\":\"%s\",\"errorCode\":0,"
+             "\"errorMessage\":\"%s\",\"rxBytes\":0,\"txBytes\":0,\"rxPackets\":0,\"txPackets\":0,"
+             "\"rxDrops\":0,\"txDrops\":0,\"decryptErrors\":0,\"handshakes\":0,"
+             "\"lastHandshakeSec\":0,\"connectedAtSec\":%lld,\"uptimeSec\":%lld,"
+             "\"peerCount\":1,\"endpointResolved\":\"%s:%d\",\"rttMs\":-1,"
+             "\"virtualIp\":\"%s\",\"activeTunnelId\":\"\"}",
+             st,
+             st == OC_STATE_CONNECTED ? "connected" :
+               (st == OC_STATE_CONNECTING ? "connecting" :
+               (st == OC_STATE_PREPARING ? "preparing" :
+               (st == OC_STATE_FAILED ? "failed" :
+               (st == OC_STATE_STOPPING ? "stopping" : "disconnected")))),
+             esc_err,
+             (long long)conn_at, (long long)uptime,
+             esc_ep, port, esc_vip);
+    return out;
+}
+
+int32_t oc_stop_session(uint64_t handle) {
+    pthread_mutex_lock(&g_mgr_mu);
+    oc_session_t* s = find_session_locked(handle);
+    if (!s) {
+        pthread_mutex_unlock(&g_mgr_mu);
+        return -1;
+    }
+    pthread_mutex_unlock(&g_mgr_mu);
+
+    pthread_mutex_lock(&s->mu);
+    s->stopping = 1;
+    s->state = OC_STATE_STOPPING;
+    s->auth_cancelled = 1;
+    s->auth_ready = 1;
+    s->cert_trusted = 0;
+    s->cert_ready = 1;
+    pthread_cond_broadcast(&s->cond);
+    int cmd_fd = s->cmd_fd;
+    pthread_mutex_unlock(&s->mu);
+
+    if (cmd_fd >= 0) {
+        char cmd = OC_CMD_CANCEL;
+        (void)write(cmd_fd, &cmd, 1);
+    }
+    if (s->worker_started) {
+        pthread_join(s->worker, NULL);
+        s->worker_started = 0;
+    }
+    if (s->vpninfo) {
+        openconnect_vpninfo_free(s->vpninfo);
+        s->vpninfo = NULL;
+    }
+    if (s->dup_tun_fd >= 0) {
+        close(s->dup_tun_fd);
+        s->dup_tun_fd = -1;
+    }
+    cleanup_temp_files(s);
+    oc_secure_zero(s->password, sizeof(s->password));
+    oc_secure_zero(s->key_password, sizeof(s->key_password));
+    oc_secure_zero(s->auth_response_json, sizeof(s->auth_response_json));
+    pthread_mutex_destroy(&s->mu);
+    pthread_cond_destroy(&s->cond);
+
+    pthread_mutex_lock(&g_mgr_mu);
+    s->in_use = 0;
+    pthread_mutex_unlock(&g_mgr_mu);
+    return 0;
+}

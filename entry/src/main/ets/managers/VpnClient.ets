@@ -4,7 +4,7 @@ import { rpc } from '@kit.IPCKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AsyncLock } from '../utils/AsyncLock';
 import { RpcActionResult, VPN_RPC_DESCRIPTOR, VpnRpcCode } from '../utils/RpcProtocol';
-import { createEmptyStats, TunnelStatsPayload } from '../models/TunnelModels';
+import { createEmptyStats, PendingInteractionPayload, TunnelStatsPayload } from '../models/TunnelModels';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'VpnClient';
@@ -296,6 +296,85 @@ export class VpnClient {
     } catch (_) {
       this.remote = null;
       return null;
+    } finally {
+      data.reclaim();
+      reply.reclaim();
+    }
+  }
+
+  async getPendingInteraction(): Promise<PendingInteractionPayload | null> {
+    const proxy = this.remote;
+    if (proxy === null) {
+      return null;
+    }
+    const data = rpc.MessageSequence.create();
+    const reply = rpc.MessageSequence.create();
+    const option = new rpc.MessageOption();
+    option.setAsync(false);
+    try {
+      data.writeInterfaceToken(VPN_RPC_DESCRIPTOR);
+      const res = await proxy.sendMessageRequest(VpnRpcCode.GET_PENDING_INTERACTION, data, reply, option);
+      if (res.errCode !== 0) {
+        return null;
+      }
+      return JSON.parse(res.reply.readString()) as PendingInteractionPayload;
+    } catch (_) {
+      return null;
+    } finally {
+      data.reclaim();
+      reply.reclaim();
+    }
+  }
+
+  async submitAuthResponse(responseJson: string): Promise<RpcActionResult> {
+    let proxy: rpc.RemoteObject;
+    try {
+      proxy = await this.ensureConnected(false);
+    } catch (_) {
+      return { ok: false, error: 'VPN 服务未运行' };
+    }
+    const data = rpc.MessageSequence.create();
+    const reply = rpc.MessageSequence.create();
+    const option = new rpc.MessageOption();
+    option.setAsync(false);
+    try {
+      data.writeInterfaceToken(VPN_RPC_DESCRIPTOR);
+      data.writeString(responseJson);
+      const res = await proxy.sendMessageRequest(VpnRpcCode.SUBMIT_AUTH_RESPONSE, data, reply, option);
+      if (res.errCode !== 0) {
+        return { ok: false, error: `提交认证响应失败 (${res.errCode})` };
+      }
+      return JSON.parse(res.reply.readString()) as RpcActionResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : JSON.stringify(err) };
+    } finally {
+      data.reclaim();
+      reply.reclaim();
+    }
+  }
+
+  async confirmServerCert(sha256: string, trust: boolean): Promise<RpcActionResult> {
+    let proxy: rpc.RemoteObject;
+    try {
+      proxy = await this.ensureConnected(false);
+    } catch (_) {
+      return { ok: false, error: 'VPN 服务未运行' };
+    }
+    const data = rpc.MessageSequence.create();
+    const reply = rpc.MessageSequence.create();
+    const option = new rpc.MessageOption();
+    option.setAsync(false);
+    try {
+      data.writeInterfaceToken(VPN_RPC_DESCRIPTOR);
+      data.writeString(sha256);
+      data.writeInt(trust ? 1 : 0);
+      const res = await proxy.sendMessageRequest(VpnRpcCode.CONFIRM_SERVER_CERT, data, reply, option);
+      if (res.errCode !== 0) {
+        return { ok: false, error: `确认证书指纹失败 (${res.errCode})` };
+      }
+      return JSON.parse(res.reply.readString()) as RpcActionResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : JSON.stringify(err) };
     } finally {
       data.reclaim();
       reply.reclaim();

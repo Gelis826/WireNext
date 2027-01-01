@@ -451,6 +451,21 @@ void EtEventTrampoline(uint64_t raw_handle, const char* event_type, const char* 
     NativeSessionEventTrampoline(wglink::EngineProtocol::EasyTier, raw_handle, event_type, payload_json);
 }
 
+void TsEventTrampoline(uint64_t raw_handle, const char* event_type, const char* payload_json) {
+    NativeSessionEventTrampoline(wglink::EngineProtocol::Tailscale, raw_handle, event_type, payload_json);
+}
+
+void OcEventTrampoline(uint64_t raw_handle, const char* event_type, const char* payload_json) {
+    NativeSessionEventTrampoline(wglink::EngineProtocol::OpenConnect, raw_handle, event_type, payload_json);
+}
+
+bool IsDynamicProtocol(wglink::EngineProtocol proto) {
+    return proto == wglink::EngineProtocol::OpenVpn ||
+           proto == wglink::EngineProtocol::EasyTier ||
+           proto == wglink::EngineProtocol::Tailscale ||
+           proto == wglink::EngineProtocol::OpenConnect;
+}
+
 void ReleaseSessionTsfn(uint64_t tagged_handle) {
     napi_threadsafe_function tsfn = nullptr;
     {
@@ -512,7 +527,7 @@ napi_value ParseProfile(napi_env env, napi_callback_info info) {
             return wglink::TakeOwnedString(wg_parse_config(rawText.c_str()));
         });
     }
-    if (proto == wglink::EngineProtocol::OpenVpn || proto == wglink::EngineProtocol::EasyTier) {
+    if (IsDynamicProtocol(proto)) {
         return RunAsyncString(env, "parse_profile_ext", [proto, rawText = std::move(rawText)]() {
             const auto* eng = wglink::GetEngine(proto);
             if (eng == nullptr) {
@@ -556,7 +571,7 @@ napi_value PrepareSession(napi_env env, napi_callback_info info) {
                 return out;
             });
     }
-    if (proto == wglink::EngineProtocol::OpenVpn || proto == wglink::EngineProtocol::EasyTier) {
+    if (IsDynamicProtocol(proto)) {
         return RunAsyncString(env, "prepare_session_ext",
             [proto, secretText = std::move(secretText), optionsJson = std::move(optionsJson)]() {
                 const auto* eng = wglink::GetEngine(proto);
@@ -611,9 +626,23 @@ napi_value RegisterSessionEventCb(napi_env env, napi_callback_info info) {
         ReleaseSessionTsfn(taggedHandle);
         return MakeInt32(env, -4);
     }
-    wglink::EngineEventCb cb = (proto == wglink::EngineProtocol::OpenVpn)
-        ? &OvpnEventTrampoline
-        : &EtEventTrampoline;
+    wglink::EngineEventCb cb = nullptr;
+    switch (proto) {
+        case wglink::EngineProtocol::OpenVpn:
+            cb = &OvpnEventTrampoline;
+            break;
+        case wglink::EngineProtocol::EasyTier:
+            cb = &EtEventTrampoline;
+            break;
+        case wglink::EngineProtocol::Tailscale:
+            cb = &TsEventTrampoline;
+            break;
+        case wglink::EngineProtocol::OpenConnect:
+            cb = &OcEventTrampoline;
+            break;
+        default:
+            break;
+    }
     return MakeInt32(env, eng->set_event_cb(rawHandle, cb));
 }
 
@@ -735,6 +764,106 @@ napi_value StopSession(napi_env env, napi_callback_info info) {
     });
 }
 
+napi_value SubmitSessionAuthResponse(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    std::string responseJson;
+    if (argc < 2 || !ReadHandleArg(env, args[0], taggedHandle) || !ReadUtf8Arg(env, args[1], responseJson)) {
+        return MakeInt32(env, -1);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr || eng->submit_auth_response == nullptr) {
+        return MakeInt32(env, -2);
+    }
+    return MakeInt32(env, eng->submit_auth_response(rawHandle, responseJson.c_str()));
+}
+
+napi_value ConfirmSessionServerCert(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    std::string sha256;
+    bool trust = false;
+    if (argc < 3 || !ReadHandleArg(env, args[0], taggedHandle) ||
+        !ReadUtf8Arg(env, args[1], sha256) ||
+        napi_get_value_bool(env, args[2], &trust) != napi_ok) {
+        return MakeInt32(env, -1);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    uint64_t rawHandle = wglink::ExtractRawHandle(taggedHandle);
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr || eng->confirm_server_cert == nullptr) {
+        return MakeInt32(env, -2);
+    }
+    return MakeInt32(env, eng->confirm_server_cert(rawHandle, sha256.c_str(), trust ? 1 : 0));
+}
+
+napi_value UpdateSessionPhysicalNetId(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t taggedHandle = 0;
+    int32_t netId = 0;
+    if (argc < 2 || !ReadHandleArg(env, args[0], taggedHandle) ||
+        napi_get_value_int32(env, args[1], &netId) != napi_ok) {
+        return MakeInt32(env, -1);
+    }
+    auto proto = wglink::ExtractHandleProtocol(taggedHandle);
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr || eng->set_physical_net_id == nullptr) {
+        return MakeInt32(env, -2);
+    }
+    eng->set_physical_net_id(netId);
+    return MakeInt32(env, 0);
+}
+
+napi_value TrimEngineMemory(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string protoName;
+    if (argc < 1 || !ReadUtf8Arg(env, args[0], protoName)) {
+        return MakeInt32(env, -1);
+    }
+    auto proto = wglink::ParseProtocolName(protoName);
+    const auto* eng = wglink::GetEngine(proto);
+    if (eng == nullptr || eng->trim_memory == nullptr) {
+        return MakeInt32(env, 0);
+    }
+    eng->trim_memory();
+    return MakeInt32(env, 0);
+}
+
+napi_value GetEngineVersions(napi_env env, napi_callback_info /*info*/) {
+    return MakeString(env, wglink::GetEngineVersionsJson());
+}
+
+napi_value ProbeEngine(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string protoName;
+    if (argc < 1 || !ReadUtf8Arg(env, args[0], protoName)) {
+        return RunAsyncString(env, "probe_engine_err", []() {
+            return std::string("{\"ok\":false,\"error\":\"missing protocol\"}");
+        });
+    }
+    auto proto = wglink::ParseProtocolName(protoName);
+    return RunAsyncString(env, "probe_engine", [proto]() {
+        const auto* eng = wglink::GetEngine(proto);
+        if (eng == nullptr) {
+            return std::string("{\"ok\":false,\"error\":\"dlopen failed\"}");
+        }
+        std::string ver = wglink::TakeEngineString(eng, eng->engine_version());
+        return std::string("{\"ok\":true,\"version\":\"") + ver + "\"}";
+    });
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -765,6 +894,12 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getSessionStats", nullptr, GetSessionStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reconnectSession", nullptr, ReconnectSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopSession", nullptr, StopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"submitSessionAuthResponse", nullptr, SubmitSessionAuthResponse, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"confirmSessionServerCert", nullptr, ConfirmSessionServerCert, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"updateSessionPhysicalNetId", nullptr, UpdateSessionPhysicalNetId, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"trimEngineMemory", nullptr, TrimEngineMemory, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getEngineVersions", nullptr, GetEngineVersions, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeEngine", nullptr, ProbeEngine, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

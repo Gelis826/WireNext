@@ -14,8 +14,12 @@ constexpr uint64_t kHandleRawMask = (1ULL << kHandleTagShift) - 1;
 
 std::mutex g_ovpn_mu;
 std::mutex g_et_mu;
+std::mutex g_ts_mu;
+std::mutex g_oc_mu;
 DynamicEngineVTable g_ovpn;
 DynamicEngineVTable g_et;
+DynamicEngineVTable g_ts;
+DynamicEngineVTable g_oc;
 
 LogLevel ToHilogLevel(int32_t level) {
     switch (level) {
@@ -48,6 +52,14 @@ bool LoadSym(void* dl, const char* name, Fn& out, std::string& err) {
     }
     out = reinterpret_cast<Fn>(sym);
     return true;
+}
+
+template <typename Fn>
+void LoadOptionalSym(void* dl, const char* name, Fn& out) {
+    void* sym = dlsym(dl, name);
+    if (sym != nullptr) {
+        out = reinterpret_cast<Fn>(sym);
+    }
 }
 
 const DynamicEngineVTable* LoadEngineLocked(
@@ -99,6 +111,11 @@ const DynamicEngineVTable* LoadEngineLocked(
     slot.dl = dl;
     slot.loaded = true;
     slot.load_error.clear();
+    // Optional extended hooks (Tailscale / OpenConnect)
+    LoadOptionalSym(dl, (p + "_set_physical_net_id").c_str(), slot.set_physical_net_id);
+    LoadOptionalSym(dl, (p + "_submit_auth_response").c_str(), slot.submit_auth_response);
+    LoadOptionalSym(dl, (p + "_confirm_server_cert").c_str(), slot.confirm_server_cert);
+    LoadOptionalSym(dl, (p + "_trim_memory").c_str(), slot.trim_memory);
     slot.set_log_cb(&EngineLogSink);
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
                  "Lazily loaded engine %{public}s", so_name);
@@ -117,6 +134,12 @@ EngineProtocol ParseProtocolName(const std::string& name) {
     if (name == "easytier" || name == "et") {
         return EngineProtocol::EasyTier;
     }
+    if (name == "tailscale" || name == "headscale" || name == "ts") {
+        return EngineProtocol::Tailscale;
+    }
+    if (name == "openconnect" || name == "anyconnect" || name == "oc") {
+        return EngineProtocol::OpenConnect;
+    }
     return EngineProtocol::Unknown;
 }
 
@@ -133,6 +156,10 @@ EngineProtocol ExtractHandleProtocol(uint64_t tagged_handle) {
             return EngineProtocol::OpenVpn;
         case 3:
             return EngineProtocol::EasyTier;
+        case 4:
+            return EngineProtocol::Tailscale;
+        case 5:
+            return EngineProtocol::OpenConnect;
         default:
             return EngineProtocol::WireGuard;
     }
@@ -151,6 +178,14 @@ const DynamicEngineVTable* GetEngine(EngineProtocol proto) {
         std::lock_guard<std::mutex> lock(g_et_mu);
         return LoadEngineLocked(g_et, "libet_engine.so", "et");
     }
+    if (proto == EngineProtocol::Tailscale) {
+        std::lock_guard<std::mutex> lock(g_ts_mu);
+        return LoadEngineLocked(g_ts, "libts_engine.so", "ts");
+    }
+    if (proto == EngineProtocol::OpenConnect) {
+        std::lock_guard<std::mutex> lock(g_oc_mu);
+        return LoadEngineLocked(g_oc, "liboc_engine.so", "oc");
+    }
     return nullptr;
 }
 
@@ -168,6 +203,8 @@ std::string TakeEngineString(const DynamicEngineVTable* eng, char* ptr) {
 std::string GetEngineVersionsJson() {
     std::string ovpnVer = "unloaded";
     std::string etVer = "unloaded";
+    std::string tsVer = "unloaded";
+    std::string ocVer = "unloaded";
     {
         std::lock_guard<std::mutex> lock(g_ovpn_mu);
         if (g_ovpn.loaded && g_ovpn.engine_version != nullptr) {
@@ -180,7 +217,22 @@ std::string GetEngineVersionsJson() {
             etVer = TakeEngineString(&g_et, g_et.engine_version());
         }
     }
-    return std::string("{\"openvpn\":\"") + ovpnVer + "\",\"easytier\":\"" + etVer + "\"}";
+    {
+        std::lock_guard<std::mutex> lock(g_ts_mu);
+        if (g_ts.loaded && g_ts.engine_version != nullptr) {
+            tsVer = TakeEngineString(&g_ts, g_ts.engine_version());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_oc_mu);
+        if (g_oc.loaded && g_oc.engine_version != nullptr) {
+            ocVer = TakeEngineString(&g_oc, g_oc.engine_version());
+        }
+    }
+    return std::string("{\"openvpn\":\"") + ovpnVer +
+           "\",\"easytier\":\"" + etVer +
+           "\",\"tailscale\":\"" + tsVer +
+           "\",\"openconnect\":\"" + ocVer + "\"}";
 }
 
 } // namespace wglink

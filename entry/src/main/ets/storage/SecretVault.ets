@@ -228,8 +228,25 @@ export class SecretVault {
     }
   }
 
+  async saveEncryptedState(id: string, stateJson: string): Promise<void> {
+    await this.saveEncryptedConfig(`${id}_ts_state`, stateJson);
+  }
+
+  async loadDecryptedState(id: string): Promise<string | null> {
+    const path = this.secretPath(`${id}_ts_state`);
+    try {
+      const exists = await fs.access(path);
+      if (!exists) {
+        return null;
+      }
+      return await this.loadDecryptedConfig(`${id}_ts_state`);
+    } catch (_) {
+      return null;
+    }
+  }
+
   async deleteSecret(id: string): Promise<void> {
-    for (const key of [id, `${id}_creds`]) {
+    for (const key of [id, `${id}_creds`, `${id}_ts_state`, `${id}_cert`, `${id}_key`]) {
       const path = this.secretPath(key);
       try {
         if (await fs.access(path)) {
