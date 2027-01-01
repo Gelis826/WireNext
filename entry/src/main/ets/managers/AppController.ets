@@ -22,7 +22,6 @@ import { diagLogs } from '../utils/LogBuffer';
 
 const DOMAIN: number = 0x2026;
 const TAG: string = 'AppCtrl';
-const KEEP_ALIVE_HEAL_COOLDOWN_MS: number = 15000;
 
 export interface ExternalAction {
   action: string;
@@ -72,7 +71,6 @@ export class AppController {
   private pollTimer: number = -1;
   private foreground: boolean = false;
   private lastFormUpdateMs: number = 0;
-  private lastKeepAliveHealMs: number = 0;
   private pendingExternalAction: ExternalAction | null = null;
   private externalSeqCounter: number = 0;
   private externalActionListener: (() => void) | null = null;
@@ -360,7 +358,6 @@ export class AppController {
     }
     if (this.isLiveState(this.store.telemetry.state)) {
       const prof = this.getProfileById(this.store.telemetry.activeTunnelId);
-      this.lastKeepAliveHealMs = Date.now();
       const running = await this.keepAlive.syncAndHeal({
         tunnelName: prof?.name ?? 'WireGuard',
         state: this.store.telemetry.state,
@@ -382,7 +379,7 @@ export class AppController {
     this.refreshNotificationPermission();
     const shouldReconnect = this.vpnClient?.isBound() === true || (await this.repo?.getRunningHint()) === true;
     if (shouldReconnect) {
-      await this.syncFromExtension(true, false);
+      await this.syncFromExtension(true);
     }
     if (this.isLiveState(this.store.telemetry.state)) {
       this.refreshKeepAliveStatus().catch(() => {});
@@ -460,7 +457,7 @@ export class AppController {
     }
   }
 
-  async syncFromExtension(tryReconnect: boolean, allowKeepAliveHeal: boolean = true): Promise<void> {
+  async syncFromExtension(tryReconnect: boolean): Promise<void> {
     if (!this.vpnClient) {
       return;
     }
@@ -495,18 +492,12 @@ export class AppController {
       const running = this.keepAlive.isRunning();
       this.store.keepAliveRunning = running;
       const prof = this.getProfileById(snap.activeTunnelId);
-      const notifSnap: NotificationStatusSnapshot = {
-        tunnelName: prof?.name ?? 'WireGuard',
-        state: snap.state,
-      };
       if (prevState !== snap.state) {
+        const notifSnap: NotificationStatusSnapshot = {
+          tunnelName: prof?.name ?? 'WireGuard',
+          state: snap.state,
+        };
         this.keepAlive.updateState(notifSnap);
-      } else if (allowKeepAliveHeal && this.foreground && !running) {
-        const now = Date.now();
-        if (now - this.lastKeepAliveHealMs >= KEEP_ALIVE_HEAL_COOLDOWN_MS) {
-          this.lastKeepAliveHealMs = now;
-          this.keepAlive.syncAndHeal(notifSnap).catch(() => {});
-        }
       }
     } else if (
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&
