@@ -14,6 +14,7 @@ export default class EntryAbility extends UIAbility {
   private onAvoidAreaChangeCb: ((opts: window.AvoidAreaOptions) => void) | null = null;
   private onWindowSizeChangeCb: ((size: window.Size) => void) | null = null;
   private onTitleBtnRectChangeCb: ((rect: window.TitleButtonRect) => void) | null = null;
+  private onWindowStatusChangeCb: ((status: window.WindowStatusType) => void) | null = null;
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
@@ -105,6 +106,7 @@ export default class EntryAbility extends UIAbility {
       }
       windowStage.getMainWindow().then((win: window.Window) => {
         this.mainWindow = win;
+        appController.setMainWindow(win);
         this.setupImmersiveWindow(win);
         this.syncSystemBarColors(win, appController.store.isDarkMode);
         if (appController.store.privacyAccepted) {
@@ -132,11 +134,26 @@ export default class EntryAbility extends UIAbility {
       };
       this.onTitleBtnRectChangeCb = (rect: window.TitleButtonRect) => {
         this.applyTitleButtonRect(rect);
+        const devType = deviceInfo.deviceType;
+        if (devType === 'tablet') {
+          appController.store.isFreeWindowDecorHidden =
+            appController.store.windowStatus === window.WindowStatusType.FLOATING ||
+            appController.store.windowStatus === window.WindowStatusType.MAXIMIZE ||
+            (rect !== undefined && rect.width > 0);
+        }
+      };
+      this.onWindowStatusChangeCb = (status: window.WindowStatusType) => {
+        appController.store.windowStatus = status;
+        this.updateWindowDecor(win);
+        this.updateAvoidAreas(win);
       };
       win.on('avoidAreaChange', this.onAvoidAreaChangeCb);
       win.on('windowSizeChange', this.onWindowSizeChangeCb);
       try {
         win.on('windowTitleButtonRectChange', this.onTitleBtnRectChangeCb);
+      } catch (_) {}
+      try {
+        win.on('windowStatusChange', this.onWindowStatusChangeCb);
       } catch (_) {}
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'setupImmersiveWindow warn: %{public}s', JSON.stringify(err));
@@ -158,11 +175,14 @@ export default class EntryAbility extends UIAbility {
   private applyTitleButtonRect(rect: window.TitleButtonRect | undefined): void {
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       appController.store.titleBtnRightVp = 0;
+      appController.store.titleBtnMarginRightVp = 20;
       appController.store.titleBtnTopVp = 0;
       appController.store.titleBtnHeightVp = 0;
       return;
     }
     appController.store.titleBtnRightVp = Math.max(0, rect.width);
+    // rect.right is typically distance from window right edge (~20vp); guard if a platform reports X coord
+    appController.store.titleBtnMarginRightVp = (rect.right > 0 && rect.right < 120) ? rect.right : 20;
     appController.store.titleBtnTopVp = Math.max(0, rect.top);
     appController.store.titleBtnHeightVp = Math.max(0, rect.height);
   }
@@ -172,24 +192,64 @@ export default class EntryAbility extends UIAbility {
       const devType = deviceInfo.deviceType;
       if (devType !== '2in1' && devType !== 'tablet') {
         appController.store.decorHeightVp = 0;
+        appController.store.isFreeWindowDecorHidden = false;
         this.applyTitleButtonRect(undefined);
         return;
       }
-      if (devType === '2in1') {
-        try {
-          win.setWindowDecorVisible(true);
-        } catch (_) {}
-      }
-      const decorH = win.getWindowDecorHeight();
-      appController.store.decorHeightVp = decorH > 0 ? decorH : 0;
+      let status: number = appController.store.windowStatus;
       try {
-        const rect = win.getTitleButtonRect();
-        this.applyTitleButtonRect(rect);
-      } catch (_) {
-        this.applyTitleButtonRect(undefined);
+        status = win.getWindowStatus();
+        appController.store.windowStatus = status;
+      } catch (_) {}
+
+      // Hide opaque system title bar so content blends seamlessly under floating 3-button controls
+      try {
+        win.setWindowDecorVisible(false);
+      } catch (_) {}
+      try {
+        win.setWindowTitleButtonVisible(true, true, true);
+      } catch (_) {}
+      try {
+        win.setWindowDecorHeight(56);
+      } catch (_) {}
+
+      let decorH = 0;
+      try {
+        decorH = win.getWindowDecorHeight();
+      } catch (_) {}
+      appController.store.decorHeightVp = decorH > 0 ? decorH : 0;
+
+      let rect: window.TitleButtonRect | undefined = undefined;
+      try {
+        rect = win.getTitleButtonRect();
+      } catch (_) {}
+      this.applyTitleButtonRect(rect);
+
+      if (devType === '2in1') {
+        appController.store.isFreeWindowDecorHidden = true;
+      } else {
+        appController.store.isFreeWindowDecorHidden =
+          status === window.WindowStatusType.FLOATING ||
+          status === window.WindowStatusType.MAXIMIZE ||
+          (rect !== undefined && rect.width > 0);
       }
+
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'windowDecor dev=%{public}s status=%{public}d hidden=%{public}s decorH=%{public}d btnRect=(r=%{public}d,t=%{public}d,w=%{public}d,h=%{public}d)',
+        devType,
+        status,
+        String(appController.store.isFreeWindowDecorHidden),
+        decorH,
+        rect?.right ?? -1,
+        rect?.top ?? -1,
+        rect?.width ?? -1,
+        rect?.height ?? -1
+      );
     } catch (_) {
       appController.store.decorHeightVp = 0;
+      appController.store.isFreeWindowDecorHidden = deviceInfo.deviceType === '2in1';
       this.applyTitleButtonRect(undefined);
     }
   }
@@ -249,6 +309,16 @@ export default class EntryAbility extends UIAbility {
         navigationBarContentColor: isDark ? '#FFFFFF' : '#191919',
         isStatusBarLightIcon: isDark,
       });
+      const devType = deviceInfo.deviceType;
+      if (devType === '2in1' || devType === 'tablet') {
+        try {
+          win.setDecorButtonStyle({
+            colorMode: isDark
+              ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+              : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT,
+          });
+        } catch (_) {}
+      }
     } catch (err) {
       hilog.debug(DOMAIN, TAG, 'syncSystemBarColors warn: %{public}s', JSON.stringify(err));
     }
@@ -290,11 +360,18 @@ export default class EntryAbility extends UIAbility {
           this.mainWindow.off('windowTitleButtonRectChange', this.onTitleBtnRectChangeCb);
         }
       } catch (_) {}
+      try {
+        if (this.onWindowStatusChangeCb) {
+          this.mainWindow.off('windowStatusChange', this.onWindowStatusChangeCb);
+        }
+      } catch (_) {}
       this.onAvoidAreaChangeCb = null;
       this.onWindowSizeChangeCb = null;
       this.onTitleBtnRectChangeCb = null;
+      this.onWindowStatusChangeCb = null;
       this.mainWindow = null;
     }
+    appController.setMainWindow(null);
     appController.setPrivacyAcceptedListener(null);
     appController.onDestroy();
   }

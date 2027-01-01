@@ -67,6 +67,10 @@ struct Index {
   @Local pendingSheetAction: string = '';
   @Local powerBtnScale: number = 1.0;
   @Local useHdsGlass: boolean = false;
+  private titleDragDownX: number = 0;
+  private titleDragDownY: number = 0;
+  private titleDragArmed: boolean = false;
+  private titleDragStarted: boolean = false;
 
   aboutToAppear(): void {
     this.useHdsGlass = supportsImmersiveMaterial();
@@ -145,19 +149,74 @@ struct Index {
   }
 
   @Computed
+  get fusedBarHeightVp(): number {
+    if (!this.store.isFreeWindowDecorHidden) {
+      return 58;
+    }
+    if (this.store.decorHeightVp > 0) {
+      return Math.max(48, Math.min(64, this.store.decorHeightVp));
+    }
+    return 56;
+  }
+
+  @Computed
+  get titleBtnClearanceVp(): number {
+    if (!this.store.isFreeWindowDecorHidden) {
+      return Math.max(20, this.store.rightInsetVp + 16);
+    }
+    const occupiedVp = this.store.titleBtnRightVp > 0
+      ? this.store.titleBtnRightVp + this.store.titleBtnMarginRightVp
+      : (this.store.is2in1 ? 132 : 0);
+    const breatheVp = this.store.windowWidthVp < 420 ? 8 : 12;
+    return occupiedVp > 0 ? occupiedVp + breatheVp : Math.max(20, this.store.rightInsetVp + 16);
+  }
+
+  @Computed
   get effectiveTopInsetVp(): number {
-    // On HarmonyOS 2in1 with native title bar visible (setWindowDecorVisible(true)),
-    // the system already starts the content viewport below the decor bar, so do not
-    // add decorHeightVp again (prevents double top spacing).
-    return this.store.is2in1 ? 0 : this.store.topInsetVp;
+    // When fused immersive decor bar is active on 2in1 / tablet freeform, content starts at y=0
+    return (this.store.isFreeWindowDecorHidden || this.store.is2in1) ? 0 : this.store.topInsetVp;
   }
 
   @Computed
   get singleHeaderRightInsetVp(): number {
-    if (this.store.isWideSplit || this.store.is2in1 || this.store.titleBtnRightVp <= 0) {
-      return Math.max(20, this.store.rightInsetVp + 16);
+    if (this.store.isFreeWindowDecorHidden) {
+      // In dual-pane split with profiles, the 3 floating buttons sit above the RIGHT pane, not the left pane
+      if (this.store.isWideSplit && this.store.profiles.length > 0) {
+        return 16;
+      }
+      return this.titleBtnClearanceVp;
     }
-    return Math.max(20, this.store.titleBtnRightVp + 12);
+    return Math.max(20, this.store.rightInsetVp + 16);
+  }
+
+  private handleTitleBarTouch(event: TouchEvent): void {
+    if (!this.store.isFreeWindowDecorHidden) {
+      return;
+    }
+    const touch = event.touches && event.touches.length > 0 ? event.touches[0] : undefined;
+    if (!touch) {
+      return;
+    }
+    if (event.type === TouchType.Down) {
+      this.titleDragDownX = touch.windowX;
+      this.titleDragDownY = touch.windowY;
+      this.titleDragStarted = false;
+      this.titleDragArmed = true;
+    } else if (event.type === TouchType.Move) {
+      if (this.titleDragArmed && !this.titleDragStarted) {
+        const dx = touch.windowX - this.titleDragDownX;
+        const dy = touch.windowY - this.titleDragDownY;
+        // 6vp threshold prevents micro-jitter during double-click from starting a window drag
+        if (dx * dx + dy * dy >= 36) {
+          this.titleDragStarted = true;
+          this.titleDragArmed = false;
+          appController.startWindowMoving();
+        }
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.titleDragArmed = false;
+      this.titleDragStarted = false;
+    }
   }
 
   private toast(msg: string): void {
@@ -823,13 +882,31 @@ struct Index {
 
   @Builder
   private topHeaderBar() {
-    Row({ space: 10 }) {
-      Text('WireNext')
-        .fontSize(26)
-        .fontWeight(FontWeight.Bold)
-        .letterSpacing(-0.4)
-        .fontColor($r('app.color.text_primary'))
-        .layoutWeight(1)
+    Row({ space: this.store.isFreeWindowDecorHidden && this.store.windowWidthVp < 420 ? 8 : 10 }) {
+      // Dedicated drag + double-click region (sibling of buttons so clicks never conflict)
+      Row() {
+        Text('WireNext')
+          .fontSize(this.store.isFreeWindowDecorHidden && this.store.windowWidthVp < 420 ? 22 : 26)
+          .fontWeight(FontWeight.Bold)
+          .letterSpacing(-0.4)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Blank()
+      }
+      .layoutWeight(1)
+      .height('100%')
+      .alignItems(VerticalAlign.Center)
+      .onTouch((event: TouchEvent) => {
+        this.handleTitleBarTouch(event);
+      })
+      .gesture(
+        TapGesture({ count: 2 }).onAction(() => {
+          if (this.store.isFreeWindowDecorHidden) {
+            appController.toggleWindowMaximize();
+          }
+        })
+      )
 
       Button() {
         SymbolGlyph($r('sys.symbol.info_circle'))
@@ -887,11 +964,13 @@ struct Index {
       })
     }
     .width('100%')
+    .height(this.store.isFreeWindowDecorHidden ? this.fusedBarHeightVp : undefined)
+    .alignItems(VerticalAlign.Center)
     .padding({
-      left: Math.max(20, this.store.leftInsetVp + 16),
+      left: Math.max(this.store.isFreeWindowDecorHidden ? 16 : 20, this.store.leftInsetVp + 16),
       right: this.singleHeaderRightInsetVp,
-      top: this.effectiveTopInsetVp + 10,
-      bottom: 14,
+      top: this.store.isFreeWindowDecorHidden ? 0 : this.effectiveTopInsetVp + 10,
+      bottom: this.store.isFreeWindowDecorHidden ? 0 : 14,
     })
     .backgroundEffect(
       this.useHdsGlass
@@ -1015,7 +1094,7 @@ struct Index {
   build() {
     if (!this.store.privacyAccepted) {
       PrivacyConsentGate({
-        topInsetVp: this.store.topInsetVp,
+        topInsetVp: this.store.isFreeWindowDecorHidden ? this.fusedBarHeightVp : this.store.topInsetVp,
         bottomInsetVp: this.store.bottomInsetVp,
         onAccept: () => {
           appController.acceptPrivacy();
@@ -1064,42 +1143,72 @@ struct Index {
             .color($r('app.color.divider'))
 
           Column() {
-            if (this.detailProfile) {
-              TunnelDetailSheet({
-                profile: this.detailProfile,
-                telemetry: this.store.telemetry,
-                isInlinePanel: true,
-                rightPaneWidthVp: this.rightPaneWidthVp,
-                is2in1: this.store.is2in1,
-                qrRequestSeq: this.qrRequestSeq,
-                onToggle: (id: string) => { this.handleToggle(id); },
-                onReconnect: async () => {
-                  const err = await appController.reconnectActive();
-                  if (err) {
-                    this.toast(err);
-                  } else {
-                    this.toast('已发起重连');
-                  }
-                },
-                onLoadConfText: async (id: string): Promise<string> => {
-                  try {
-                    return await appController.exportConfigText(id);
-                  } catch (err) {
-                    this.toast(err instanceof Error ? err.message : '读取配置失败');
-                    return '';
-                  }
-                },
-                onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
-                  this.handleSaveQrPng(pngBytes, name);
-                },
-                onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => {
-                  this.handleSaveQrFile(pngBytes, name);
-                },
-                onShare: (id: string) => { this.confirmShare(id); },
-                onEdit: (id: string) => { this.openEditFromDetail(id); },
-                onExport: (id: string) => { this.confirmExport(id); },
-                onDelete: (id: string) => { this.confirmDelete(id); },
+            if (this.store.isFreeWindowDecorHidden) {
+              // Fused right-pane window chrome strip: hosts tunnel title + drag/double-click + 3-button clearance
+              Row() {
+                Text(this.detailProfile?.name ?? '')
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor($r('app.color.text_primary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .height(this.fusedBarHeightVp)
+              .padding({ left: 24, right: this.titleBtnClearanceVp })
+              .alignItems(VerticalAlign.Center)
+              .onTouch((event: TouchEvent) => {
+                this.handleTitleBarTouch(event);
               })
+              .gesture(
+                TapGesture({ count: 2 }).onAction(() => {
+                  appController.toggleWindowMaximize();
+                })
+              )
+            }
+
+            if (this.detailProfile) {
+              Column() {
+                TunnelDetailSheet({
+                  profile: this.detailProfile,
+                  telemetry: this.store.telemetry,
+                  isInlinePanel: true,
+                  hideInlineTitle: this.store.isFreeWindowDecorHidden,
+                  rightPaneWidthVp: this.rightPaneWidthVp,
+                  is2in1: this.store.is2in1,
+                  qrRequestSeq: this.qrRequestSeq,
+                  onToggle: (id: string) => { this.handleToggle(id); },
+                  onReconnect: async () => {
+                    const err = await appController.reconnectActive();
+                    if (err) {
+                      this.toast(err);
+                    } else {
+                      this.toast('已发起重连');
+                    }
+                  },
+                  onLoadConfText: async (id: string): Promise<string> => {
+                    try {
+                      return await appController.exportConfigText(id);
+                    } catch (err) {
+                      this.toast(err instanceof Error ? err.message : '读取配置失败');
+                      return '';
+                    }
+                  },
+                  onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
+                    this.handleSaveQrPng(pngBytes, name);
+                  },
+                  onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => {
+                    this.handleSaveQrFile(pngBytes, name);
+                  },
+                  onShare: (id: string) => { this.confirmShare(id); },
+                  onEdit: (id: string) => { this.openEditFromDetail(id); },
+                  onExport: (id: string) => { this.confirmExport(id); },
+                  onDelete: (id: string) => { this.confirmDelete(id); },
+                })
+              }
+              .layoutWeight(1)
+              .width('100%')
             } else {
               Column({ space: 10 }) {
                 SymbolGlyph($r('sys.symbol.checkmark_shield'))
@@ -1111,14 +1220,14 @@ struct Index {
                   .fontColor($r('app.color.text_secondary'))
               }
               .width('100%')
-              .height('100%')
+              .layoutWeight(1)
               .justifyContent(FlexAlign.Center)
             }
           }
           .layoutWeight(1)
           .height('100%')
           .padding({
-            top: this.effectiveTopInsetVp + 14,
+            top: this.store.isFreeWindowDecorHidden ? 0 : this.effectiveTopInsetVp + 14,
             right: this.store.rightInsetVp,
             bottom: this.store.bottomInsetVp + 12,
           })

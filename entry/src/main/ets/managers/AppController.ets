@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -46,8 +47,11 @@ export class AppStore {
   @Trace rightInsetVp: number = 0;
   @Trace decorHeightVp: number = 0;
   @Trace titleBtnRightVp: number = 0;
+  @Trace titleBtnMarginRightVp: number = 20;
   @Trace titleBtnTopVp: number = 0;
   @Trace titleBtnHeightVp: number = 0;
+  @Trace isFreeWindowDecorHidden: boolean = false;
+  @Trace windowStatus: number = 0;
   @Trace lastCrashed: boolean = false;
   @Trace keepAliveRunning: boolean = false;
   @Trace notificationEnabled: boolean = false;
@@ -60,6 +64,7 @@ export class AppStore {
 export class AppController {
   readonly store: AppStore = new AppStore();
   private context: common.UIAbilityContext | null = null;
+  private mainWindow: window.Window | null = null;
   private repo: ProfileRepository | null = null;
   private vpnClient: VpnClient | null = null;
   private keepAlive: NotificationKeepAlive | null = null;
@@ -78,6 +83,39 @@ export class AppController {
 
   setPrivacyAcceptedListener(cb: (() => void) | null): void {
     this.privacyAcceptedListener = cb;
+  }
+
+  setMainWindow(win: window.Window | null): void {
+    this.mainWindow = win;
+  }
+
+  startWindowMoving(): void {
+    const win = this.mainWindow;
+    if (!win) {
+      return;
+    }
+    try {
+      win.startMoving().catch(() => {});
+    } catch (_) {}
+  }
+
+  toggleWindowMaximize(): void {
+    const win = this.mainWindow;
+    if (!win) {
+      return;
+    }
+    try {
+      let status = this.store.windowStatus;
+      try {
+        status = win.getWindowStatus();
+        this.store.windowStatus = status;
+      } catch (_) {}
+      if (status === window.WindowStatusType.MAXIMIZE || status === window.WindowStatusType.FULL_SCREEN) {
+        win.recover().catch(() => {});
+      } else {
+        win.maximize(window.MaximizePresentation.FOLLOW_APP_IMMERSIVE_SETTING).catch(() => {});
+      }
+    } catch (_) {}
   }
 
   init(context: common.UIAbilityContext): void {

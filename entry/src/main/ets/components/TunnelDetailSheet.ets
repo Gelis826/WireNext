@@ -80,6 +80,7 @@ export struct TunnelDetailSheet {
   @Param profile: TunnelProfileVM = new TunnelProfileVM();
   @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
   @Param isInlinePanel: boolean = false;
+  @Param hideInlineTitle: boolean = false;
   @Param rightPaneWidthVp: number = 0;
   @Param is2in1: boolean = false;
   @Param qrRequestSeq: number = 0;
@@ -216,7 +217,7 @@ export struct TunnelDetailSheet {
             },
           })
         } else {
-        if (this.isInlinePanel) {
+        if (this.isInlinePanel && !this.hideInlineTitle) {
           Row() {
             Text(this.profile.name)
               .fontSize(22)
