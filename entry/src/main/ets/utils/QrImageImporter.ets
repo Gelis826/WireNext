@@ -33,7 +33,10 @@ export async function pickQrImageUri(context: common.UIAbilityContext): Promise<
   const docPicker = new picker.DocumentViewPicker(context);
   const docOpts: picker.DocumentSelectOptions = {
     maxSelectNumber: 1,
-    fileSuffixFilters: ['.png', '.jpg', '.jpeg', '.webp', '.bmp'],
+    fileSuffixFilters: [
+      '二维码图片|.png,.jpg,.jpeg,.webp,.bmp',
+      '所有文件 (*.*)|.*',
+    ],
   };
   const uris = await docPicker.select(docOpts);
   if (!uris || uris.length === 0) {

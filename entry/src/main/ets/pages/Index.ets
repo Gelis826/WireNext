@@ -146,12 +146,15 @@ struct Index {
 
   @Computed
   get effectiveTopInsetVp(): number {
-    return Math.max(this.store.topInsetVp, this.store.decorHeightVp);
+    // On HarmonyOS 2in1 with native title bar visible (setWindowDecorVisible(true)),
+    // the system already starts the content viewport below the decor bar, so do not
+    // add decorHeightVp again (prevents double top spacing).
+    return this.store.is2in1 ? 0 : this.store.topInsetVp;
   }
 
   @Computed
   get singleHeaderRightInsetVp(): number {
-    if (this.store.isWideSplit || this.store.titleBtnRightVp <= 0) {
+    if (this.store.isWideSplit || this.store.is2in1 || this.store.titleBtnRightVp <= 0) {
       return Math.max(20, this.store.rightInsetVp + 16);
     }
     return Math.max(20, this.store.titleBtnRightVp + 12);
@@ -433,7 +436,10 @@ struct Index {
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.select({
         maxSelectNumber: 1,
-        fileSuffixFilters: ['.conf', '.txt', '.png', '.jpg', '.jpeg', '.webp', '.bmp'],
+        fileSuffixFilters: [
+          'WireGuard 与二维码|.conf,.txt,.png,.jpg,.jpeg,.webp,.bmp',
+          '所有文件 (*.*)|.*',
+        ],
       });
       if (!uris || uris.length === 0) {
         return;
@@ -732,48 +738,43 @@ struct Index {
   }
 
   @Builder
-  private detailContentBuilder(prof: TunnelProfileVM, inlineMode: boolean) {
-    TunnelDetailSheet({
-      profile: prof,
-      telemetry: this.store.telemetry,
-      isInlinePanel: inlineMode,
-      rightPaneWidthVp: inlineMode ? this.rightPaneWidthVp : 0,
-      is2in1: this.store.is2in1,
-      qrRequestSeq: this.qrRequestSeq,
-      onToggle: (id: string) => { this.handleToggle(id); },
-      onReconnect: async () => {
-        const err = await appController.reconnectActive();
-        if (err) {
-          this.toast(err);
-        } else {
-          this.toast('已发起重连');
-        }
-      },
-      onLoadConfText: async (id: string): Promise<string> => {
-        try {
-          return await appController.exportConfigText(id);
-        } catch (err) {
-          this.toast(err instanceof Error ? err.message : '读取配置失败');
-          return '';
-        }
-      },
-      onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
-        this.handleSaveQrPng(pngBytes, name);
-      },
-      onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => {
-        this.handleSaveQrFile(pngBytes, name);
-      },
-      onShare: (id: string) => { this.confirmShare(id); },
-      onEdit: (id: string) => { this.openEditFromDetail(id); },
-      onExport: (id: string) => { this.confirmExport(id); },
-      onDelete: (id: string) => { this.confirmDelete(id); },
-    })
-  }
-
-  @Builder
   private detailSheetBuilder() {
     if (this.detailProfile) {
-      this.detailContentBuilder(this.detailProfile, false)
+      TunnelDetailSheet({
+        profile: this.detailProfile,
+        telemetry: this.store.telemetry,
+        isInlinePanel: false,
+        rightPaneWidthVp: 0,
+        is2in1: this.store.is2in1,
+        qrRequestSeq: this.qrRequestSeq,
+        onToggle: (id: string) => { this.handleToggle(id); },
+        onReconnect: async () => {
+          const err = await appController.reconnectActive();
+          if (err) {
+            this.toast(err);
+          } else {
+            this.toast('已发起重连');
+          }
+        },
+        onLoadConfText: async (id: string): Promise<string> => {
+          try {
+            return await appController.exportConfigText(id);
+          } catch (err) {
+            this.toast(err instanceof Error ? err.message : '读取配置失败');
+            return '';
+          }
+        },
+        onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
+          this.handleSaveQrPng(pngBytes, name);
+        },
+        onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => {
+          this.handleSaveQrFile(pngBytes, name);
+        },
+        onShare: (id: string) => { this.confirmShare(id); },
+        onEdit: (id: string) => { this.openEditFromDetail(id); },
+        onExport: (id: string) => { this.confirmExport(id); },
+        onDelete: (id: string) => { this.confirmDelete(id); },
+      })
     }
   }
 
@@ -1064,7 +1065,41 @@ struct Index {
 
           Column() {
             if (this.detailProfile) {
-              this.detailContentBuilder(this.detailProfile, true)
+              TunnelDetailSheet({
+                profile: this.detailProfile,
+                telemetry: this.store.telemetry,
+                isInlinePanel: true,
+                rightPaneWidthVp: this.rightPaneWidthVp,
+                is2in1: this.store.is2in1,
+                qrRequestSeq: this.qrRequestSeq,
+                onToggle: (id: string) => { this.handleToggle(id); },
+                onReconnect: async () => {
+                  const err = await appController.reconnectActive();
+                  if (err) {
+                    this.toast(err);
+                  } else {
+                    this.toast('已发起重连');
+                  }
+                },
+                onLoadConfText: async (id: string): Promise<string> => {
+                  try {
+                    return await appController.exportConfigText(id);
+                  } catch (err) {
+                    this.toast(err instanceof Error ? err.message : '读取配置失败');
+                    return '';
+                  }
+                },
+                onSaveQrPng: (pngBytes: ArrayBuffer, name: string) => {
+                  this.handleSaveQrPng(pngBytes, name);
+                },
+                onSaveQrFile: (pngBytes: ArrayBuffer, name: string) => {
+                  this.handleSaveQrFile(pngBytes, name);
+                },
+                onShare: (id: string) => { this.confirmShare(id); },
+                onEdit: (id: string) => { this.openEditFromDetail(id); },
+                onExport: (id: string) => { this.confirmExport(id); },
+                onDelete: (id: string) => { this.confirmDelete(id); },
+              })
             } else {
               Column({ space: 10 }) {
                 SymbolGlyph($r('sys.symbol.checkmark_shield'))

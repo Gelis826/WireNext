@@ -15,6 +15,67 @@ import {
 } from '../models/TunnelModels';
 
 @ComponentV2
+struct DetailMetricCell {
+  @Param label: string = '';
+  @Param value: string = '';
+
+  build() {
+    Column({ space: 4 }) {
+      Text(this.label)
+        .fontSize(12)
+        .fontColor($r('app.color.text_secondary'))
+      Text(this.value)
+        .fontSize(17)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+        .fontFeature("'tnum' 1")
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Start)
+    .padding(14)
+    .borderRadius(16)
+    .backgroundColor($r('app.color.surface_subtle'))
+  }
+}
+
+@ComponentV2
+struct DetailInfoRow {
+  @Param label: string = '';
+  @Param value: string = '';
+  @Param isLast: boolean = false;
+
+  build() {
+    Column() {
+      Row({ space: 12 }) {
+        Text(this.label)
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+          .width(84)
+        Text(this.value || '未配置')
+          .fontSize(14)
+          .fontColor(this.value ? $r('app.color.text_primary') : $r('app.color.text_tertiary'))
+          .fontFeature("'tnum' 1")
+          .layoutWeight(1)
+          .textAlign(TextAlign.End)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+
+      if (!this.isLast) {
+        Divider()
+          .color($r('app.color.divider'))
+          .strokeWidth(0.5)
+          .margin({ left: 16, right: 16 })
+      }
+    }
+  }
+}
+
+@ComponentV2
 export struct TunnelDetailSheet {
   @Param profile: TunnelProfileVM = new TunnelProfileVM();
   @Param telemetry: LiveTelemetryVM = new LiveTelemetryVM();
@@ -102,56 +163,6 @@ export struct TunnelDetailSheet {
   @Computed
   get isBusy(): boolean {
     return isBusyState(this.effectiveState);
-  }
-
-  @Builder
-  private metricCell(label: string, value: string) {
-    Column({ space: 4 }) {
-      Text(label)
-        .fontSize(12)
-        .fontColor($r('app.color.text_secondary'))
-      Text(value)
-        .fontSize(17)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.text_primary'))
-        .fontFeature("'tnum' 1")
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .layoutWeight(1)
-    .alignItems(HorizontalAlign.Start)
-    .padding(14)
-    .borderRadius(16)
-    .backgroundColor($r('app.color.surface_subtle'))
-  }
-
-  @Builder
-  private infoRow(label: string, value: string, isLast: boolean = false) {
-    Column() {
-      Row({ space: 12 }) {
-        Text(label)
-          .fontSize(14)
-          .fontColor($r('app.color.text_secondary'))
-          .width(84)
-        Text(value || '未配置')
-          .fontSize(14)
-          .fontColor(value ? $r('app.color.text_primary') : $r('app.color.text_tertiary'))
-          .fontFeature("'tnum' 1")
-          .layoutWeight(1)
-          .textAlign(TextAlign.End)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
-
-      if (!isLast) {
-        Divider()
-          .color($r('app.color.divider'))
-          .strokeWidth(0.5)
-          .margin({ left: 16, right: 16 })
-      }
-    }
   }
 
   build() {
@@ -299,30 +310,30 @@ export struct TunnelDetailSheet {
             if (this.useThreeColMetrics) {
               Column({ space: 10 }) {
                 Row({ space: 10 }) {
-                  this.metricCell('下行速率', formatRate(this.telemetry.rxRateBps))
-                  this.metricCell('上行速率', formatRate(this.telemetry.txRateBps))
-                  this.metricCell('连接时长', this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--')
+                  DetailMetricCell({ label: '下行速率', value: formatRate(this.telemetry.rxRateBps) })
+                  DetailMetricCell({ label: '上行速率', value: formatRate(this.telemetry.txRateBps) })
+                  DetailMetricCell({ label: '连接时长', value: this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--' })
                 }
                 Row({ space: 10 }) {
-                  this.metricCell('累计接收', formatBytes(this.telemetry.rxBytes))
-                  this.metricCell('累计发送', formatBytes(this.telemetry.txBytes))
-                  this.metricCell('最新握手', formatHandshakeAgo(this.telemetry.lastHandshakeSec))
+                  DetailMetricCell({ label: '累计接收', value: formatBytes(this.telemetry.rxBytes) })
+                  DetailMetricCell({ label: '累计发送', value: formatBytes(this.telemetry.txBytes) })
+                  DetailMetricCell({ label: '最新握手', value: formatHandshakeAgo(this.telemetry.lastHandshakeSec) })
                 }
               }
               .width('100%')
             } else {
               Column({ space: 10 }) {
                 Row({ space: 10 }) {
-                  this.metricCell('下行速率', formatRate(this.telemetry.rxRateBps))
-                  this.metricCell('上行速率', formatRate(this.telemetry.txRateBps))
+                  DetailMetricCell({ label: '下行速率', value: formatRate(this.telemetry.rxRateBps) })
+                  DetailMetricCell({ label: '上行速率', value: formatRate(this.telemetry.txRateBps) })
                 }
                 Row({ space: 10 }) {
-                  this.metricCell('累计接收', formatBytes(this.telemetry.rxBytes))
-                  this.metricCell('累计发送', formatBytes(this.telemetry.txBytes))
+                  DetailMetricCell({ label: '累计接收', value: formatBytes(this.telemetry.rxBytes) })
+                  DetailMetricCell({ label: '累计发送', value: formatBytes(this.telemetry.txBytes) })
                 }
                 Row({ space: 10 }) {
-                  this.metricCell('连接时长', this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--')
-                  this.metricCell('最新握手', formatHandshakeAgo(this.telemetry.lastHandshakeSec))
+                  DetailMetricCell({ label: '连接时长', value: this.isLive ? formatDuration(this.telemetry.uptimeSec) : '--:--' })
+                  DetailMetricCell({ label: '最新握手', value: formatHandshakeAgo(this.telemetry.lastHandshakeSec) })
                 }
               }
               .width('100%')
@@ -334,21 +345,21 @@ export struct TunnelDetailSheet {
         .borderRadius(20)
         .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
 
-        // Safe config summary card (no secrets)
+        // Safe config summary card (no secrets) — @ComponentV2 rows avoid @Builder primitive capture
         Column() {
-          this.infoRow('虚拟 IP', this.profile.addresses.join(', '))
-          this.infoRow('允许网段', this.profile.allowedIps.join(', '))
-          this.infoRow('DNS', this.profile.dns.length > 0 ? this.profile.dns.join(', ') : '未设置')
-          this.infoRow('MTU', this.profile.mtu > 0 ? `${this.profile.mtu}` : '系统默认')
-          this.infoRow('预共享密钥', this.profile.hasPresharedKey ? '已启用' : '未启用')
-          this.infoRow('保活间隔', this.profile.persistentKeepalive > 0 ? `${this.profile.persistentKeepalive} 秒` : '已关闭')
+          DetailInfoRow({ label: '虚拟 IP', value: this.profile.addresses.join(', ') })
+          DetailInfoRow({ label: '允许网段', value: this.profile.allowedIps.join(', ') })
+          DetailInfoRow({ label: 'DNS', value: this.profile.dns.length > 0 ? this.profile.dns.join(', ') : '未设置' })
+          DetailInfoRow({ label: 'MTU', value: this.profile.mtu > 0 ? `${this.profile.mtu}` : '系统默认' })
+          DetailInfoRow({ label: '预共享密钥', value: this.profile.hasPresharedKey ? '已启用' : '未启用' })
+          DetailInfoRow({ label: '保活间隔', value: this.profile.persistentKeepalive > 0 ? `${this.profile.persistentKeepalive} 秒` : '已关闭' })
           if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.endpointResolved) {
-            this.infoRow('当前对端', this.telemetry.endpointResolved)
+            DetailInfoRow({ label: '当前对端', value: this.telemetry.endpointResolved })
           }
           if (this.telemetry.activeTunnelId === this.profile.id) {
-            this.infoRow('数据包', `↓ ${this.telemetry.rxPackets}  ↑ ${this.telemetry.txPackets}`)
+            DetailInfoRow({ label: '数据包', value: `↓ ${this.telemetry.rxPackets}  ↑ ${this.telemetry.txPackets}` })
           }
-          this.infoRow('本地公钥', shortKey(this.profile.publicKey), true)
+          DetailInfoRow({ label: '本地公钥', value: shortKey(this.profile.publicKey), isLast: true })
         }
         .width('100%')
         .borderRadius(20)
