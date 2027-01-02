@@ -3,6 +3,9 @@ package main
 import (
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
+	"sync/atomic"
 
 	"tailscale.com/net/netmon"
 )
@@ -16,10 +19,78 @@ type rawIfaceEntry struct {
 	HWAddr []byte
 }
 
+var currentPhysicalIface atomic.Pointer[PhysicalIfaceOption]
+
+func setPhysicalIfaceHint(opt *PhysicalIfaceOption) {
+	if opt == nil || strings.TrimSpace(opt.Name) == "" {
+		currentPhysicalIface.Store(nil)
+		return
+	}
+	cp := &PhysicalIfaceOption{
+		Name:    strings.TrimSpace(opt.Name),
+		Index:   opt.Index,
+		MTU:     opt.MTU,
+		Addrs:   append([]string(nil), opt.Addrs...),
+		Gateway: strings.TrimSpace(opt.Gateway),
+	}
+	currentPhysicalIface.Store(cp)
+	applyPlatformDefaultRouteHints(cp.Name, cp.Gateway)
+}
+
+func parseSafeIPNet(raw string) *net.IPNet {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if addrPart, bitsPart, hasSlash := strings.Cut(s, "/"); hasSlash {
+		orig, err := netip.ParseAddr(strings.TrimSpace(addrPart))
+		if err != nil {
+			return nil
+		}
+		maskBits, err := strconv.Atoi(strings.TrimSpace(bitsPart))
+		if err != nil {
+			return nil
+		}
+		addr := orig.Unmap()
+		maxBits := 32
+		if orig.Is4In6() {
+			maskBits -= 96
+		} else if addr.Is6() {
+			maxBits = 128
+		}
+		if maskBits < 0 {
+			maskBits = 0
+		} else if maskBits > maxBits {
+			maskBits = maxBits
+		}
+		mask := net.CIDRMask(maskBits, maxBits)
+		if mask == nil {
+			mask = net.CIDRMask(maxBits, maxBits)
+		}
+		return &net.IPNet{
+			IP:   addr.AsSlice(),
+			Mask: mask,
+		}
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		addr := a.Unmap()
+		maxBits := 32
+		if addr.Is6() {
+			maxBits = 128
+		}
+		return &net.IPNet{
+			IP:   addr.AsSlice(),
+			Mask: net.CIDRMask(maxBits, maxBits),
+		}
+	}
+	return nil
+}
+
 func convertRawEntriesToNetmon(entries []rawIfaceEntry) []netmon.Interface {
 	out := make([]netmon.Interface, 0, len(entries))
 	for i, e := range entries {
-		if e.Name == "" {
+		name := strings.TrimSpace(e.Name)
+		if name == "" {
 			continue
 		}
 		idx := e.Index
@@ -27,7 +98,7 @@ func convertRawEntriesToNetmon(entries []rawIfaceEntry) []netmon.Interface {
 			idx = i + 1
 		}
 		mtu := e.MTU
-		if mtu <= 0 {
+		if mtu < 576 || mtu > 65535 {
 			mtu = 1500
 		}
 		flags := e.Flags
@@ -36,28 +107,8 @@ func convertRawEntriesToNetmon(entries []rawIfaceEntry) []netmon.Interface {
 		}
 		altAddrs := make([]net.Addr, 0, len(e.Addrs))
 		for _, cidr := range e.Addrs {
-			if p, err := netip.ParsePrefix(cidr); err == nil {
-				addr := p.Addr().Unmap()
-				bits := 32
-				if addr.Is6() {
-					bits = 128
-				}
-				altAddrs = append(altAddrs, &net.IPNet{
-					IP:   addr.AsSlice(),
-					Mask: net.CIDRMask(p.Bits(), bits),
-				})
-				continue
-			}
-			if a, err := netip.ParseAddr(cidr); err == nil {
-				addr := a.Unmap()
-				bits := 32
-				if addr.Is6() {
-					bits = 128
-				}
-				altAddrs = append(altAddrs, &net.IPNet{
-					IP:   addr.AsSlice(),
-					Mask: net.CIDRMask(bits, bits),
-				})
+			if ipn := parseSafeIPNet(cidr); ipn != nil {
+				altAddrs = append(altAddrs, ipn)
 			}
 		}
 		// AltAddrs MUST be non-nil so netmon.Interface.Addrs() NEVER falls back
@@ -66,7 +117,7 @@ func convertRawEntriesToNetmon(entries []rawIfaceEntry) []netmon.Interface {
 			Interface: &net.Interface{
 				Index:        idx,
 				MTU:          mtu,
-				Name:         e.Name,
+				Name:         name,
 				HardwareAddr: e.HWAddr,
 				Flags:        flags,
 			},
@@ -86,6 +137,41 @@ func loopbackFallbackInterfaces() []netmon.Interface {
 			Addrs: []string{"127.0.0.1/8", "::1/128"},
 		},
 	})
+}
+
+func currentSafeInterfaces() ([]netmon.Interface, error) {
+	hint := currentPhysicalIface.Load()
+	if hint != nil && hint.Name != "" {
+		idx := hint.Index
+		if idx <= 0 {
+			idx = 2
+		}
+		mtu := hint.MTU
+		if mtu < 576 || mtu > 9000 {
+			mtu = 1500
+		}
+		entries := []rawIfaceEntry{
+			{
+				Name:  "lo",
+				Index: 1,
+				MTU:   65536,
+				Flags: net.FlagUp | net.FlagLoopback | net.FlagRunning,
+				Addrs: []string{"127.0.0.1/8", "::1/128"},
+			},
+			{
+				Name:  hint.Name,
+				Index: idx,
+				MTU:   mtu,
+				Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast | net.FlagBroadcast,
+				Addrs: hint.Addrs,
+			},
+		}
+		converted := convertRawEntriesToNetmon(entries)
+		if hasUsableNonLoopback(converted) {
+			return converted, nil
+		}
+	}
+	return loopbackFallbackInterfaces(), nil
 }
 
 func hasUsableNonLoopback(ifaces []netmon.Interface) bool {

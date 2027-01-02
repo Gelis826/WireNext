@@ -223,6 +223,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	if opts.PhysicalNetID > 0 {
 		physicalNetID.Store(opts.PhysicalNetID)
 	}
+	setPhysicalIfaceHint(opts.PhysicalIface)
 	registerSafeInterfaceGetter()
 	registerPlatformProtectFunc()
 	// Pass non-zero ifIndex so SetTailscaleInterfaceProps never calls net.Interfaces().
@@ -243,10 +244,11 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 		emitLog(3, msg)
 	}
 
+	emitLog(4, "[ts] step: netmon.NewStatic")
 	sys := tsd.NewSystem()
 	metrics := sys.UserMetricsRegistry()
 	ht := sys.HealthTracker.Get()
-	// Use static netmon + safe RegisterInterfaceGetter so HarmonyOS SELinux
+	// Use static netmon + pure-Go RegisterInterfaceGetter so HarmonyOS SELinux
 	// never denies AF_NETLINK / NETLINK_ROUTE (netlinkrib: permission denied).
 	nm := netmon.NewStatic()
 	sys.NetMon.Set(nm)
@@ -267,13 +269,16 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 			if raw, err := json.Marshal(spec); err == nil {
 				payload := string(raw)
 				// Dispatch asynchronously to avoid lock inversion with wgengine/LocalBackend.
-				go s.emitEvent("tun_spec_ready", payload)
+				s.runSafe("onTunSpec", func() {
+					s.emitEvent("tun_spec_ready", payload)
+				})
 			}
 		},
 	}
 	dynTun := newDynamicTUN(logf, 1280)
 	noopDNS, _ := dns.NewNoopManager()
 
+	emitLog(4, "[ts] step: wgengine.NewUserspaceEngine")
 	eng, err := wgengine.NewUserspaceEngine(logf, wgengine.Config{
 		Tun:           dynTun,
 		Router:        ohRouter,
@@ -296,6 +301,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 		w.Start()
 	}
 
+	emitLog(4, "[ts] step: ipnlocal.NewLocalBackend")
 	lb, err := ipnlocal.NewLocalBackend(logf, logid.PublicID{}, sys, 0)
 	if err != nil {
 		eng.Close()
@@ -324,7 +330,31 @@ func (s *tsSession) setEventCb(cb func(handle uint64, eventType, payload string)
 	s.mu.Unlock()
 }
 
+func (s *tsSession) recordPanic(where string, r any) {
+	msg := SanitizeError(fmt.Sprintf("%s panic: %v", where, r))
+	emitLog(6, msg)
+	s.failed.Store(true)
+	s.mu.Lock()
+	s.lastError = msg
+	s.lastState = StateFailed
+	s.mu.Unlock()
+	s.emitEvent("error", fmt.Sprintf(`{"message":%s}`, quoteJSON(msg)))
+	s.emitEvent("state_changed", fmt.Sprintf(`{"state":%d,"backendState":"Failed"}`, StateFailed))
+}
+
+func (s *tsSession) runSafe(where string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.recordPanic(where, r)
+			}
+		}()
+		fn()
+	}()
+}
+
 func (s *tsSession) emitEvent(eventType, payload string) {
+	defer func() { _ = recover() }()
 	if s.stopping.Load() {
 		return
 	}
@@ -376,11 +406,11 @@ func (s *tsSession) start() error {
 
 	// Trigger login whenever backend is in NeedsLogin (both AuthKey and interactive OAuth flows).
 	if s.lb.State() == ipn.NeedsLogin {
-		go func() {
+		s.runSafe("StartLoginInteractive", func() {
 			if loginErr := s.lb.StartLoginInteractive(s.ctx); loginErr != nil {
 				emitLog(5, SanitizeError("StartLoginInteractive failed: "+loginErr.Error()))
 			}
-		}()
+		})
 	}
 
 	s.wg.Add(1)
@@ -390,6 +420,11 @@ func (s *tsSession) start() error {
 
 func (s *tsSession) monitorLoop() {
 	defer s.wg.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			s.recordPanic("monitorLoop", r)
+		}
+	}()
 	ticker := time.NewTicker(800 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -441,7 +476,7 @@ func (s *tsSession) provideTunFd(tunFd int) int32 {
 		return -3
 	}
 	s.dynTun.Attach(dev, 1280)
-	go func() {
+	s.runSafe("provideTunFd.syncState", func() {
 		if s.stopping.Load() || s.lb == nil {
 			return
 		}
@@ -457,7 +492,7 @@ func (s *tsSession) provideTunFd(tunFd int) int32 {
 		if mapped != prev {
 			s.emitEvent("state_changed", fmt.Sprintf(`{"state":%d,"backendState":%s}`, mapped, quoteJSON(st.BackendState)))
 		}
-	}()
+	})
 	return 0
 }
 
@@ -467,7 +502,9 @@ func (s *tsSession) reconnect() int32 {
 	}
 	registerSafeInterfaceGetter()
 	if s.eng != nil {
-		go s.eng.RequestStatus()
+		s.runSafe("reconnect.RequestStatus", func() {
+			s.eng.RequestStatus()
+		})
 	}
 	return 0
 }

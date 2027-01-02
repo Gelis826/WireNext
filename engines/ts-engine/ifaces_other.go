@@ -16,8 +16,8 @@ func init() {
 
 func registerSafeInterfaceGetter() {
 	registerIfaceGetterOnce.Do(func() {
-		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return loopbackFallbackInterfaces(), nil
-		})
+		netmon.RegisterInterfaceGetter(currentSafeInterfaces)
 	})
 }
+
+func applyPlatformDefaultRouteHints(_, _ string) {}

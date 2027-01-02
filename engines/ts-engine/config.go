@@ -45,11 +45,23 @@ type ProfileSummary struct {
 	Hostname     string `json:"hostname,omitempty"`
 }
 
+// PhysicalIfaceOption carries physical interface metadata queried in managed
+// ArkTS via @kit.NetworkKit (connection.getConnectionProperties) so ts-engine
+// never needs Cgo NetConn struct calls, ioctls, or /sys/class/net reads.
+type PhysicalIfaceOption struct {
+	Name    string   `json:"name"`
+	Index   int      `json:"index,omitempty"`
+	MTU     int      `json:"mtu,omitempty"`
+	Addrs   []string `json:"addrs,omitempty"`
+	Gateway string   `json:"gateway,omitempty"`
+}
+
 // SessionOptions carries runtime hints and decrypted SecretVault state JSON.
 type SessionOptions struct {
-	PhysicalNetID int32  `json:"physicalNetId"`
-	StateJSON     string `json:"stateJson,omitempty"`
-	AuthKey       string `json:"authKey,omitempty"`
+	PhysicalNetID int32                `json:"physicalNetId"`
+	PhysicalIface *PhysicalIfaceOption `json:"physicalIface,omitempty"`
+	StateJSON     string               `json:"stateJson,omitempty"`
+	AuthKey       string               `json:"authKey,omitempty"`
 }
 
 // SanitizeControlURL strips userinfo, path, query, and fragment so only

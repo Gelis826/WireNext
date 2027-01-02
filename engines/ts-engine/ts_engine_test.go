@@ -231,3 +231,49 @@ func TestSafeInterfaceGetterAndStaticNetMonAvoidNetlink(t *testing.T) {
 		t.Fatalf("expected ts interface index 1, got %d err=%v", idx, err)
 	}
 }
+
+func TestPhysicalIfaceHintAndPrefixClamping(t *testing.T) {
+	defer setPhysicalIfaceHint(nil)
+
+	// IPv4-mapped IPv6 and out-of-range prefixes MUST never yield nil Mask.
+	for _, raw := range []string{"::ffff:192.168.3.231/120", "192.168.3.231/64", "2001:db8::1/200", "10.0.0.1"} {
+		ipn := parseSafeIPNet(raw)
+		if ipn == nil {
+			t.Fatalf("expected non-nil IPNet for %q", raw)
+		}
+		if ipn.Mask == nil {
+			t.Fatalf("expected non-nil Mask for %q", raw)
+		}
+		ones, bits := ipn.Mask.Size()
+		if bits == 0 || ones > bits {
+			t.Fatalf("invalid mask (%d/%d) for %q", ones, bits, raw)
+		}
+	}
+
+	setPhysicalIfaceHint(&PhysicalIfaceOption{
+		Name:    "wlan0",
+		MTU:     1500,
+		Addrs:   []string{"192.168.3.231/24", "::ffff:192.168.3.231/120"},
+		Gateway: "192.168.3.1",
+	})
+	registerSafeInterfaceGetter()
+	ifaces, err := netmon.GetInterfaceList()
+	if err != nil {
+		t.Fatalf("GetInterfaceList failed with hint: %v", err)
+	}
+	if !hasUsableNonLoopback(ifaces) {
+		t.Fatalf("expected usable wlan0 from physicalIface hint, got %+v", ifaces)
+	}
+	found := false
+	for _, itf := range ifaces {
+		if itf.Name == "wlan0" {
+			found = true
+			if itf.AltAddrs == nil || len(itf.AltAddrs) != 2 {
+				t.Fatalf("unexpected wlan0 AltAddrs: %+v", itf.AltAddrs)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("wlan0 missing from interface list")
+	}
+}

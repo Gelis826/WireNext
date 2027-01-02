@@ -43,6 +43,24 @@ interface ParsedNetAddr {
   family: number;
 }
 
+interface PhysicalIfaceHint {
+  name: string;
+  mtu: number;
+  addrs: string[];
+  gateway?: string;
+}
+
+interface PhysicalNetHint {
+  netId: number;
+  iface: PhysicalIfaceHint | null;
+}
+
+interface TailscaleSessionOptions {
+  physicalNetId: number;
+  stateJson: string;
+  physicalIface?: PhysicalIfaceHint;
+}
+
 class VpnServiceStub extends rpc.RemoteObject {
   private owner: VpnExtAbility;
   private selfUid: number;
@@ -444,14 +462,57 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     hilog.info(DOMAIN, TAG, 'WireGuard tunnel started cleanly');
   }
 
-  private async queryPhysicalNetIdHint(): Promise<number> {
+  private async extractPhysicalIfaceHint(handle: connection.NetHandle): Promise<PhysicalIfaceHint | null> {
+    try {
+      const props = await connection.getConnectionProperties(handle);
+      const name = (props?.interfaceName ?? '').trim();
+      if (!name) {
+        return null;
+      }
+      const addrs: string[] = [];
+      for (const la of props.linkAddresses ?? []) {
+        const ip = (la?.address?.address ?? '').trim();
+        if (!ip) {
+          continue;
+        }
+        const isV6 = ip.includes(':');
+        const maxBits = isV6 ? 128 : 32;
+        const prefix = typeof la.prefixLength === 'number' && la.prefixLength >= 0 && la.prefixLength <= maxBits
+          ? la.prefixLength
+          : (isV6 ? 64 : 24);
+        addrs.push(`${ip}/${prefix}`);
+      }
+      let gateway: string | undefined = undefined;
+      for (const rt of props.routes ?? []) {
+        if (rt?.isDefaultRoute && rt?.hasGateway && rt.gateway?.address) {
+          const gw = rt.gateway.address.trim();
+          if (gw && gw !== '0.0.0.0' && gw !== '::') {
+            gateway = gw;
+            break;
+          }
+        }
+      }
+      const mtu = props.mtu && props.mtu >= 576 && props.mtu <= 9000 ? props.mtu : 1500;
+      const hint: PhysicalIfaceHint = {
+        name: name,
+        mtu: mtu,
+        addrs: addrs,
+        gateway: gateway,
+      };
+      return hint;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  private async queryPhysicalNetHint(): Promise<PhysicalNetHint> {
     try {
       const def = await connection.getDefaultNet();
       if (def && def.netId > 0) {
         const caps = await connection.getNetCapabilities(def);
         const bearers = caps?.bearerTypes ?? [];
         if (!this.isVpnOnly(bearers)) {
-          return def.netId;
+          return { netId: def.netId, iface: await this.extractPhysicalIfaceHint(def) };
         }
       }
     } catch (_) {}
@@ -465,12 +526,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           const caps = await connection.getNetCapabilities(n);
           const bearers = caps?.bearerTypes ?? [];
           if (!this.isVpnOnly(bearers)) {
-            return n.netId;
+            return { netId: n.netId, iface: await this.extractPhysicalIfaceHint(n) };
           }
         } catch (_) {}
       }
     } catch (_) {}
-    return 0;
+    return { netId: 0, iface: null };
   }
 
   private async bringUpDynamicLocked(
@@ -484,7 +545,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (expectedGen !== this.sessionGen) {
       return;
     }
-    const physicalNetId = await this.queryPhysicalNetIdHint();
+    const netHint = await this.queryPhysicalNetHint();
+    const physicalNetId = netHint.netId;
     if (expectedGen !== this.sessionGen) {
       return;
     }
@@ -511,10 +573,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       if (expectedGen !== this.sessionGen) {
         return;
       }
-      optionsJson = JSON.stringify({
+      const tsOpts: TailscaleSessionOptions = {
         physicalNetId: physicalNetId,
         stateJson: stateJson ?? '',
-      });
+      };
+      if (netHint.iface) {
+        tsOpts.physicalIface = netHint.iface;
+      }
+      optionsJson = JSON.stringify(tsOpts);
     } else if (protocol === 'openconnect') {
       const credsRaw = await vault.loadDecryptedCredentials(tunnelId);
       if (expectedGen !== this.sessionGen) {
