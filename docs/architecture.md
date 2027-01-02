@@ -1,23 +1,25 @@
-# WireNext — 鸿蒙原生 WireGuard 客户端技术方案（V1.0）
+# WireNext — 鸿蒙原生五核 VPN 客户端技术方案（V1.2）
 
 - **项目名称**：WireNext
 - **包名**：`dev.gelis.wglink`
-- **架构路线**：ArkTS + ArkUI（Stage / HDS）+ HarmonyOS RPC + C++ NAPI + Rust（`boringtun`）+ `VpnExtensionAbility`
+- **架构路线**：ArkTS + ArkUI V2（Stage / HDS）+ HarmonyOS RPC + C++ NAPI + `RTLD_LOCAL` 独立隔离五核引擎 + `VpnExtensionAbility`
 
 ## 1. 核心技术栈
 
 | 模块 | 选型 |
 |---|---|
-| UI 与应用模型 | ArkTS + ArkUI（Stage 模型，HDS 原生风格） |
-| 系统 VPN | `@kit.NetworkKit` (`VpnExtensionAbility`) |
+| UI 与应用模型 | ArkTS + ArkUI V2（Stage 模型，手机 / 平板 / 2in1 响应式 + 状态栏托盘） |
+| 系统 VPN | `@kit.NetworkKit` (`VpnExtensionAbility` + `protectProcessNet()` + `blockedApplications`) |
 | 进程通信 | HarmonyOS RPC (`rpc.RemoteObject`，校验调用方 UID) |
-| 原生桥接 | C++ NAPI（极薄胶水层，耗时操作全异步 Promise，零数据包过 NAPI） |
-| 网络核心 | Rust 静态库 `libwgcore.a` 链接进 NAPI `libwg.so` |
-| WireGuard 协议库 | `boringtun`（0.7.x，`default-features = false`，BSD-3-Clause） |
-| 事件循环与路由 | 单线程 `poll`（`tun_fd` + `udp_fd` + `eventfd`）+ `ip_network_table` LPM |
-| 配置解析 | Rust 统一解析与校验（单一事实源） |
-| 配置与密钥存储 | 主进程单写 Preferences + HUKS 加密私钥与 PSK |
-| 导入与扫码 | `DocumentViewPicker` + `Scan Kit`（零敏感相册/存储权限） |
+| 原生桥接 | C++ NAPI（`libwg.so` 异步 Promise / `tsfn` + `engine_loader.cpp` `RTLD_LOCAL` 懒加载桥） |
+| WireGuard 内核 | `boringtun 0.7`（BSD-3-Clause，静态链接 `libwgcore.a`，单线程 `poll` + `ip_network_table` LPM） |
+| OpenVPN 内核 | `libovpn_engine.so`（`openvpn-connect 0.1.2` / OpenVPN 3 Core `3.11.7`，MPL-2.0 + `rustls` + 静态 `lz4`） |
+| EasyTier 内核 | `libet_engine.so`（EasyTier `v2.7.2`，LGPL-3.0，惰性单线程 Tokio 运行时） |
+| Tailscale 内核 | `libts_engine.so`（Tailscale `v1.106.8` + `wireguard-go`，BSD-3-Clause，`GOOS=android` 零 `PT_TLS`） |
+| OpenConnect 内核 | `liboc_engine.so`（OpenConnect `v9.21`，LGPL-2.1 + 静态 `OpenSSL 3.5.10` / `libxml2` / `zlib`） |
+| 共享网络保护 | `rust/ohos-netconn`（引用计数 + `OH_NetConn_BindSocket`） |
+| 配置与密钥存储 | 主进程单写 Preferences + HUKS AES-256-GCM 硬件级加密存储 |
+| 导入与扫码 | `DocumentViewPicker` + `PhotoViewPicker` + `ScanKit` + `PasteButton`（零敏感权限） |
 | 编译目标 | `aarch64-unknown-linux-ohos`（真机）+ `x86_64-unknown-linux-ohos`（本地模拟器） |
 
 ## 2. 六条核心工程约束

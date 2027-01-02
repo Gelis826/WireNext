@@ -34,8 +34,10 @@
 
 ---
 
-**WireNext** (`dev.gelis.wglink`) is a native 5-core VPN client for **HarmonyOS NEXT**, built with **ArkTS / ArkUI V2**, **C++ NAPI**, and isolated multi-protocol engines (**WireGuard®**, **OpenVPN**, **EasyTier**, **Tailscale / Headscale**, and **OpenConnect**). It ships with zero built-in servers, zero accounts, and zero restricted ACL permissions, adapting across **phone, tablet, and 2-in-1** devices.
+**WireNext** (`dev.gelis.wglink`) is a native 5-core VPN client for **HarmonyOS NEXT**, built with **ArkTS / ArkUI V2**, **C++ NAPI**, and isolated multi-protocol engines (**WireGuard®**, **OpenVPN UDP/TCP**, **EasyTier**, **Tailscale / Headscale**, and **OpenConnect**). Designed for self-hosted NAS access, enterprise remote work, and private mesh networking with zero built-in servers, zero accounts, and zero restricted ACL permissions across **phone, tablet, and 2-in-1** devices.
 
+> **AppGallery Invite Test**: [Join Invite Test](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · Code: `VjVBq8bDPn` (Phone / Tablet / 2-in-1; version subject to AppGallery page)
+>
 > **Docs**: [Privacy Policy](https://gelis826.github.io/WireNext/privacy-policy.html) · [User Agreement](https://gelis826.github.io/WireNext/user-agreement.html) · [Open Source Licenses](https://gelis826.github.io/WireNext/open-source-licenses.html) · [Architecture (docs/architecture.md)](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
 ---
@@ -55,12 +57,17 @@
 
 ## Highlights
 
-- **Rust BoringTun Core**: Powered by `boringtun 0.7` (`aarch64` / `x86_64-unknown-linux-ohos`) with no Go runtime — single-thread `poll` loop, Cryptokey Routing, and 3-tier network handover recovery.
-- **HUKS Hardware-Backed Storage**: Private keys, PSKs, and configs are encrypted via `HUKS AES-256-GCM`, decrypted locally under the same UID by `VpnExtensionAbility`, never passed in plaintext over `Want` / RPC, and wiped with `zeroize` in Rust.
-- **5 Zero-Permission Import Modes**: `.conf` file picker, system QR scanner (`ScanKit`), offline Rust QR decoding from gallery images, `PasteButton` clipboard import, and manual creation/editing.
+- **5 Isolated Native Cores**:
+  - `wgcore` (`boringtun 0.7`, BSD-3-Clause): statically linked into `libwg.so` with single-thread `poll`, Cryptokey Routing, and zero Tokio overhead;
+  - `libovpn_engine.so` (`openvpn-connect 0.1.2` / OpenVPN 3 Core `3.11.7`, MPL-2.0 + `rustls` + static `lz4`): standalone `RTLD_LOCAL` library supporting UDP/TCP, `tls-crypt`/`tls-auth`, credentials, and pushed routes/DNS;
+  - `libet_engine.so` (`EasyTier v2.7.2`, LGPL-3.0): standalone `RTLD_LOCAL` library with lazy single-thread Tokio runtime, DHCP/static VIP, peer list, and P2P/relay status;
+  - `libts_engine.so` (`Tailscale v1.106.8` + `wireguard-go`, BSD-3-Clause): `GOOS=android` zero-`PT_TLS` lazy library supporting official Tailscale and Headscale, AuthKey / OAuth, MagicDNS, subnet routes, and Exit Nodes;
+  - `liboc_engine.so` (`OpenConnect v9.21`, LGPL-2.1 + static `OpenSSL 3.5.10` / `libxml2` / `zlib`): HTTPS CSTP + DTLS 1.2 with automatic TCP fallback, multi-step forms/TOTP, SHA-256 cert pinning, and client certs.
+- **HUKS Hardware-Backed Storage**: Private keys, PSKs, certificates, AuthKeys, and profiles are encrypted via `HUKS AES-256-GCM`, decrypted locally under the same UID by `VpnExtensionAbility`, never passed in plaintext over `Want` / RPC, and wiped with `zeroize`.
+- **5 Zero-Permission Import Modes**: file picker, system QR scanner (`ScanKit`), offline Rust QR decoding from gallery images, `PasteButton` clipboard import, and manual creation/editing.
 - **Native HarmonyOS Integration**: 2×2 / 2×4 service widgets, launcher shortcuts, system & Knock share, single silent ongoing notification with quick disconnect, live traffic sparkline, and adaptive light/dark themes.
-- **Decoupled UX & Switch Confirmation**: Independent circular `i` detail button leaves the active Hero card untouched; switching while connected prompts a native confirmation dialog before disconnecting and reconnecting.
-- **Multi-Device & Compliance**: Breakpoint layouts for phone, foldable, tablet, and 2-in-1 (dual-pane split), plus first-launch consent gating and redacted diagnostic logs.
+- **2-in-1 / Tablet Desktop Polish**: Immersive titlebar, zero-permission monochrome status-bar tray (hover rate/uptime, switch/reconnect/quit), close-to-background persistence, dual-pane layouts, and keyboard/drag-and-drop import.
+- **Decoupled UX & Compliance**: Independent circular `i` detail button, switch confirmation dialog, first-launch consent gating, and redacted diagnostic logs.
 
 ---
 
@@ -70,7 +77,7 @@ Only **3 standard permissions** declared — **0 restricted ACL permissions**, z
 
 | Permission | Purpose | Type |
 | :--- | :--- | :--- |
-| `ohos.permission.INTERNET` | Establish encrypted UDP WireGuard tunnels to your own peers | Standard |
+| `ohos.permission.INTERNET` | Establish encrypted tunnels to your own WireGuard / OpenVPN / OpenConnect gateways or EasyTier / Tailscale / Headscale nodes | Standard |
 | `ohos.permission.GET_NETWORK_INFO` | Detect network changes for re-handshake and handover recovery | Standard |
 | `ohos.permission.KEEP_BACKGROUND_RUNNING` | Keep the VPN tunnel and status notification alive in background | Standard |
 
@@ -83,17 +90,21 @@ Only **3 standard permissions** declared — **0 restricted ACL permissions**, z
 
 ```mermaid
 flowchart LR
-  UI["EntryAbility (ArkUI V2 / Service Widgets)"] <-->|"RPC (UID verified · tunnelId only)"| EXT["VpnExtAbility (VpnExtensionAbility)"]
-  EXT <-->|"C++ NAPI (async Promise)"| CORE["libwgcore.a (Rust BoringTun 0.7)"]
+  UI["EntryAbility (ArkUI V2 / Service Widgets / Tray)"] <-->|"RPC (UID verified · tunnelId only)"| EXT["VpnExtAbility (VpnExtensionAbility)"]
+  EXT <-->|"C++ NAPI (async Promise / tsfn)"| BRIDGE["libwg.so (wgcore + dlopen bridge)"]
+  BRIDGE -.->|"RTLD_LOCAL lazy load"| OVPN["libovpn_engine.so (OpenVPN3 + rustls)"]
+  BRIDGE -.->|"RTLD_LOCAL lazy load"| ET["libet_engine.so (EasyTier v2.7.2)"]
+  BRIDGE -.->|"RTLD_LOCAL preloaded"| TS["libts_engine.so (Tailscale v1.106.8)"]
+  BRIDGE -.->|"RTLD_LOCAL lazy load"| OC["liboc_engine.so (OpenConnect v9.21)"]
   UI --- VAULT["SecretVault (HUKS AES-256-GCM)"]
   EXT --- VAULT
-  CORE --- LOOP["poll(tun_fd / udp_fd / eventfd) + LPM routing"]
 ```
 
-- `entry/src/main/ets/` — ArkUI V2 UI, state management, service widgets, native `bindSheet`, and semantic light/dark color tokens.
-- `entry/src/main/ets/extensionAbility/` — Long-lived `VpnExtAbility.ets` tunnel lifecycle and network change recovery.
-- `rust/src/` — `boringtun 0.7` engine, unified config parser/validator, Cryptokey Routing, and pure-Rust QR codec.
-- `scripts/` — `build-rust.ps1`, `build-hap.ps1`, `build-signed.ps1`, and dual-signature verification.
+- `entry/src/main/ets/` — ArkUI V2 UI, state management, service widgets, status-bar tray, native `bindSheet`, and semantic color tokens.
+- `entry/src/main/ets/extensionAbility/` — Long-lived `VpnExtAbility.ets` tunnel lifecycle and network handover recovery.
+- `rust/` — `wgcore` (`boringtun 0.7`), `ovpn-engine`, `et-engine`, and shared `ohos-netconn` physical network / socket protection crate.
+- `engines/` — `ts-engine` (Go `GOOS=android`, zero `PT_TLS`) and `oc-engine` (OpenConnect C ABI wrapper).
+- `scripts/` — `build-rust.ps1`, `build-ts.ps1`, `build-openconnect.ps1`, `build-hap.ps1`, and `build-signed.ps1`.
 
 ---
 
@@ -101,16 +112,18 @@ flowchart LR
 
 ### End Users
 
-- **AppGallery / Invite Test**: Will open once Huawei AppGallery review completes; in the meantime, you can build and self-sign from source below.
+- **AppGallery Invite Test (Recommended)**: [Join via invite link](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) (code: `VjVBq8bDPn`; Phone / Tablet / 2-in-1; version subject to AppGallery page).
 
 ### Local Build (3 Steps)
 
-Requirements: Rust (with `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos`), HarmonyOS Command Line Tools (`hvigorw` / `ohpm` / `hap-sign-tool`), and JDK 17/21.
+Requirements: Rust (with `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos`), Go (for `libts_engine.so`), HarmonyOS Command Line Tools (`hvigorw` / `ohpm` / `hap-sign-tool`), and JDK 17/21.
 
-1. Build the Rust core static library (outputs to `entry/src/main/cpp/prebuilt/`):
+1. Build native protocol engines (outputs to `entry/src/main/cpp/prebuilt/` and `entry/libs/`):
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\build-rust.ps1 -Profile release -Arch all
+   powershell -ExecutionPolicy Bypass -File scripts\build-ts.ps1 -Arch all
+   powershell -ExecutionPolicy Bypass -File scripts\build-openconnect.ps1 -Arch all
    ```
 
 2. Configure local signing: copy `scripts/signing.local.example.json` to `signing/signing.local.json` and fill in your certificate paths and passwords (`signing/` is gitignored).
@@ -126,8 +139,8 @@ Requirements: Rust (with `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-oh
 ## Docs, License & Disclaimer
 
 - **Links**: [Privacy Policy](https://gelis826.github.io/WireNext/privacy-policy.html) · [User Agreement](https://gelis826.github.io/WireNext/user-agreement.html) · [Open Source Licenses](https://gelis826.github.io/WireNext/open-source-licenses.html) · [Issues](https://github.com/Gelis826/WireNext/issues)
-- **License**: Released under the [MIT License](./LICENSE). Third-party crates (including `boringtun`, BSD-3-Clause) remain under their respective licenses.
-- **Trademark**: "WireGuard" is a registered trademark of Jason A. Donenfeld. WireNext is an independent open-source client and is not affiliated with or endorsed by the WireGuard project.
+- **License**: Released under the [MIT License](./LICENSE). Isolated engine libraries and dependencies remain under their respective licenses: `boringtun` / `Tailscale` (BSD-3-Clause), `OpenVPN 3 Core` / `openvpn-connect-rs` (MPL-2.0), `EasyTier` (LGPL-3.0), `OpenConnect` (LGPL-2.1), `wireguard-go` (MIT / BSD-3-Clause), and `OpenSSL` (Apache-2.0). See [Open Source Licenses](https://gelis826.github.io/WireNext/open-source-licenses.html).
+- **Trademarks**: WireGuard® is a registered trademark of Jason A. Donenfeld; OpenVPN® is a registered trademark of OpenVPN Inc.; Tailscale® is a registered trademark of Tailscale Inc.; EasyTier, Headscale, and OpenConnect are names of their respective open-source projects. WireNext is an independent open-source client and is not affiliated with or endorsed by those projects.
 
 ---
 

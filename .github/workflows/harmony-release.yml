@@ -256,15 +256,15 @@ jobs:
           ${SUBTITLE}
 
           ### 核心特性
-          - **Rust BoringTun 0.7 原生引擎**：内置 \`arm64-v8a\` / \`x86_64\` 双架构静态库，无 Go 魔改运行时，支持单线程 \`poll\` 事件循环、Cryptokey Routing 与三级切网自动恢复。
-          - **HUKS 硬件级加密**：私钥、PSK 与配置经 \`HUKS AES-256-GCM\` 加密保存于本地沙箱，主进程与 \`VpnExtensionAbility\` 同 UID 解密，\`zeroize\` 擦除敏感内存。
-          - **5 种零权限导入**：支持 \`.conf\` 文件选择器、系统相机扫码、相册二维码离线识别（纯 Rust 解码）、剪贴板 \`PasteButton\` 安全控件导入与手动创建。
-          - **鸿蒙原生体验**：2×2 / 2×4 桌面服务卡片、桌面快捷方式、系统分享与碰一碰分享、单卡片静默常驻通知（支持一键断开）、深浅色自适应及圆圈 \`i\` 详情解耦 + 切换确认弹窗。
-          - **多端适配与最小权限**：覆盖手机 / 折叠屏 / 平板 / 二合一布局，仅申请 **3 项常规权限**（\`INTERNET\`、\`GET_NETWORK_INFO\`、\`KEEP_BACKGROUND_RUNNING\`），**0 项受限 ACL 权限**，零遥测。
+          - **五核独立隔离引擎（\`arm64-v8a\` / \`x86_64\`）**：支持 **WireGuard®**（\`boringtun 0.7\`）、**OpenVPN（UDP / TCP）**（OpenVPN 3 Core \`3.11.7\` + \`rustls\`）、**EasyTier（\`v2.7.2\`）**、**Tailscale / Headscale（\`v1.106.8\`）** 与 **OpenConnect（\`v9.21\`，CSTP + DTLS 1.2）**；各第三方引擎以 \`RTLD_LOCAL\` 独立动态库隔离，纯 WireGuard 路径零额外加载开销。
+          - **真机稳定性加固**：统一 \`protectProcessNet()\` + \`blockedApplications\` 避环、Tailscale \`ReconfigureVPN\` 单次合并下发与精简 3 阶兼容梯队、\`libts_engine.so\` 动态引擎前置预加载保障五核任意热切、异步缓存统计与切网恢复。
+          - **HUKS 硬件级加密**：全协议私钥、PSK、证书、AuthKey、节点状态与凭据均经 \`HUKS AES-256-GCM\` 加密保存于本地沙箱，主进程与 \`VpnExtensionAbility\` 同 UID 解密，\`zeroize\` 擦除敏感内存。
+          - **5 种零权限导入与原生生态**：文件选择器、系统扫码、相册二维码离线识别、\`PasteButton\` 剪贴板导入与手动配置；适配手机 / 平板 / 二合一双栏、沉浸标题栏、状态栏托盘、关窗收进后台不断连与静默常驻通知。
+          - **最小权限与合规**：仅申请 **3 项常规权限**（\`INTERNET\`、\`GET_NETWORK_INFO\`、\`KEEP_BACKGROUND_RUNNING\`），**0 项受限 ACL 权限**，无内置服务器、无账号、零遥测。
 
           ### 安装说明
           - 附件 \`${HAP_NAME}\` 为 **GitHub Actions 云端构建的 Release 未签名双架构包**（不含任何个人签名证书或设备 UDID）。
-          - 需使用 **DevEco Studio** 或 \`hap-sign-tool\` 配合自有华为开发者调试证书签名后侧载安装（或等待华为应用市场 / 邀请测试上架）。
+          - 需使用 **DevEco Studio** 或 \`hap-sign-tool\` 配合自有华为开发者调试证书签名后侧载安装（或通过[华为应用市场邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn)安装，邀请码 \`VjVBq8bDPn\`）。
 
           ### 校验信息
           | 文件 | 大小 | SHA-256 |
@@ -273,7 +273,7 @@ jobs:
 
           > [隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html)
           >
-          > "WireGuard" 为 Jason A. Donenfeld 的注册商标。WireNext 基于 MIT License 开源。
+          > 客户端主体基于 MIT License 开源，各独立动态库遵循各自协议（BSD-3-Clause / MPL-2.0 / LGPL-3.0 / LGPL-2.1）。WireGuard®、OpenVPN®、Tailscale® 为各自持有人注册商标。
           EOF
 
           if gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then

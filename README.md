@@ -36,7 +36,7 @@
 
 **WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与独立隔离多协议引擎构建的 HarmonyOS NEXT 原生五核 VPN 客户端，同时支持 **WireGuard®**、**OpenVPN（UDP / TCP）**、**EasyTier 异地组网**、**Tailscale / Headscale** 与 **OpenConnect（AnyConnect / `ocserv`）**。面向企业远程办公、NAS 内网访问与异地组网，无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
 
-> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（版本 `1.0.1` / `1000001`，支持 HarmonyOS 手机 / 平板 / PC(2in1)）
+> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（支持 HarmonyOS 手机 / 平板 / PC(2in1)，具体在测版本以应用市场页面为准）
 >
 > **相关文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [技术方案（docs/architecture.md）](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
@@ -67,7 +67,8 @@
 - **5 种零权限导入**：`.conf` 文件选择器、系统相机扫码（`ScanKit`）、相册二维码离线识别（纯 Rust 解码）、剪贴板 `PasteButton` 安全控件导入与手动创建/编辑。
 - **鸿蒙原生全家桶**：2×2 / 2×4 桌面服务卡片、桌面长按快捷方式、系统分享与碰一碰分享、单卡片静默常驻通知（支持一键断开）、实时流量曲线与浅/深色自适应。
 - **解耦交互与切换确认**：列表右侧采用原生圆圈 `i` 独立详情入口，浏览详情不打断当前选中主卡；已连接其他隧道时切换弹出原生确认窗并顺序断开重连。
-- **多端一多与合规门控**：覆盖手机 / 折叠屏 / 平板 / 二合一断点布局（宽屏双栏），内置首启《用户协议与隐私政策》门控及脱敏运行日志。
+- **2in1 / 平板桌面级体验**：沉浸标题栏、零权限单色盘龙状态栏托盘（悬停速率/时长提示、一键切换/重连/退出）、关窗收进后台不断连，并覆盖手机 / 折叠屏 / 平板 / 二合一断点布局（宽屏双栏）及键鼠拖放导入。
+- **多端一多与合规门控**：内置首启《用户协议与隐私政策》门控及脱敏运行日志，零受限 ACL 权限。
 
 ---
 
@@ -77,7 +78,7 @@
 
 | 权限名称 | 用途说明 | 类型 |
 | :--- | :--- | :--- |
-| `ohos.permission.INTERNET` | 与你自配的 WireGuard 对端建立 UDP 加密隧道 | 常规权限 |
+| `ohos.permission.INTERNET` | 与你自配的 WireGuard / OpenVPN / OpenConnect 网关或 EasyTier / Tailscale / Headscale 节点建立加密连接 | 常规权限 |
 | `ohos.permission.GET_NETWORK_INFO` | 监听网络切换事件，触发自动重握手或热迁移 | 常规权限 |
 | `ohos.permission.KEEP_BACKGROUND_RUNNING` | 维持 VPN 隧道后台长生命周期运行与状态通知 | 常规权限 |
 
@@ -90,18 +91,21 @@
 
 ```mermaid
 flowchart LR
-  UI["EntryAbility (ArkUI V2 / Service Widgets)"] <-->|"RPC (UID 校验 · 仅传 tunnelId)"| EXT["VpnExtAbility (VpnExtensionAbility)"]
+  UI["EntryAbility (ArkUI V2 / Service Widgets / Tray)"] <-->|"RPC (UID 校验 · 仅传 tunnelId)"| EXT["VpnExtAbility (VpnExtensionAbility)"]
   EXT <-->|"C++ NAPI (异步 Promise / tsfn)"| BRIDGE["libwg.so (wgcore + dlopen 引擎桥)"]
   BRIDGE -.->|"RTLD_LOCAL 按需加载"| OVPN["libovpn_engine.so (OpenVPN3 + rustls)"]
   BRIDGE -.->|"RTLD_LOCAL 按需加载"| ET["libet_engine.so (EasyTier v2.7.2)"]
+  BRIDGE -.->|"RTLD_LOCAL 优先预加载"| TS["libts_engine.so (Tailscale v1.106.8)"]
+  BRIDGE -.->|"RTLD_LOCAL 按需加载"| OC["liboc_engine.so (OpenConnect v9.21)"]
   UI --- VAULT["SecretVault (HUKS AES-256-GCM)"]
   EXT --- VAULT
 ```
 
-- `entry/src/main/ets/` — ArkUI V2 界面、状态管理、服务卡片、原生 `bindSheet` 与语义化深浅色令牌。
-- `entry/src/main/ets/extensionAbility/` — `VpnExtAbility.ets` 长生命周期 VPN 扩展与网络变化恢复。
-- `rust/src/` — `boringtun 0.7` 隧道引擎、统一配置解析校验、Cryptokey Routing 与纯 Rust 二维码编解码。
-- `scripts/` — `build-rust.ps1`、`build-hap.ps1`、`build-signed.ps1` 与双签验签流程。
+- `entry/src/main/ets/` — ArkUI V2 界面、状态管理、服务卡片、状态栏托盘、原生 `bindSheet` 与深浅色语义令牌。
+- `entry/src/main/ets/extensionAbility/` — `VpnExtAbility.ets` 长生命周期 VPN 扩展与五核统一生命周期/网络切换恢复。
+- `rust/` — `wgcore`（`boringtun 0.7`）、`ovpn-engine`、`et-engine`、`ohos-netconn` 共享物理网卡与 socket protect crate。
+- `engines/` — `ts-engine`（Go `GOOS=android` 零 `PT_TLS`）与 `oc-engine`（OpenConnect C ABI 封装）。
+- `scripts/` — `build-rust.ps1`、`build-ts.ps1`、`build-openconnect.ps1`、`build-hap.ps1` 与 `build-signed.ps1`。
 
 ---
 
@@ -111,17 +115,18 @@ flowchart LR
 
 - **华为应用市场邀请测试（推荐）**：打开 [邀请测试链接](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) 直接加入并从应用市场安装（无需编译或重签名）。
   - 邀请码：`VjVBq8bDPn`
-  - 测试版本：`1.0.1`（`versionCode: 1000001`）
-  - 支持设备：HarmonyOS 手机 / 平板 / PC(2in1)
+  - 支持设备：HarmonyOS 手机 / 平板 / PC(2in1)（具体在测版本以应用市场页面为准）
 
 ### 开发者本地构建（3 步）
 
-环境依赖：Rust（含 `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos`）、HarmonyOS Command Line Tools（`hvigorw` / `ohpm` / `hap-sign-tool`）与 JDK 17/21。
+环境依赖：Rust（含 `aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos`）、Go（用于 `libts_engine.so`）、HarmonyOS Command Line Tools（`hvigorw` / `ohpm` / `hap-sign-tool`）与 JDK 17/21。
 
-1. 编译 Rust 核心静态库（输出至 `entry/src/main/cpp/prebuilt/`）：
+1. 编译多协议原生引擎（输出至 `entry/src/main/cpp/prebuilt/` 与 `entry/libs/`）：
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\build-rust.ps1 -Profile release -Arch all
+   powershell -ExecutionPolicy Bypass -File scripts\build-ts.ps1 -Arch all
+   powershell -ExecutionPolicy Bypass -File scripts\build-openconnect.ps1 -Arch all
    ```
 
 2. 配置本地签名：将 `scripts/signing.local.example.json` 复制为 `signing/signing.local.json` 并填入本地证书路径与密码（`signing/` 已被 `.gitignore` 忽略）。
@@ -137,8 +142,8 @@ flowchart LR
 ## 相关文档、许可与免责声明
 
 - **在线文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [Issues 反馈](https://github.com/Gelis826/WireNext/issues)
-- **开源协议**：本项目基于 [MIT License](./LICENSE) 开源；第三方依赖（含 `boringtun` BSD-3-Clause 等）遵循各自协议。
-- **商标声明**："WireGuard" 为 Jason A. Donenfeld 的注册商标，WireNext 为独立开源客户端项目，与 WireGuard 官方无隶属或背书关系。
+- **开源协议**：WireNext 客户端主体基于 [MIT License](./LICENSE) 开源；独立动态库内核与核心依赖遵循各自协议：`boringtun` / `Tailscale`（BSD-3-Clause）、`OpenVPN 3 Core` / `openvpn-connect-rs`（MPL-2.0）、`EasyTier`（LGPL-3.0）、`OpenConnect`（LGPL-2.1）、`wireguard-go`（MIT / BSD-3-Clause）、`OpenSSL`（Apache-2.0）。详情见[开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html)。
+- **商标声明**：WireGuard® 为 Jason A. Donenfeld 的注册商标，OpenVPN® 为 OpenVPN Inc. 的注册商标，Tailscale® 为 Tailscale Inc. 的注册商标；EasyTier、Headscale 与 OpenConnect 为对应开源项目名称。WireNext 为独立开源客户端项目，与上述各官方项目无隶属或背书关系。
 
 ---
 
