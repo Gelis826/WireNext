@@ -79,11 +79,13 @@ export interface OcAuthField {
 }
 
 export interface OcAuthChallengePayload {
+  challengeId?: number;
   banner: string;
   fields: OcAuthField[];
 }
 
 export interface OcCertConfirmPayload {
+  challengeId?: number;
   host: string;
   port: number;
   sha256: string;
@@ -93,6 +95,8 @@ export interface OcCertConfirmPayload {
 export interface PendingInteractionPayload {
   kind: 'none' | 'auth_url' | 'auth_challenge' | 'cert_confirm';
   tunnelId: string;
+  sessionGen?: number;
+  challengeId?: number;
   authUrl?: string;
   authChallenge?: OcAuthChallengePayload;
   certConfirm?: OcCertConfirmPayload;

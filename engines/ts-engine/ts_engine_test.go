@@ -1,11 +1,51 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/ipn"
 )
+
+type fakeTunDevice struct {
+	ready  chan struct{}
+	closed chan struct{}
+	events chan tun.Event
+}
+
+func newFakeTunDevice() *fakeTunDevice {
+	return &fakeTunDevice{
+		ready:  make(chan struct{}),
+		closed: make(chan struct{}),
+		events: make(chan tun.Event, 2),
+	}
+}
+
+func (f *fakeTunDevice) File() *os.File { return nil }
+func (f *fakeTunDevice) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	select {
+	case f.ready <- struct{}{}:
+	default:
+	}
+	<-f.closed
+	return 0, os.ErrClosed
+}
+func (f *fakeTunDevice) Write(bufs [][]byte, _ int) (int, error) { return len(bufs), nil }
+func (f *fakeTunDevice) MTU() (int, error)                      { return 1280, nil }
+func (f *fakeTunDevice) Name() (string, error)                  { return "fake0", nil }
+func (f *fakeTunDevice) Events() <-chan tun.Event               { return f.events }
+func (f *fakeTunDevice) BatchSize() int                         { return 1 }
+func (f *fakeTunDevice) Close() error {
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
+	return nil
+}
 
 func TestParseProfileSanitizesControlURLAndHidesAuthKey(t *testing.T) {
 	raw := `{"controlUrl":"https://user:pass@hs.example.com:8443/register?token=secret123#frag","authKey":"tskey-auth-k123456-abcdef","acceptRoutes":true,"acceptDns":true,"hostname":"harmony-phone"}`
@@ -47,28 +87,38 @@ func TestParseProfileRejectsBadScheme(t *testing.T) {
 }
 
 func TestSanitizeErrorScrubsSecrets(t *testing.T) {
-	in := "auth failed tskey-auth-XYZ999 nodekey:abc123 privkey:def456 password=s3cr3t passcode:123456 otp=654321 cookie=webvpn123 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 https://alice:pw@hs.example.com/api"
+	in := "auth failed tskey-auth-XYZ999 nodekey:abc123 privkey:def456 password=s3cr3t passcode:123456 otp=654321 cookie=webvpn123 Cookie: session=topsecret123 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 https://alice:pw@hs.example.com/api"
 	out := SanitizeError(in)
-	for _, leaked := range []string{"XYZ999", "abc123", "def456", "s3cr3t", "123456", "654321", "webvpn123", "eyJhbGciOiJIUzI1NiJ9", "alice:pw"} {
+	for _, leaked := range []string{"XYZ999", "abc123", "def456", "s3cr3t", "123456", "654321", "webvpn123", "topsecret123", "eyJhbGciOiJIUzI1NiJ9", "alice:pw"} {
 		if strings.Contains(out, leaked) {
 			t.Fatalf("SanitizeError leaked %q in %q", leaked, out)
 		}
 	}
 }
 
-func TestVaultStateStoreRoundTrip(t *testing.T) {
+func TestVaultStateStoreRoundTripAndMonotonicSeq(t *testing.T) {
+	var seqs []uint64
 	var lastSnap string
-	store := NewVaultStateStore("", func(snap string) { lastSnap = snap })
+	store := NewVaultStateStore("", func(seq uint64, snap string) {
+		seqs = append(seqs, seq)
+		lastSnap = snap
+	})
 	key := ipn.StateKey("_machinekey")
-	if err := store.WriteState(key, []byte("secret-bytes")); err != nil {
-		t.Fatalf("WriteState failed: %v", err)
+	if err := store.WriteState(key, []byte("secret-v1")); err != nil {
+		t.Fatalf("WriteState v1 failed: %v", err)
+	}
+	if err := store.WriteState(key, []byte("secret-v2")); err != nil {
+		t.Fatalf("WriteState v2 failed: %v", err)
+	}
+	if len(seqs) != 2 || seqs[0] != 1 || seqs[1] != 2 {
+		t.Fatalf("expected strictly monotonic seq [1 2], got %v", seqs)
 	}
 	if lastSnap == "" {
 		t.Fatal("expected persistence snapshot callback")
 	}
 	reloaded := NewVaultStateStore(lastSnap, nil)
 	got, err := reloaded.ReadState(key)
-	if err != nil || string(got) != "secret-bytes" {
+	if err != nil || string(got) != "secret-v2" {
 		t.Fatalf("ReadState mismatch: %q err=%v", string(got), err)
 	}
 	if err := reloaded.WriteState(key, nil); err != nil {
@@ -77,6 +127,52 @@ func TestVaultStateStoreRoundTrip(t *testing.T) {
 	if _, err := reloaded.ReadState(key); err != ipn.ErrStateNotExist {
 		t.Fatalf("expected ErrStateNotExist after delete, got %v", err)
 	}
+}
+
+func TestDynamicTUNAttachDoesNotStealEventUp(t *testing.T) {
+	d := newDynamicTUN(func(string, ...any) {}, 1280)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := d.Read(make([]byte, 1500), make([]tun.ReadPacket, 1))
+		readDone <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	fake := newFakeTunDevice()
+	d.Attach(fake, 1280)
+
+	// 1. Read loop MUST wake and call inner.Read()
+	select {
+	case <-fake.ready:
+	case <-time.After(time.Second):
+		t.Fatal("Read() did not wake up after Attach()")
+	}
+
+	// 2. Events() consumer MUST ALSO still receive tun.EventUp
+	select {
+	case ev, ok := <-d.Events():
+		if !ok || ev != tun.EventUp {
+			t.Fatalf("expected EventUp, got ev=%v ok=%v", ev, ok)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Events() lost EventUp to Read() waiter")
+	}
+
+	// 3. Close must unblock Read cleanly and close Events() without panic
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case err := <-readDone:
+		if err != os.ErrClosed {
+			t.Fatalf("expected os.ErrClosed from Read after Close, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Read() did not exit after Close()")
+	}
+	// Idempotent Close & Attach after Close must never panic
+	_ = d.Close()
+	d.Attach(newFakeTunDevice(), 1280)
 }
 
 func TestMapBackendStateRequiresTunForConnected(t *testing.T) {

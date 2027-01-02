@@ -33,6 +33,14 @@ int oc_netmask_to_prefix(const char* netmask);
 
 void oc_secure_zero(void* ptr, size_t len);
 
+/* Safe checked snprintf appender: returns 0 on success, -1 on truncation/error
+ * without advancing *pos past buf_len - 1. */
+int oc_buf_appendf(char* buf, size_t buf_len, size_t* pos, const char* fmt, ...);
+
+/* Splits optional "<challengeId>|<sha256>" confirm string into numeric id and hash.
+ * If no '|' prefix is present, *out_cid is set to 0 and out_hash receives trimmed input. */
+int oc_split_cert_confirm(const char* input, uint64_t* out_cid, char* out_hash, size_t hash_len);
+
 #ifdef __cplusplus
 }
 #endif

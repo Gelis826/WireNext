@@ -326,7 +326,7 @@ export class VpnClient {
     }
   }
 
-  async submitAuthResponse(responseJson: string): Promise<RpcActionResult> {
+  async submitAuthResponse(responseJson: string, sessionGen: number = 0, challengeId: number = 0): Promise<RpcActionResult> {
     let proxy: rpc.RemoteObject;
     try {
       proxy = await this.ensureConnected(false);
@@ -340,6 +340,8 @@ export class VpnClient {
     try {
       data.writeInterfaceToken(VPN_RPC_DESCRIPTOR);
       data.writeString(responseJson);
+      data.writeInt(sessionGen);
+      data.writeInt(challengeId);
       const res = await proxy.sendMessageRequest(VpnRpcCode.SUBMIT_AUTH_RESPONSE, data, reply, option);
       if (res.errCode !== 0) {
         return { ok: false, error: `提交认证响应失败 (${res.errCode})` };
@@ -353,7 +355,7 @@ export class VpnClient {
     }
   }
 
-  async confirmServerCert(sha256: string, trust: boolean): Promise<RpcActionResult> {
+  async confirmServerCert(sha256: string, trust: boolean, sessionGen: number = 0, challengeId: number = 0): Promise<RpcActionResult> {
     let proxy: rpc.RemoteObject;
     try {
       proxy = await this.ensureConnected(false);
@@ -368,6 +370,8 @@ export class VpnClient {
       data.writeInterfaceToken(VPN_RPC_DESCRIPTOR);
       data.writeString(sha256);
       data.writeInt(trust ? 1 : 0);
+      data.writeInt(sessionGen);
+      data.writeInt(challengeId);
       const res = await proxy.sendMessageRequest(VpnRpcCode.CONFIRM_SERVER_CERT, data, reply, option);
       if (res.errCode !== 0) {
         return { ok: false, error: `确认证书指纹失败 (${res.errCode})` };

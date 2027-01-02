@@ -515,19 +515,23 @@ export class AppController {
       if (this.interactionListener) {
         const pending = await this.vpnClient.getPendingInteraction();
         if (pending && pending.kind !== 'none') {
-          const key = `${pending.kind}:${pending.tunnelId}:${pending.authUrl ?? ''}:${pending.certConfirm?.sha256 ?? ''}:${pending.authChallenge?.banner ?? ''}:${pending.authChallenge?.fields?.length ?? 0}`;
+          const key = `${pending.kind}:${pending.tunnelId}:${pending.sessionGen ?? 0}:${pending.challengeId ?? 0}:${pending.certConfirm?.sha256 ?? ''}`;
           if (key !== this.lastInteractionKey) {
             this.lastInteractionKey = key;
             this.interactionListener(pending);
           }
-        } else {
+        } else if (this.lastInteractionKey !== '') {
           this.lastInteractionKey = '';
+          this.interactionListener({ kind: 'none', tunnelId: '', sessionGen: 0, challengeId: 0 });
         }
       }
     } else if (
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&
       this.keepAlive
     ) {
+      if (this.lastInteractionKey !== '' && this.interactionListener) {
+        this.interactionListener({ kind: 'none', tunnelId: '', sessionGen: 0, challengeId: 0 });
+      }
       this.lastInteractionKey = '';
       const transitionedFromLive = this.isLiveState(prevState);
       this.repo?.setRunningHint(false);
@@ -933,23 +937,42 @@ export class AppController {
     diagLogs.add('I', TAG, sha256 ? `Pinned OpenConnect cert for id=${id}` : `Cleared OpenConnect cert pin for id=${id}`);
   }
 
-  async submitAuthResponse(responseJson: string): Promise<string> {
+  async submitAuthResponse(responseJson: string, sessionGen: number, challengeId: number): Promise<string> {
     this.lastInteractionKey = '';
     if (!this.vpnClient) {
       return '服务尚未就绪';
     }
-    const res = await this.vpnClient.submitAuthResponse(responseJson);
+    const res = await this.vpnClient.submitAuthResponse(responseJson, sessionGen, challengeId);
     return res.ok ? '' : res.error;
   }
 
-  async confirmServerCert(tunnelId: string, sha256: string, trust: boolean): Promise<string> {
+  async confirmServerCert(
+    tunnelId: string,
+    sha256: string,
+    trust: boolean,
+    sessionGen: number,
+    challengeId: number
+  ): Promise<string> {
     this.lastInteractionKey = '';
     if (!this.vpnClient) {
       return '服务尚未就绪';
     }
-    const res = await this.vpnClient.confirmServerCert(sha256, trust);
-    if (trust && sha256 && tunnelId) {
-      await this.updateOpenConnectTrustedCert(tunnelId, sha256).catch(() => {});
+    const res = await this.vpnClient.confirmServerCert(sha256, trust, sessionGen, challengeId);
+    // Refresh in-memory UI summary ONLY after VpnExtAbility verified & persisted the pin (single-point write)
+    if (res.ok && trust && sha256 && tunnelId) {
+      const prof = this.getProfileById(tunnelId);
+      if (prof?.openconnectSummary) {
+        prof.openconnectSummary = {
+          serverUrl: prof.openconnectSummary.serverUrl,
+          host: prof.openconnectSummary.host,
+          port: prof.openconnectSummary.port,
+          path: prof.openconnectSummary.path,
+          authGroup: prof.openconnectSummary.authGroup,
+          username: prof.openconnectSummary.username,
+          trustedSha256: sha256,
+          allowDtls: prof.openconnectSummary.allowDtls,
+        };
+      }
     }
     return res.ok ? '' : res.error;
   }

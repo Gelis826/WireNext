@@ -32,23 +32,61 @@ int main(void) {
     /* 4. Rejects non-http(s) */
     assert(oc_parse_server_url("ftp://evil.test", scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path)) != 0);
 
-    /* 5. Sanitizer scrubs passwords, cookies, otp, bearer tokens, userinfo */
-    char clean[512];
-    oc_sanitize_error("login failed password=MyPass123 passcode=999888 otp:123456 cookie=webvpnABC https://bob:pw@v.test/a",
-                      clean, sizeof(clean));
+    /* 5. Sanitizer scrubs passwords, cookies (WITH SPACES after ':'), Set-Cookie, Authorization, X-CSTP-*, otp, userinfo */
+    char clean[1024];
+    oc_sanitize_error(
+        "login failed password=MyPass123 passcode = 999888 otp: 123456\n"
+        "Cookie: webvpn=secretCookie123; session=topSecretXYZ\n"
+        "Set-Cookie:   webvpnlogin=alphaBeta99; Path=/; Secure\n"
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9\n"
+        "X-CSTP-Address: 10.77.0.50\n"
+        "X-CSTP-Token: cstpTok42\n"
+        "url=https://bob:pw@v.test/a",
+        clean, sizeof(clean));
     assert(strstr(clean, "MyPass123") == NULL);
     assert(strstr(clean, "999888") == NULL);
     assert(strstr(clean, "123456") == NULL);
-    assert(strstr(clean, "webvpnABC") == NULL);
+    assert(strstr(clean, "secretCookie123") == NULL);
+    assert(strstr(clean, "topSecretXYZ") == NULL);
+    assert(strstr(clean, "alphaBeta99") == NULL);
+    assert(strstr(clean, "eyJhbGciOiJIUzI1NiJ9") == NULL);
+    assert(strstr(clean, "10.77.0.50") == NULL);
+    assert(strstr(clean, "cstpTok42") == NULL);
     assert(strstr(clean, "bob:pw") == NULL);
+    assert(strstr(clean, "[REDACTED]") != NULL);
 
-    /* 6. Netmask conversion */
+    /* 6. Safe checked appender never advances pos past buffer or writes OOB */
+    char small[16];
+    char guard = 'Z';
+    (void)guard;
+    size_t pos = 0;
+    assert(oc_buf_appendf(small, sizeof(small), &pos, "hello=") == 0);
+    assert(pos == 6);
+    /* Attempting to append 20 chars into 10 remaining bytes MUST fail & preserve previous NUL boundary */
+    assert(oc_buf_appendf(small, sizeof(small), &pos, "01234567890123456789") != 0);
+    assert(pos == 6);
+    assert(strcmp(small, "hello=") == 0);
+
+    /* 7. Scoped cert confirm parser (challengeId|sha256) */
+    uint64_t cid = 0;
+    char hash[128];
+    assert(oc_split_cert_confirm("42|pin-sha256:ABCDEF=", &cid, hash, sizeof(hash)) == 0);
+    assert(cid == 42);
+    assert(strcmp(hash, "pin-sha256:ABCDEF=") == 0);
+    assert(oc_split_cert_confirm("bad|pin-sha256:X", &cid, hash, sizeof(hash)) != 0);
+    assert(oc_split_cert_confirm("|pin-sha256:X", &cid, hash, sizeof(hash)) != 0);
+    assert(oc_split_cert_confirm("7|", &cid, hash, sizeof(hash)) != 0);
+    assert(oc_split_cert_confirm("pin-sha256:PLAIN=", &cid, hash, sizeof(hash)) == 0);
+    assert(cid == 0);
+    assert(strcmp(hash, "pin-sha256:PLAIN=") == 0);
+
+    /* 8. Netmask conversion */
     assert(oc_netmask_to_prefix("255.255.255.0") == 24);
     assert(oc_netmask_to_prefix("255.255.0.0") == 16);
     assert(oc_netmask_to_prefix("255.255.255.255") == 32);
     assert(oc_netmask_to_prefix("0.0.0.0") == 0);
 
-    /* 7. JSON escaping */
+    /* 9. JSON escaping */
     char esc[128];
     oc_json_escape("a\"b\\c\nd", esc, sizeof(esc));
     assert(strcmp(esc, "a\\\"b\\\\c\\nd") == 0);

@@ -44,7 +44,7 @@ function getPrivacyPolicy(): LegalDocumentData {
       },
       {
         heading: '二、VPN 扩展能力与密钥安全存储',
-        body: '• VPN 扩展能力（VpnExtensionAbility）：仅在您主动点击「连接」并经系统弹窗授权后启动，用于建立到您自行配置的 WireGuard、OpenVPN、OpenConnect 网关或 EasyTier、Tailscale/Headscale 组网节点的加密隧道，所有流量仅在您的设备与您指定的节点之间传输。\n• 私钥与配置加密：您导入或创建的隧道私钥、预共享密钥、证书、AuthKey、节点状态、账号密码及完整配置（.conf / .ovpn / .toml / .json）仅保存于本机应用沙箱内，并使用 HarmonyOS 硬件级密钥库（HUKS AES-256-GCM）加密保护，不会通过 Want、IPC 或网络离开本机。\n• 脱敏诊断日志：仅在内存中保留有限条数运行状态日志，不包含私钥、密码、AuthKey、Cookie 或预共享密钥；未经您主动复制或导出，日志不会离开设备。',
+        body: '• VPN 扩展能力（VpnExtensionAbility）：仅在您主动点击「连接」并经系统弹窗授权后启动，用于建立到您自行配置的 WireGuard、OpenVPN、OpenConnect 网关或 EasyTier、Tailscale/Headscale 组网节点的加密隧道，所有流量仅在您的设备与您指定的节点之间传输。\n• 私钥与配置加密：您导入或创建的隧道私钥、预共享密钥、证书、AuthKey、节点状态、账号密码及完整配置（.conf / .ovpn / .toml / .json）仅保存于本机应用沙箱内，并使用 HarmonyOS 硬件级密钥库（HUKS AES-256-GCM）加密保护；交互式认证响应（如动态口令 / 单次密码）仅在同应用 UID 本地 IPC 通道内单次传递并即用即清，不会通过网络或第三方离开本机。\n• 脱敏诊断日志：仅在内存中保留有限条数运行状态日志，不包含私钥、密码、AuthKey、Cookie 或预共享密钥；未经您主动复制或导出，日志不会离开设备。',
       },
       {
         heading: '三、系统权限与安全控件使用说明',
@@ -94,7 +94,7 @@ function getUserAgreement(): LegalDocumentData {
 function getOpenSourceLicenses(): LegalDocumentData {
   return {
     title: '开源许可声明',
-    updatedAt: `${APP_NAME} · ${APP_LICENSE_NAME} · 依 rust/Cargo.lock 如实列示`,
+    updatedAt: `${APP_NAME} · ${APP_LICENSE_NAME} · 依 rust/Cargo.lock、engines/ts-engine/go.mod 与 scripts/build-openconnect.sh 如实列示`,
     sections: [
       {
         heading: 'WireNext 客户端主体',
@@ -110,7 +110,7 @@ function getOpenSourceLicenses(): LegalDocumentData {
       },
       {
         heading: '动态链接边界与源码获取',
-        body: 'libet_engine.so（EasyTier v2.7.2，LGPL-3.0）、libovpn_engine.so（OpenVPN 3 Core，MPL-2.0）与 liboc_engine.so（OpenConnect v9.21，LGPL-2.1）均以独立动态库形式集成于应用包内，满足各自动态链接合规边界。对应上游源码与本项目的适配封装层可在上述官方仓库及 https://github.com/Gelis826/WireNext 获取。\n\nWireGuard® 是 Jason A. Donenfeld 的注册商标；OpenVPN® 是 OpenVPN Inc. 的注册商标；Tailscale® 是 Tailscale Inc. 的注册商标。本应用仅实现与上述公开协议的互操作，不隶属于各官方项目。',
+        body: 'libet_engine.so（EasyTier v2.7.2，LGPL-3.0）与 libovpn_engine.so（OpenVPN 3 Core，MPL-2.0）均以独立动态库形式集成于应用包内；liboc_engine.so（OpenConnect v9.21，LGPL-2.1）在独立动态库内静态归档 libopenconnect.a、libxml2.a、libssl.a、libcrypto.a 与 libz.a 并通过版本脚本隔离内部符号，对宿主应用保持独立动态链接边界。对应上游源码与本项目的适配封装层可在上述官方仓库及 https://github.com/Gelis826/WireNext 获取。\n\nWireGuard® 是 Jason A. Donenfeld 的注册商标；OpenVPN® 是 OpenVPN Inc. 的注册商标；Tailscale® 是 Tailscale Inc. 的注册商标。本应用仅实现与上述公开协议的互操作，不隶属于各官方项目。',
       },
     ],
   };

@@ -91,6 +91,8 @@ struct Index {
   @Local ocHasExistingCert: boolean = false;
   @Local ocAuthChallenge: OcAuthChallengePayload = { banner: '', fields: [] };
   @Local ocAuthSubmitted: boolean = false;
+  @Local ocAuthSessionGen: number = 0;
+  @Local ocAuthChallengeId: number = 0;
   @Local ovpnDirty: boolean = false;
   @Local ovpnPendingName: string = '';
   @Local ovpnPendingText: string = '';
@@ -163,9 +165,18 @@ struct Index {
           },
         },
       });
+    } else if (item.kind === 'none') {
+      if (this.showOcAuthSheet) {
+        this.ocAuthSubmitted = true;
+        this.showOcAuthSheet = false;
+      }
+      this.ocAuthSessionGen = 0;
+      this.ocAuthChallengeId = 0;
     } else if (item.kind === 'cert_confirm' && item.certConfirm) {
       const cert = item.certConfirm;
       const tid = item.tunnelId;
+      const sGen = item.sessionGen ?? 0;
+      const cId = item.challengeId ?? cert.challengeId ?? 0;
       this.getUIContext().showAlertDialog({
         title: '确认服务端证书指纹',
         message: `网关 ${cert.host}:${cert.port} 的证书未受系统 CA 信任（${cert.reason}）。\n\nSHA-256 指纹：\n${cert.sha256}\n\n仅在确认指纹来自您自建或企业网关时点击信任。`,
@@ -175,19 +186,21 @@ struct Index {
           value: '拒绝并断开',
           fontColor: $r('app.color.status_failed'),
           action: () => {
-            appController.confirmServerCert(tid, cert.sha256, false).catch(() => {});
+            appController.confirmServerCert(tid, cert.sha256, false, sGen, cId).catch(() => {});
           },
         },
         secondaryButton: {
           value: '信任并继续',
           fontColor: $r('app.color.brand'),
           action: () => {
-            appController.confirmServerCert(tid, cert.sha256, true).catch(() => {});
+            appController.confirmServerCert(tid, cert.sha256, true, sGen, cId).catch(() => {});
           },
         },
       });
     } else if (item.kind === 'auth_challenge' && item.authChallenge) {
       this.ocAuthChallenge = item.authChallenge;
+      this.ocAuthSessionGen = item.sessionGen ?? 0;
+      this.ocAuthChallengeId = item.challengeId ?? item.authChallenge.challengeId ?? 0;
       this.ocAuthSubmitted = false;
       this.showOcAuthSheet = true;
     }
@@ -1221,14 +1234,26 @@ struct Index {
     OpenConnectAuthSheet({
       challenge: this.ocAuthChallenge,
       onCancel: () => {
+        const sGen = this.ocAuthSessionGen;
+        const cId = this.ocAuthChallengeId;
         this.ocAuthSubmitted = true;
         this.showOcAuthSheet = false;
-        appController.submitAuthResponse(JSON.stringify({ cancel: true })).catch(() => {});
+        this.ocAuthSessionGen = 0;
+        this.ocAuthChallengeId = 0;
+        if (sGen > 0 && cId > 0) {
+          appController.submitAuthResponse(JSON.stringify({ cancel: true }), sGen, cId).catch(() => {});
+        }
       },
       onSubmit: (responseJson: string) => {
+        const sGen = this.ocAuthSessionGen;
+        const cId = this.ocAuthChallengeId;
         this.ocAuthSubmitted = true;
         this.showOcAuthSheet = false;
-        appController.submitAuthResponse(responseJson).catch(() => {});
+        this.ocAuthSessionGen = 0;
+        this.ocAuthChallengeId = 0;
+        if (sGen > 0 && cId > 0) {
+          appController.submitAuthResponse(responseJson, sGen, cId).catch(() => {});
+        }
       },
     })
   }
@@ -1889,9 +1914,13 @@ struct Index {
           title: { title: '网关安全认证' },
           keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
           onDisappear: () => {
-            if (!this.ocAuthSubmitted) {
-              appController.submitAuthResponse(JSON.stringify({ cancel: true })).catch(() => {});
+            const sGen = this.ocAuthSessionGen;
+            const cId = this.ocAuthChallengeId;
+            if (!this.ocAuthSubmitted && sGen > 0 && cId > 0) {
+              appController.submitAuthResponse(JSON.stringify({ cancel: true }), sGen, cId).catch(() => {});
             }
+            this.ocAuthSessionGen = 0;
+            this.ocAuthChallengeId = 0;
           },
           onWillDismiss: (action: DismissSheetAction) => {
             action.dismiss();

@@ -19,7 +19,6 @@ import (
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
-	"tailscale.com/net/netns"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
@@ -224,13 +223,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	if opts.PhysicalNetID > 0 {
 		physicalNetID.Store(opts.PhysicalNetID)
 	}
-	netns.SetAndroidProtectFunc(func(fd int) error {
-		rc := protectSocketFD(fd)
-		if rc != 0 {
-			return fmt.Errorf("OH_NetConn_BindSocket rc=%d", rc)
-		}
-		return nil
-	})
+	registerPlatformProtectFunc()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &tsSession{
@@ -257,8 +250,8 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	}
 	sys.NetMon.Set(nm)
 
-	store := NewVaultStateStore(opts.StateJSON, func(snap string) {
-		s.emitEvent("state_persist", fmt.Sprintf(`{"stateJson":%s}`, quoteJSON(snap)))
+	store := NewVaultStateStore(opts.StateJSON, func(seq uint64, snap string) {
+		s.emitEvent("state_persist", fmt.Sprintf(`{"seq":%d,"stateJson":%s}`, seq, quoteJSON(snap)))
 	})
 	sys.StateStore.Set(store)
 

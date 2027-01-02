@@ -109,7 +109,7 @@ export struct OpenConnectAuthSheet {
                   text: this.getVal(field.name),
                   placeholder: field.type === 'token' ? '输入动态口令 / TOTP 验证码' : (field.secondAuth ? '输入二次验证码' : ''),
                 })
-                  .type(field.type === 'password' ? InputType.Password : (field.type === 'token' ? InputType.Number : InputType.Normal))
+                  .type(field.type === 'password' || field.type === 'token' || field.secondAuth ? InputType.Password : InputType.Normal)
                   .height(42)
                   .borderRadius(12)
                   .backgroundColor($r('app.color.surface_subtle'))

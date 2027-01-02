@@ -135,7 +135,7 @@ jobs:
 
       - name: Run Go & C unit tests (ts-engine + oc-engine helpers)
         run: |
-          (cd engines/ts-engine && go test -v .)
+          (cd engines/ts-engine && go test -v ./...)
           clang -O2 -Iengines/oc-engine engines/oc-engine/oc_helpers.c engines/oc-engine/test_oc_helpers.c -o /tmp/test_oc_helpers
           /tmp/test_oc_helpers
 

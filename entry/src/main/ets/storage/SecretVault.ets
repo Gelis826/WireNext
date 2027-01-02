@@ -99,16 +99,32 @@ async function ensureDir(path: string): Promise<void> {
   }
 }
 
+let tmpWriteSeq: number = 0;
+
 async function atomicWriteBytes(targetPath: string, data: Uint8Array): Promise<void> {
-  const tmpPath = `${targetPath}.tmp`;
-  const file = await fs.open(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+  tmpWriteSeq += 1;
+  const tmpPath = `${targetPath}.${Date.now()}.${tmpWriteSeq}.tmp`;
+  let file: fs.File | null = null;
   try {
+    file = await fs.open(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
     await fs.write(file.fd, data.buffer as ArrayBuffer, { offset: data.byteOffset, length: data.byteLength });
     await fs.fsync(file.fd);
-  } finally {
     await fs.close(file);
+    file = null;
+    await fs.rename(tmpPath, targetPath);
+  } catch (err) {
+    if (file !== null) {
+      try {
+        await fs.close(file);
+      } catch (_) {}
+    }
+    try {
+      if (await fs.access(tmpPath)) {
+        await fs.unlink(tmpPath);
+      }
+    } catch (_) {}
+    throw err as Error;
   }
-  await fs.rename(tmpPath, targetPath);
 }
 
 async function readAllBytes(targetPath: string): Promise<Uint8Array> {

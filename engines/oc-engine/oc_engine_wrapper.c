@@ -68,6 +68,20 @@ typedef struct {
     pthread_cond_t cond;
     oc_event_cb_t event_cb;
 
+#define OC_WAIT_NONE           0
+#define OC_WAIT_AUTH_CHALLENGE 1
+#define OC_WAIT_CERT_CONFIRM   2
+
+#define OC_CERT_TIMEOUT_MS     90000
+#define OC_AUTH_TIMEOUT_MS     120000
+#define OC_TUN_TIMEOUT_MS      30000
+
+    /* Interactive session-scoped challenge tracking */
+    uint64_t next_challenge_id;
+    uint64_t active_challenge_id;
+    int waiting_type;
+    char waiting_cert_hash[192];
+
     /* Interactive auth_challenge handoff */
     int waiting_auth;
     int auth_ready;
@@ -172,6 +186,33 @@ static int json_get_int(const char* json, const char* key, int default_val) {
     return atoi(p);
 }
 
+static uint64_t json_get_uint64(const char* json, const char* key, uint64_t default_val) {
+    if (!json || !key) return default_val;
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char* p = strstr(json, needle);
+    if (!p) return default_val;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return default_val;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p < '0' || *p > '9') return default_val;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+static int cond_wait_timeout_ms(pthread_cond_t* cond, pthread_mutex_t* mu, int timeout_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return pthread_cond_timedwait(cond, mu, &ts);
+}
+
 static oc_session_t* find_session_locked(uint64_t handle) {
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (g_sessions[i].in_use && g_sessions[i].handle == handle) {
@@ -238,7 +279,10 @@ static int validate_peer_cert_cb(void* privdata, const char* reason) {
     if (!s || !s->vpninfo) return -1;
 
     const char* hash = openconnect_get_peer_cert_hash(s->vpninfo);
-    if (hash && s->trusted_sha256[0] && strcasecmp(hash, s->trusted_sha256) == 0) {
+    if (!hash || !hash[0]) {
+        return -1;
+    }
+    if (s->trusted_sha256[0] && strcasecmp(hash, s->trusted_sha256) == 0) {
         return 0;
     }
 
@@ -246,33 +290,57 @@ static int validate_peer_cert_cb(void* privdata, const char* reason) {
     char esc_hash[192];
     char esc_host[300];
     oc_json_escape(reason ? reason : "untrusted", esc_reason, sizeof(esc_reason));
-    oc_json_escape(hash ? hash : "", esc_hash, sizeof(esc_hash));
+    oc_json_escape(hash, esc_hash, sizeof(esc_hash));
     oc_json_escape(s->server_host, esc_host, sizeof(esc_host));
-
-    char payload[1024];
-    snprintf(payload, sizeof(payload),
-             "{\"host\":\"%s\",\"port\":%d,\"sha256\":\"%s\",\"reason\":\"%s\"}",
-             esc_host, s->server_port, esc_hash, esc_reason);
 
     pthread_mutex_lock(&s->mu);
     if (s->stopping) {
         pthread_mutex_unlock(&s->mu);
         return -1;
     }
+    uint64_t cid = ++s->next_challenge_id;
+    s->active_challenge_id = cid;
+    s->waiting_type = OC_WAIT_CERT_CONFIRM;
     s->waiting_cert = 1;
     s->cert_ready = 0;
     s->cert_trusted = 0;
+    snprintf(s->waiting_cert_hash, sizeof(s->waiting_cert_hash), "%s", hash);
     pthread_mutex_unlock(&s->mu);
+
+    char payload[1280];
+    size_t pos = 0;
+    if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                       "{\"challengeId\":%llu,\"host\":\"%s\",\"port\":%d,\"sha256\":\"%s\",\"reason\":\"%s\"}",
+                       (unsigned long long)cid, esc_host, s->server_port, esc_hash, esc_reason) != 0) {
+        pthread_mutex_lock(&s->mu);
+        s->waiting_cert = 0;
+        s->waiting_type = OC_WAIT_NONE;
+        s->active_challenge_id = 0;
+        s->waiting_cert_hash[0] = '\0';
+        pthread_mutex_unlock(&s->mu);
+        return -1;
+    }
 
     emit_event(s, "cert_confirm", payload);
 
     pthread_mutex_lock(&s->mu);
+    int timed_out = 0;
     while (!s->cert_ready && !s->stopping) {
-        pthread_cond_wait(&s->cond, &s->mu);
+        if (cond_wait_timeout_ms(&s->cond, &s->mu, OC_CERT_TIMEOUT_MS) == ETIMEDOUT) {
+            timed_out = 1;
+            break;
+        }
     }
-    int trusted = (!s->stopping && s->cert_trusted);
+    int trusted = (!timed_out && !s->stopping && s->cert_trusted);
+    if (timed_out) {
+        s->failed = 1;
+        snprintf(s->last_error, sizeof(s->last_error), "等待确认服务端证书指纹超时");
+    }
     s->waiting_cert = 0;
-    if (trusted && hash) {
+    s->waiting_type = OC_WAIT_NONE;
+    s->active_challenge_id = 0;
+    s->waiting_cert_hash[0] = '\0';
+    if (trusted) {
         snprintf(s->trusted_sha256, sizeof(s->trusted_sha256), "%s", hash);
     }
     pthread_mutex_unlock(&s->mu);
@@ -315,15 +383,32 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
         return OC_FORM_RESULT_OK;
     }
 
-    /* Serialize auth form options for ArkTS interactive dialog */
+    pthread_mutex_lock(&s->mu);
+    if (s->stopping) {
+        pthread_mutex_unlock(&s->mu);
+        return OC_FORM_RESULT_CANCELLED;
+    }
+    uint64_t cid = ++s->next_challenge_id;
+    s->active_challenge_id = cid;
+    s->waiting_type = OC_WAIT_AUTH_CHALLENGE;
+    s->waiting_auth = 1;
+    s->auth_ready = 0;
+    s->auth_cancelled = 0;
+    oc_secure_zero(s->auth_response_json, sizeof(s->auth_response_json));
+    pthread_mutex_unlock(&s->mu);
+
+    /* Serialize auth form options with strict truncation checks (P0 #2: zero OOB writes) */
     char payload[3072];
     size_t pos = 0;
     char esc_banner[256];
     oc_json_escape(form->banner ? form->banner : "", esc_banner, sizeof(esc_banner));
-    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                            "{\"banner\":\"%s\",\"fields\":[", esc_banner);
+    if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                       "{\"challengeId\":%llu,\"banner\":\"%s\",\"fields\":[",
+                       (unsigned long long)cid, esc_banner) != 0) {
+        goto serialize_fail;
+    }
     int first_field = 1;
-    for (struct oc_form_opt* opt = form->opts; opt && pos + 256 < sizeof(payload); opt = opt->next) {
+    for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
         if (opt->flags & OC_FORM_OPT_IGNORE) continue;
         if (opt->type == OC_FORM_OPT_HIDDEN) continue;
         const char* kind = "text";
@@ -334,51 +419,62 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
         char esc_name[128], esc_label[192];
         oc_json_escape(opt->name ? opt->name : "", esc_name, sizeof(esc_name));
         oc_json_escape(opt->label ? opt->label : "", esc_label, sizeof(esc_label));
-        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s",
-                                first_field ? "" : ",",
-                                esc_name, esc_label, kind,
-                                (opt->flags & OC_FORM_OPT_SECOND_AUTH) ? "true" : "false");
+        if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                           "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s",
+                           first_field ? "" : ",",
+                           esc_name, esc_label, kind,
+                           (opt->flags & OC_FORM_OPT_SECOND_AUTH) ? "true" : "false") != 0) {
+            goto serialize_fail;
+        }
         first_field = 0;
         if (opt->type == OC_FORM_OPT_SELECT) {
             struct oc_form_opt_select* sel = (struct oc_form_opt_select*)opt;
-            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, ",\"choices\":[");
-            for (int c = 0; c < sel->nr_choices && pos + 128 < sizeof(payload); c++) {
+            if (oc_buf_appendf(payload, sizeof(payload), &pos, ",\"choices\":[") != 0) {
+                goto serialize_fail;
+            }
+            for (int c = 0; c < sel->nr_choices; c++) {
                 char esc_cn[128], esc_cl[128];
                 oc_json_escape(sel->choices[c]->name ? sel->choices[c]->name : "", esc_cn, sizeof(esc_cn));
                 oc_json_escape(sel->choices[c]->label ? sel->choices[c]->label : "", esc_cl, sizeof(esc_cl));
-                pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                        "%s{\"name\":\"%s\",\"label\":\"%s\"}",
-                                        c == 0 ? "" : ",", esc_cn, esc_cl);
+                if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                                   "%s{\"name\":\"%s\",\"label\":\"%s\"}",
+                                   c == 0 ? "" : ",", esc_cn, esc_cl) != 0) {
+                    goto serialize_fail;
+                }
             }
-            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "]");
+            if (oc_buf_appendf(payload, sizeof(payload), &pos, "]") != 0) {
+                goto serialize_fail;
+            }
         }
-        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "}");
+        if (oc_buf_appendf(payload, sizeof(payload), &pos, "}") != 0) {
+            goto serialize_fail;
+        }
     }
-    snprintf(payload + pos, sizeof(payload) - pos, "]}");
-
-    pthread_mutex_lock(&s->mu);
-    if (s->stopping) {
-        pthread_mutex_unlock(&s->mu);
-        return OC_FORM_RESULT_CANCELLED;
+    if (oc_buf_appendf(payload, sizeof(payload), &pos, "]}") != 0) {
+        goto serialize_fail;
     }
-    s->waiting_auth = 1;
-    s->auth_ready = 0;
-    s->auth_cancelled = 0;
-    oc_secure_zero(s->auth_response_json, sizeof(s->auth_response_json));
-    pthread_mutex_unlock(&s->mu);
 
     emit_event(s, "auth_challenge", payload);
 
     pthread_mutex_lock(&s->mu);
+    int timed_out = 0;
     while (!s->auth_ready && !s->stopping) {
-        pthread_cond_wait(&s->cond, &s->mu);
+        if (cond_wait_timeout_ms(&s->cond, &s->mu, OC_AUTH_TIMEOUT_MS) == ETIMEDOUT) {
+            timed_out = 1;
+            break;
+        }
     }
-    int cancelled = (s->stopping || s->auth_cancelled);
+    int cancelled = (timed_out || s->stopping || s->auth_cancelled);
+    if (timed_out) {
+        s->failed = 1;
+        snprintf(s->last_error, sizeof(s->last_error), "等待交互式认证响应超时");
+    }
     char resp_copy[2048];
     memcpy(resp_copy, s->auth_response_json, sizeof(resp_copy));
     oc_secure_zero(s->auth_response_json, sizeof(s->auth_response_json));
     s->waiting_auth = 0;
+    s->waiting_type = OC_WAIT_NONE;
+    s->active_challenge_id = 0;
     pthread_mutex_unlock(&s->mu);
 
     if (cancelled) {
@@ -401,15 +497,29 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     }
     oc_secure_zero(resp_copy, sizeof(resp_copy));
     return changed_group ? OC_FORM_RESULT_NEWGROUP : OC_FORM_RESULT_OK;
+
+serialize_fail:
+    emit_log(6, "OpenConnect auth form exceeded buffer limit; cancelling form");
+    pthread_mutex_lock(&s->mu);
+    s->failed = 1;
+    snprintf(s->last_error, sizeof(s->last_error), "服务端认证表单过长，已安全取消");
+    s->waiting_auth = 0;
+    s->waiting_type = OC_WAIT_NONE;
+    s->active_challenge_id = 0;
+    pthread_mutex_unlock(&s->mu);
+    return OC_FORM_RESULT_CANCELLED;
 }
 
-static void emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info* info) {
-    if (!info) return;
+static int emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info* info) {
+    if (!info) return -1;
     char payload[4096];
     size_t pos = 0;
     int mtu = (info->mtu >= 576 && info->mtu <= 1500) ? info->mtu : 1400;
     int has_v4 = (info->addr && info->addr[0]);
     int has_v6 = (info->addr6 && info->addr6[0]);
+    if (!has_v4 && !has_v6) {
+        return -1;
+    }
 
     if (has_v4) {
         snprintf(s->virtual_ip, sizeof(s->virtual_ip), "%s", info->addr);
@@ -417,14 +527,18 @@ static void emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info*
         snprintf(s->virtual_ip, sizeof(s->virtual_ip), "%s", info->addr6);
     }
 
-    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                            "{\"sessionName\":\"WireNext-OC\",\"addresses\":[");
+    if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                       "{\"sessionName\":\"WireNext-OC\",\"addresses\":[") != 0) {
+        return -1;
+    }
     int addr_count = 0;
     if (has_v4) {
         int prefix = oc_netmask_to_prefix(info->netmask);
-        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                "{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":false}",
-                                info->addr, prefix);
+        if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                           "{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":false}",
+                           info->addr, prefix) != 0) {
+            return -1;
+        }
         addr_count++;
     }
     if (has_v6) {
@@ -437,15 +551,19 @@ static void emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info*
             prefix6 = atoi(slash + 1);
             if (prefix6 < 0 || prefix6 > 128) prefix6 = 128;
         }
-        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":true}",
-                                addr_count > 0 ? "," : "", addr6_copy, prefix6);
+        if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                           "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":true}",
+                           addr_count > 0 ? "," : "", addr6_copy, prefix6) != 0) {
+            return -1;
+        }
     }
 
-    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "],\"routes\":[");
+    if (oc_buf_appendf(payload, sizeof(payload), &pos, "],\"routes\":[") != 0) {
+        return -1;
+    }
     int rt_count = 0;
     if (info->split_includes) {
-        for (struct oc_split_include* r = info->split_includes; r && pos + 160 < sizeof(payload); r = r->next) {
+        for (struct oc_split_include* r = info->split_includes; r; r = r->next) {
             if (!r->route) continue;
             char rc[128];
             snprintf(rc, sizeof(rc), "%s", r->route);
@@ -458,18 +576,22 @@ static void emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info*
             } else {
                 pref = is6 ? 128 : 32;
             }
-            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                    "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":false}",
-                                    rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false");
+            if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                               "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":false}",
+                               rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false") != 0) {
+                return -1;
+            }
             rt_count++;
         }
     } else if (has_v4) {
-        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                "{\"address\":\"0.0.0.0\",\"prefixLength\":0,\"ipv6\":false,\"excluded\":false}");
+        if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                           "{\"address\":\"0.0.0.0\",\"prefixLength\":0,\"ipv6\":false,\"excluded\":false}") != 0) {
+            return -1;
+        }
         rt_count++;
     }
     if (info->split_excludes) {
-        for (struct oc_split_include* r = info->split_excludes; r && pos + 160 < sizeof(payload); r = r->next) {
+        for (struct oc_split_include* r = info->split_excludes; r; r = r->next) {
             if (!r->route) continue;
             char rc[128];
             snprintf(rc, sizeof(rc), "%s", r->route);
@@ -480,31 +602,40 @@ static void emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info*
                 *sl = '\0';
                 pref = is6 ? atoi(sl + 1) : oc_netmask_to_prefix(sl + 1);
             }
-            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                    "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":true}",
-                                    rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false");
+            if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                               "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":true}",
+                               rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false") != 0) {
+                return -1;
+            }
             rt_count++;
         }
     }
 
-    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "],\"dnsAddresses\":[");
+    if (oc_buf_appendf(payload, sizeof(payload), &pos, "],\"dnsAddresses\":[") != 0) {
+        return -1;
+    }
     int dns_count = 0;
     for (int i = 0; i < 3; i++) {
         if (info->dns[i] && info->dns[i][0]) {
-            pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos,
-                                    "%s\"%s\"", dns_count > 0 ? "," : "", info->dns[i]);
+            if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                               "%s\"%s\"", dns_count > 0 ? "," : "", info->dns[i]) != 0) {
+                return -1;
+            }
             dns_count++;
         }
     }
 
     char esc_dom[256];
     oc_json_escape(info->domain ? info->domain : "", esc_dom, sizeof(esc_dom));
-    snprintf(payload + pos, sizeof(payload) - pos,
-             "],\"searchDomains\":[%s%s%s],\"mtu\":%d,\"allowIpv4\":%s,\"allowIpv6\":%s}",
-             esc_dom[0] ? "\"" : "", esc_dom, esc_dom[0] ? "\"" : "",
-             mtu, has_v4 ? "true" : "false", has_v6 ? "true" : "false");
+    if (oc_buf_appendf(payload, sizeof(payload), &pos,
+                       "],\"searchDomains\":[%s%s%s],\"mtu\":%d,\"allowIpv4\":%s,\"allowIpv6\":%s}",
+                       esc_dom[0] ? "\"" : "", esc_dom, esc_dom[0] ? "\"" : "",
+                       mtu, has_v4 ? "true" : "false", has_v6 ? "true" : "false") != 0) {
+        return -1;
+    }
 
     emit_event(s, "tun_spec_ready", payload);
+    return 0;
 }
 
 static void* worker_main(void* arg) {
@@ -551,20 +682,42 @@ static void* worker_main(void* arg) {
     }
 
     const struct oc_ip_info* ipinfo = NULL;
-    if (openconnect_get_ip_info(s->vpninfo, &ipinfo, NULL, NULL) == 0 && ipinfo != NULL) {
-        emit_tun_spec_from_ip_info(s, ipinfo);
+    if (openconnect_get_ip_info(s->vpninfo, &ipinfo, NULL, NULL) != 0 || ipinfo == NULL ||
+        emit_tun_spec_from_ip_info(s, ipinfo) != 0) {
+        if (!s->stopping) {
+            pthread_mutex_lock(&s->mu);
+            s->failed = 1;
+            snprintf(s->last_error, sizeof(s->last_error), "服务端未下发有效的虚拟网卡 IP / 路由信息");
+            pthread_mutex_unlock(&s->mu);
+            set_state(s, OC_STATE_FAILED);
+            emit_event(s, "error", "{\"message\":\"服务端未下发有效的虚拟网卡 IP / 路由信息\"}");
+        }
+        cleanup_temp_files(s);
+        return NULL;
     }
 
-    /* Strictly wait for ArkTS to deliver dup'd TUN fd before entering mainloop or reporting Connected */
+    /* Strictly wait for ArkTS to deliver dup'd TUN fd (with bounded timeout) before mainloop */
     pthread_mutex_lock(&s->mu);
+    int tun_timed_out = 0;
     while (!s->tun_attached && !s->stopping) {
-        pthread_cond_wait(&s->cond, &s->mu);
+        if (cond_wait_timeout_ms(&s->cond, &s->mu, OC_TUN_TIMEOUT_MS) == ETIMEDOUT) {
+            tun_timed_out = 1;
+            break;
+        }
     }
     int dup_fd = s->dup_tun_fd;
-    int abort_now = s->stopping || dup_fd < 0;
+    int abort_now = tun_timed_out || s->stopping || dup_fd < 0;
+    if (tun_timed_out && !s->stopping) {
+        s->failed = 1;
+        snprintf(s->last_error, sizeof(s->last_error), "等待系统创建 TUN 虚拟网卡超时");
+    }
     pthread_mutex_unlock(&s->mu);
 
     if (abort_now) {
+        if (tun_timed_out && !s->stopping) {
+            set_state(s, OC_STATE_FAILED);
+            emit_event(s, "error", "{\"message\":\"等待系统创建 TUN 虚拟网卡超时\"}");
+        }
         cleanup_temp_files(s);
         return NULL;
     }
@@ -837,27 +990,57 @@ int32_t oc_submit_auth_response(uint64_t handle, const char* json) {
     if (!s) return -1;
 
     pthread_mutex_lock(&s->mu);
-    if (json && json[0]) {
-        snprintf(s->auth_response_json, sizeof(s->auth_response_json), "%s", json);
-        s->auth_cancelled = json_get_bool(json, "cancel", 0);
-    } else {
-        s->auth_cancelled = 1;
+    if (s->waiting_type != OC_WAIT_AUTH_CHALLENGE || !s->waiting_auth) {
+        pthread_mutex_unlock(&s->mu);
+        return -3; /* stale or wrong interaction type */
     }
+    if (!json || !json[0]) {
+        s->auth_cancelled = 1;
+        s->auth_ready = 1;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    uint64_t cid = json_get_uint64(json, "challengeId", 0);
+    if (cid == 0 || cid != s->active_challenge_id) {
+        pthread_mutex_unlock(&s->mu);
+        return -4; /* missing or mismatched challengeId */
+    }
+    snprintf(s->auth_response_json, sizeof(s->auth_response_json), "%s", json);
+    s->auth_cancelled = json_get_bool(json, "cancel", 0);
     s->auth_ready = 1;
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->mu);
     return 0;
 }
 
-int32_t oc_confirm_server_cert(uint64_t handle, const char* sha256, int32_t trust) {
+int32_t oc_confirm_server_cert(uint64_t handle, const char* sha256_or_scoped, int32_t trust) {
     pthread_mutex_lock(&g_mgr_mu);
     oc_session_t* s = find_session_locked(handle);
     pthread_mutex_unlock(&g_mgr_mu);
     if (!s) return -1;
 
+    uint64_t cid = 0;
+    char hash_only[192];
+    if (oc_split_cert_confirm(sha256_or_scoped, &cid, hash_only, sizeof(hash_only)) != 0) {
+        return -2;
+    }
+
     pthread_mutex_lock(&s->mu);
-    if (trust && sha256 && sha256[0]) {
-        snprintf(s->trusted_sha256, sizeof(s->trusted_sha256), "%s", sha256);
+    if (s->waiting_type != OC_WAIT_CERT_CONFIRM || !s->waiting_cert) {
+        pthread_mutex_unlock(&s->mu);
+        return -3; /* stale or wrong interaction type */
+    }
+    if (cid == 0 || cid != s->active_challenge_id) {
+        pthread_mutex_unlock(&s->mu);
+        return -4; /* missing or mismatched challengeId */
+    }
+    if (s->waiting_cert_hash[0] == '\0' || strcasecmp(hash_only, s->waiting_cert_hash) != 0) {
+        pthread_mutex_unlock(&s->mu);
+        return -5; /* SHA-256 fingerprint mismatch */
+    }
+    if (trust) {
+        snprintf(s->trusted_sha256, sizeof(s->trusted_sha256), "%s", s->waiting_cert_hash);
     }
     s->cert_trusted = trust ? 1 : 0;
     s->cert_ready = 1;
@@ -930,6 +1113,9 @@ int32_t oc_stop_session(uint64_t handle) {
     pthread_mutex_lock(&s->mu);
     s->stopping = 1;
     s->state = OC_STATE_STOPPING;
+    s->waiting_type = OC_WAIT_NONE;
+    s->active_challenge_id = 0;
+    s->waiting_cert_hash[0] = '\0';
     s->auth_cancelled = 1;
     s->auth_ready = 1;
     s->cert_trusted = 0;

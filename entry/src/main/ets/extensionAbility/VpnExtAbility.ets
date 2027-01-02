@@ -114,13 +114,17 @@ class VpnServiceStub extends rpc.RemoteObject {
     }
     if (code === VpnRpcCode.SUBMIT_AUTH_RESPONSE) {
       const responseJson = data.readString();
-      reply.writeString(JSON.stringify(this.owner.submitAuthResponse(responseJson)));
+      const sessionGen = data.readInt();
+      const challengeId = data.readInt();
+      reply.writeString(JSON.stringify(this.owner.submitAuthResponse(responseJson, sessionGen, challengeId)));
       return true;
     }
     if (code === VpnRpcCode.CONFIRM_SERVER_CERT) {
       const sha256 = data.readString();
       const trust = data.readInt() === 1;
-      reply.writeString(JSON.stringify(this.owner.confirmServerCert(sha256, trust)));
+      const sessionGen = data.readInt();
+      const challengeId = data.readInt();
+      reply.writeString(JSON.stringify(this.owner.confirmServerCert(sha256, trust, sessionGen, challengeId)));
       return true;
     }
     return false;
@@ -147,8 +151,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private hasCreatedDynamicTun: boolean = false;
   private sessionGen: number = 0;
   private tunOwnerGen: number = 0;
-  private pendingInteraction: PendingInteractionPayload = { kind: 'none', tunnelId: '' };
+  private pendingInteraction: PendingInteractionPayload = { kind: 'none', tunnelId: '', sessionGen: 0, challengeId: 0 };
+  private localChallengeSeq: number = 0;
   private tempCertFiles: string[] = [];
+  private statePersistChains: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  private lastPersistedSeq: Map<string, number> = new Map<string, number>();
 
   private isLiveState(state: number): boolean {
     return (
@@ -253,29 +260,49 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     return this.pendingInteraction;
   }
 
-  submitAuthResponse(responseJson: string): RpcActionResult {
-    if (this.nativeHandle <= 0) {
-      return { ok: false, error: '当前无活动会话' };
+  submitAuthResponse(responseJson: string, sessionGen: number, challengeId: number): RpcActionResult {
+    if (this.nativeHandle <= 0 || sessionGen <= 0 || sessionGen !== this.sessionGen) {
+      return { ok: false, error: '认证会话已过期或已切换' };
     }
-    const rc = wg.submitSessionAuthResponse(this.nativeHandle, responseJson);
+    if (this.pendingInteraction.kind !== 'auth_challenge' ||
+      challengeId <= 0 || challengeId !== (this.pendingInteraction.challengeId ?? 0)) {
+      return { ok: false, error: '认证请求已失效' };
+    }
+    let scopedJson = responseJson;
+    try {
+      const obj = JSON.parse(responseJson || '{}') as Record<string, Object>;
+      obj['challengeId'] = challengeId;
+      scopedJson = JSON.stringify(obj);
+    } catch (_) {
+      return { ok: false, error: '认证响应格式无效' };
+    }
+    const rc = wg.submitSessionAuthResponse(this.nativeHandle, scopedJson);
     if (rc === 0) {
-      this.pendingInteraction = { kind: 'none', tunnelId: '' };
+      this.pendingInteraction = { kind: 'none', tunnelId: '', sessionGen: this.sessionGen, challengeId: 0 };
       return { ok: true, error: '' };
     }
     return { ok: false, error: `提交认证响应失败（code=${rc}）` };
   }
 
-  confirmServerCert(sha256: string, trust: boolean): RpcActionResult {
-    if (this.nativeHandle <= 0) {
-      return { ok: false, error: '当前无活动会话' };
+  confirmServerCert(sha256: string, trust: boolean, sessionGen: number, challengeId: number): RpcActionResult {
+    if (this.nativeHandle <= 0 || sessionGen <= 0 || sessionGen !== this.sessionGen) {
+      return { ok: false, error: '证书确认会话已过期或已切换' };
     }
-    const rc = wg.confirmSessionServerCert(this.nativeHandle, sha256, trust);
+    const expectedHash = this.pendingInteraction.certConfirm?.sha256 ?? '';
+    if (this.pendingInteraction.kind !== 'cert_confirm' ||
+      challengeId <= 0 || challengeId !== (this.pendingInteraction.challengeId ?? 0) ||
+      !expectedHash || sha256.toLowerCase() !== expectedHash.toLowerCase()) {
+      return { ok: false, error: '证书确认已失效或指纹不匹配' };
+    }
+    const scoped = `${challengeId}|${expectedHash}`;
+    const rc = wg.confirmSessionServerCert(this.nativeHandle, scoped, trust);
     if (rc === 0) {
-      this.pendingInteraction = { kind: 'none', tunnelId: '' };
+      this.pendingInteraction = { kind: 'none', tunnelId: '', sessionGen: this.sessionGen, challengeId: 0 };
       if (trust && this.activeProtocol === 'openconnect' && this.activeTunnelId) {
+        // Single-point persistence ONLY after native challengeId + SHA-256 verification succeeds
         const appFilesDir = this.context.getApplicationContext().filesDir;
         const repo = new ProfileRepository(appFilesDir);
-        repo.updateOpenConnectTrustedCert(this.activeTunnelId, sha256).catch(() => {});
+        repo.updateOpenConnectTrustedCert(this.activeTunnelId, expectedHash).catch(() => {});
       }
       return { ok: true, error: '' };
     }
@@ -288,6 +315,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (lower.includes('network_secret') || lower.includes('toml parse error')) {
       return '配置参数无效（详情已脱敏）';
     }
+    s = s.replace(/\b(set-cookie|cookie|proxy-authorization|authorization|x-cstp-[a-z0-9-]+)\s*:[^\r\n]*/gi, '$1: [REDACTED]');
     s = s.replace(/tskey-[a-z0-9_-]+/gi, 'tskey-***');
     s = s.replace(/(nodekey|privkey|mkey|discokey):[a-z0-9+/=_-]+/gi, '$1:***');
     s = s.replace(/bearer\s+[a-z0-9._~+/=-]+/gi, 'Bearer ***');
@@ -469,28 +497,26 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return;
       }
       if (credsRaw) {
-        try {
-          const creds = JSON.parse(credsRaw) as OcCredentialsPayload;
-          let clientCertPath = '';
-          let clientKeyPath = '';
-          if (creds.clientCertPem) {
-            clientCertPath = `${this.context.cacheDir}/oc_${expectedGen}.crt`;
-            await this.writeTempSecretFile(clientCertPath, creds.clientCertPem);
-          }
-          if (creds.clientKeyPem) {
-            clientKeyPath = `${this.context.cacheDir}/oc_${expectedGen}.key`;
-            await this.writeTempSecretFile(clientKeyPath, creds.clientKeyPem);
-          }
-          optionsJson = JSON.stringify({
-            username: creds.username ?? '',
-            password: creds.password ?? '',
-            privateKeyPassword: creds.privateKeyPassword ?? '',
-            authGroup: creds.authGroup ?? '',
-            clientCertPath: clientCertPath,
-            clientKeyPath: clientKeyPath,
-            physicalNetId: physicalNetId,
-          });
-        } catch (_) {}
+        const creds = JSON.parse(credsRaw) as OcCredentialsPayload;
+        let clientCertPath = '';
+        let clientKeyPath = '';
+        if (creds.clientCertPem) {
+          clientCertPath = `${this.context.cacheDir}/oc_${expectedGen}.crt`;
+          await this.writeTempSecretFile(clientCertPath, creds.clientCertPem);
+        }
+        if (creds.clientKeyPem) {
+          clientKeyPath = `${this.context.cacheDir}/oc_${expectedGen}.key`;
+          await this.writeTempSecretFile(clientKeyPath, creds.clientKeyPem);
+        }
+        optionsJson = JSON.stringify({
+          username: creds.username ?? '',
+          password: creds.password ?? '',
+          privateKeyPassword: creds.privateKeyPassword ?? '',
+          authGroup: creds.authGroup ?? '',
+          clientCertPath: clientCertPath,
+          clientKeyPath: clientKeyPath,
+          physicalNetId: physicalNetId,
+        });
       }
     }
 
@@ -511,9 +537,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.nativeHandle = prep.handle;
 
     const sessionHandle = prep.handle;
-    wg.registerSessionEventCb(sessionHandle, (eventType: string, payloadJson: string) => {
+    const cbRc = wg.registerSessionEventCb(sessionHandle, (eventType: string, payloadJson: string) => {
       this.handleDynamicSessionEvent(sessionHandle, expectedGen, protocol, eventType, payloadJson);
     });
+    if (cbRc !== 0) {
+      await wg.stopSession(sessionHandle).catch(() => {});
+      this.nativeHandle = 0;
+      throw new Error(`注册 ${protocol} 会话事件回调失败（code=${cbRc}）`);
+    }
 
     this.currentState = TunnelState.CONNECTING;
     const startRaw = await wg.startSession(sessionHandle);
@@ -555,9 +586,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         try {
           const parsed = JSON.parse(payloadJson) as Record<string, Object>;
           const stateJson = String(parsed['stateJson'] ?? '');
+          const seq = Number(parsed['seq'] ?? 0);
           if (stateJson) {
-            const vault = new SecretVault(this.context.getApplicationContext().filesDir);
-            vault.saveEncryptedState(this.activeTunnelId, stateJson).catch(() => {});
+            this.enqueueStatePersist(this.activeTunnelId, expectedGen, seq, stateJson);
           }
         } catch (_) {}
       }
@@ -566,9 +597,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         const parsed = JSON.parse(payloadJson) as Record<string, Object>;
         const authUrl = String(parsed['url'] ?? '');
         if (authUrl) {
+          this.localChallengeSeq += 1;
           this.pendingInteraction = {
             kind: 'auth_url',
             tunnelId: this.activeTunnelId,
+            sessionGen: expectedGen,
+            challengeId: this.localChallengeSeq,
             authUrl: authUrl,
           };
         }
@@ -576,18 +610,26 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     } else if (eventType === 'auth_challenge') {
       try {
         const challenge = JSON.parse(payloadJson) as OcAuthChallengePayload;
+        const cid = Number(challenge.challengeId ?? 0) || (++this.localChallengeSeq);
+        challenge.challengeId = cid;
         this.pendingInteraction = {
           kind: 'auth_challenge',
           tunnelId: this.activeTunnelId,
+          sessionGen: expectedGen,
+          challengeId: cid,
           authChallenge: challenge,
         };
       } catch (_) {}
     } else if (eventType === 'cert_confirm') {
       try {
         const cert = JSON.parse(payloadJson) as OcCertConfirmPayload;
+        const cid = Number(cert.challengeId ?? 0) || (++this.localChallengeSeq);
+        cert.challengeId = cid;
         this.pendingInteraction = {
           kind: 'cert_confirm',
           tunnelId: this.activeTunnelId,
+          sessionGen: expectedGen,
+          challengeId: cid,
           certConfirm: cert,
         };
       } catch (_) {}
@@ -802,7 +844,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.activeProtocol = 'wireguard';
     this.activeSummary = null;
     this.lastResolvedKey = '';
-    this.pendingInteraction = { kind: 'none', tunnelId: '' };
+    this.pendingInteraction = { kind: 'none', tunnelId: '', sessionGen: this.sessionGen, challengeId: 0 };
+    await this.drainStatePersistQueues();
     await this.cleanupTempCertFiles();
     if (!preserveFailed) {
       this.activeTunnelId = '';
@@ -811,25 +854,91 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  private enqueueStatePersist(tunnelId: string, expectedGen: number, seq: number, stateJson: string): void {
+    const scopeKey = `${tunnelId}#${expectedGen}`;
+    const prevSeq = this.lastPersistedSeq.get(scopeKey) ?? 0;
+    if (seq > 0 && seq <= prevSeq) {
+      return; // drop stale out-of-order snapshot
+    }
+    if (seq > 0) {
+      this.lastPersistedSeq.set(scopeKey, seq);
+    }
+    const prevChain = this.statePersistChains.get(tunnelId) ?? Promise.resolve();
+    const vault = new SecretVault(this.context.getApplicationContext().filesDir);
+    const nextChain = prevChain
+      .then(async () => {
+        if (seq > 0 && seq < (this.lastPersistedSeq.get(scopeKey) ?? 0)) {
+          return;
+        }
+        await vault.saveEncryptedState(tunnelId, stateJson);
+      })
+      .catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'state_persist failed: %{public}s', this.sanitizeErrorForLog(err.message));
+      });
+    this.statePersistChains.set(tunnelId, nextChain);
+  }
+
+  private async drainStatePersistQueues(): Promise<void> {
+    const pending: Promise<void>[] = [];
+    this.statePersistChains.forEach((p: Promise<void>) => {
+      pending.push(p);
+    });
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+    this.statePersistChains.clear();
+  }
+
   private async writeTempSecretFile(path: string, content: string): Promise<void> {
-    const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    // Register BEFORE open/write so teardown always scrubs & removes partial files on error
+    if (!this.tempCertFiles.includes(path)) {
+      this.tempCertFiles.push(path);
+    }
+    let file: fs.File | null = null;
     try {
+      file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       await fs.write(file.fd, content);
       await fs.fsync(file.fd);
-    } finally {
       await fs.close(file);
+      file = null;
+    } catch (err) {
+      if (file !== null) {
+        try {
+          await fs.close(file);
+        } catch (_) {}
+      }
+      await this.scrubAndUnlinkFile(path);
+      this.tempCertFiles = this.tempCertFiles.filter((p) => p !== path);
+      throw err as Error;
     }
-    this.tempCertFiles.push(path);
+  }
+
+  private async scrubAndUnlinkFile(path: string): Promise<void> {
+    try {
+      if (!(await fs.access(path))) {
+        return;
+      }
+      try {
+        const st = await fs.stat(path);
+        if (st.size > 0) {
+          const zeros = new ArrayBuffer(Math.min(st.size, 64 * 1024));
+          const f = await fs.open(path, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            await fs.write(f.fd, zeros, { offset: 0, length: Math.min(st.size, 64 * 1024) });
+            await fs.fsync(f.fd);
+          } finally {
+            await fs.close(f);
+          }
+        }
+      } catch (_) {}
+      await fs.unlink(path);
+    } catch (_) {}
   }
 
   private async cleanupTempCertFiles(): Promise<void> {
     const list = this.tempCertFiles.splice(0, this.tempCertFiles.length);
     for (const p of list) {
-      try {
-        if (await fs.access(p)) {
-          await fs.unlink(p);
-        }
-      } catch (_) {}
+      await this.scrubAndUnlinkFile(p);
     }
   }
 

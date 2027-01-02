@@ -10,15 +10,17 @@ import (
 )
 
 // VaultStateStore is a pure in-memory ipn.StateStore that never writes plaintext
-// files to disk. On every state mutation it emits a JSON snapshot via onPersist
-// so ArkTS can encrypt and store it in SecretVault (HUKS AES-256-GCM).
+// files to disk. On every state mutation it assigns a strictly monotonic seq
+// under mutex and emits a JSON snapshot via onPersist so ArkTS can serialize
+// HUKS AES-256-GCM persistence and drop any stale out-of-order writes.
 type VaultStateStore struct {
 	mu        sync.RWMutex
 	entries   map[ipn.StateKey][]byte
-	onPersist func(snapshotJSON string)
+	seq       uint64
+	onPersist func(seq uint64, snapshotJSON string)
 }
 
-func NewVaultStateStore(initialJSON string, onPersist func(snapshotJSON string)) *VaultStateStore {
+func NewVaultStateStore(initialJSON string, onPersist func(seq uint64, snapshotJSON string)) *VaultStateStore {
 	s := &VaultStateStore{
 		entries:   make(map[ipn.StateKey][]byte),
 		onPersist: onPersist,
@@ -48,20 +50,23 @@ func (s *VaultStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
 
 func (s *VaultStateStore) WriteState(id ipn.StateKey, bs []byte) error {
 	var snap string
-	var cb func(string)
+	var seq uint64
+	var cb func(uint64, string)
 	s.mu.Lock()
 	if bs == nil {
 		delete(s.entries, id)
 	} else {
 		s.entries[id] = bytes.Clone(bs)
 	}
+	s.seq++
+	seq = s.seq
 	cb = s.onPersist
 	if cb != nil {
 		snap = s.exportLocked()
 	}
 	s.mu.Unlock()
 	if cb != nil && snap != "" {
-		cb(snap)
+		cb(seq, snap)
 	}
 	return nil
 }

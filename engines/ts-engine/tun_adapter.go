@@ -12,17 +12,24 @@ import (
 
 // dynamicTUN implements wireguard-go's tun.Device so UserspaceEngine can start
 // immediately before VpnExtAbility creates the system TUN interface.
-// When Attach(dupDev) is called with an owned duplicate FD wrapper, packets flow
-// immediately without restarting wgengine or LocalBackend.
+//
+// Read-loop wakeups use a dedicated attachCond (completely separated from the
+// Events() channel) so Read() and Events() consumers never race for the single
+// EventUp signal. Close() synchronizes channel closure with eventMu so a
+// concurrent Attach()/Close() never panics with send-on-closed-channel.
 type dynamicTUN struct {
-	mu      sync.RWMutex
-	inner   tun.Device
-	mtu     atomic.Int32
-	events  chan tun.Event
-	closed  chan struct{}
-	closeOnce sync.Once
-	attached atomic.Bool
-	logf    logger.Logf
+	mu         sync.RWMutex
+	attachCond *sync.Cond
+	inner      tun.Device
+	mtu        atomic.Int32
+	isClosed   bool
+	eventMu    sync.Mutex
+	events     chan tun.Event
+	eventsDead bool
+	closed     chan struct{}
+	closeOnce  sync.Once
+	attached   atomic.Bool
+	logf       logger.Logf
 }
 
 func newDynamicTUN(logf logger.Logf, initialMTU int) *dynamicTUN {
@@ -34,8 +41,21 @@ func newDynamicTUN(logf logger.Logf, initialMTU int) *dynamicTUN {
 		closed: make(chan struct{}),
 		logf:   logf,
 	}
+	d.attachCond = sync.NewCond(&d.mu)
 	d.mtu.Store(int32(initialMTU))
 	return d
+}
+
+func (d *dynamicTUN) emitTunEvent(ev tun.Event) {
+	d.eventMu.Lock()
+	defer d.eventMu.Unlock()
+	if d.eventsDead {
+		return
+	}
+	select {
+	case d.events <- ev:
+	default:
+	}
 }
 
 func (d *dynamicTUN) Attach(dev tun.Device, mtu int) {
@@ -43,20 +63,24 @@ func (d *dynamicTUN) Attach(dev tun.Device, mtu int) {
 		d.mtu.Store(int32(mtu))
 	}
 	d.mu.Lock()
+	if d.isClosed {
+		d.mu.Unlock()
+		if dev != nil {
+			_ = dev.Close()
+		}
+		return
+	}
 	old := d.inner
 	d.inner = dev
 	d.attached.Store(dev != nil)
+	d.attachCond.Broadcast()
 	d.mu.Unlock()
+
 	if old != nil && old != dev {
 		_ = old.Close()
 	}
 	if dev != nil {
-		select {
-		case <-d.closed:
-			return
-		case d.events <- tun.EventUp:
-		default:
-		}
+		d.emitTunEvent(tun.EventUp)
 	}
 }
 
@@ -65,6 +89,7 @@ func (d *dynamicTUN) Detach() {
 	old := d.inner
 	d.inner = nil
 	d.attached.Store(false)
+	d.attachCond.Broadcast()
 	d.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -87,28 +112,26 @@ func (d *dynamicTUN) File() *os.File {
 
 func (d *dynamicTUN) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
 	for {
-		d.mu.RLock()
-		inner := d.inner
-		d.mu.RUnlock()
-		if inner == nil {
-			select {
-			case <-d.closed:
-				return 0, os.ErrClosed
-			case <-d.events:
-				// Re-check inner on EventUp
-				continue
-			}
+		d.mu.Lock()
+		for d.inner == nil && !d.isClosed {
+			d.attachCond.Wait()
 		}
+		if d.isClosed {
+			d.mu.Unlock()
+			return 0, os.ErrClosed
+		}
+		inner := d.inner
+		d.mu.Unlock()
+
 		n, err := inner.Read(slab, packets)
 		if err != nil {
-			select {
-			case <-d.closed:
-				return n, os.ErrClosed
-			default:
-			}
 			d.mu.RLock()
+			closed := d.isClosed
 			stillSame := d.inner == inner
 			d.mu.RUnlock()
+			if closed {
+				return n, os.ErrClosed
+			}
 			if !stillSame {
 				continue
 			}
@@ -153,12 +176,21 @@ func (d *dynamicTUN) BatchSize() int {
 func (d *dynamicTUN) Close() error {
 	var err error
 	d.closeOnce.Do(func() {
-		close(d.closed)
 		d.mu.Lock()
+		d.isClosed = true
 		old := d.inner
 		d.inner = nil
 		d.attached.Store(false)
+		d.attachCond.Broadcast()
 		d.mu.Unlock()
+
+		close(d.closed)
+
+		d.eventMu.Lock()
+		d.eventsDead = true
+		close(d.events)
+		d.eventMu.Unlock()
+
 		if old != nil {
 			err = old.Close()
 		}
