@@ -277,3 +277,15 @@ func TestPhysicalIfaceHintAndPrefixClamping(t *testing.T) {
 		t.Fatalf("wlan0 missing from interface list")
 	}
 }
+
+func TestDefaultHostnameWhenEmpty(t *testing.T) {
+	if got := resolveEffectiveHostname(""); got != "wirenext-harmony" {
+		t.Fatalf("expected default hostname wirenext-harmony, got %q", got)
+	}
+	if got := resolveEffectiveHostname("   "); got != "wirenext-harmony" {
+		t.Fatalf("expected default hostname wirenext-harmony for whitespace, got %q", got)
+	}
+	if got := resolveEffectiveHostname("mate-70"); got != "mate-70" {
+		t.Fatalf("expected explicit hostname mate-70, got %q", got)
+	}
+}

@@ -8,7 +8,18 @@ import (
 	"strings"
 )
 
-const defaultControlURL = "https://controlplane.tailscale.com"
+const (
+	defaultControlURL     = "https://controlplane.tailscale.com"
+	defaultDeviceHostname = "wirenext-harmony"
+)
+
+func resolveEffectiveHostname(configured string) string {
+	h := strings.TrimSpace(configured)
+	if h == "" {
+		return defaultDeviceHostname
+	}
+	return h
+}
 
 const (
 	StateDisconnected = 0

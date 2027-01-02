@@ -75,8 +75,10 @@ func (r *ohosRouter) Set(cfg *router.Config) error {
 		return nil
 	}
 	r.mu.Lock()
-	dnsServers := append([]string(nil), r.lastDNS...)
-	domains := append([]string(nil), r.lastDomains...)
+	dnsServers := make([]string, len(r.lastDNS))
+	copy(dnsServers, r.lastDNS)
+	domains := make([]string, len(r.lastDomains))
+	copy(domains, r.lastDomains)
 	cb := r.onTunSpec
 	mtu := r.lastMTU
 	if mtu < 576 || mtu > 1500 {
@@ -84,6 +86,8 @@ func (r *ohosRouter) Set(cfg *router.Config) error {
 	}
 	spec := tunSpecJSON{
 		SessionName:   "WireNext-TS",
+		Addresses:     make([]tunAddressJSON, 0, len(cfg.LocalAddrs)),
+		Routes:        make([]tunRouteJSON, 0, len(cfg.Routes)),
 		DNSAddresses:  dnsServers,
 		SearchDomains: domains,
 		MTU:           mtu,
@@ -169,6 +173,7 @@ type statsJSON struct {
 	StateName        string         `json:"stateName"`
 	ErrorCode        int            `json:"errorCode"`
 	ErrorMessage     string         `json:"errorMessage"`
+	DiagNote         string         `json:"diagNote,omitempty"`
 	RxBytes          uint64         `json:"rxBytes"`
 	TxBytes          uint64         `json:"txBytes"`
 	RxPackets        uint64         `json:"rxPackets"`
@@ -207,6 +212,7 @@ type tsSession struct {
 	lastState     int
 	lastAuthURL   string
 	lastError     string
+	lastDiagNote  string
 	connectedAt   int64
 	stopping      atomic.Bool
 	failed        atomic.Bool
@@ -266,6 +272,8 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	ohRouter := &ohosRouter{
 		lastMTU: 1280,
 		onTunSpec: func(spec tunSpecJSON) {
+			emitLog(4, fmt.Sprintf("[ts] tun_spec_ready addrs=%d routes=%d dns=%d v4=%v v6=%v mtu=%d",
+				len(spec.Addresses), len(spec.Routes), len(spec.DNSAddresses), spec.AllowIPv4, spec.AllowIPv6, spec.MTU))
 			if raw, err := json.Marshal(spec); err == nil {
 				payload := string(raw)
 				// Dispatch asynchronously to avoid lock inversion with wgengine/LocalBackend.
@@ -375,9 +383,7 @@ func (s *tsSession) start() error {
 	prefs.ControlURL = s.cfg.ControlURL
 	prefs.RouteAll = s.cfg.AcceptRoutes
 	prefs.CorpDNS = s.cfg.AcceptDNS
-	if s.cfg.Hostname != "" {
-		prefs.Hostname = s.cfg.Hostname
-	}
+	prefs.Hostname = resolveEffectiveHostname(s.cfg.Hostname)
 	if s.cfg.ExitNodeID != "" {
 		prefs.ExitNodeID = tailcfgStableNodeID(s.cfg.ExitNodeID)
 	} else if s.cfg.ExitNodeIP != "" {
@@ -470,11 +476,30 @@ func (s *tsSession) provideTunFd(tunFd int) int32 {
 		return -2
 	}
 	dev, _, err := tun.CreateUnmonitoredTUNFromFD(dupFd)
+	tunMode := "native"
 	if err != nil {
-		_ = unix.Close(dupFd)
-		emitLog(6, SanitizeError("CreateUnmonitoredTUNFromFD failed: "+err.Error()))
-		return -3
+		// Note: CreateUnmonitoredTUNFromFD takes ownership of dupFd and closes it
+		// on error, so dup a fresh descriptor from tunFd before building rawFdTUN.
+		fallbackErr := SanitizeError(err.Error())
+		emitLog(5, "[ts] CreateUnmonitoredTUNFromFD failed ("+fallbackErr+"), falling back to rawFdTUN")
+		fallbackFd, fdupErr := unix.FcntlInt(uintptr(tunFd), unix.F_DUPFD_CLOEXEC, 0)
+		if fdupErr != nil {
+			emitLog(6, SanitizeError("rawFdTUN F_DUPFD_CLOEXEC failed: "+fdupErr.Error()))
+			return -2
+		}
+		rawDev, rawErr := newRawFdTUN(fallbackFd, "vpn-tun", 1280)
+		if rawErr != nil {
+			_ = unix.Close(fallbackFd)
+			emitLog(6, SanitizeError("rawFdTUN fallback failed: "+rawErr.Error()))
+			return -3
+		}
+		dev = rawDev
+		tunMode = "raw_fd"
+		s.mu.Lock()
+		s.lastDiagNote = "ts-engine TUN raw_fd fallback (" + fallbackErr + ")"
+		s.mu.Unlock()
 	}
+	emitLog(4, "[ts] provideTunFd ok mode="+tunMode)
 	s.dynTun.Attach(dev, 1280)
 	s.runSafe("provideTunFd.syncState", func() {
 		if s.stopping.Load() || s.lb == nil {
@@ -564,6 +589,7 @@ func (s *tsSession) getStats() statsJSON {
 
 	s.mu.Lock()
 	errMsg := s.lastError
+	diagNote := s.lastDiagNote
 	connAt := s.connectedAt
 	s.mu.Unlock()
 	var uptime int64
@@ -580,6 +606,7 @@ func (s *tsSession) getStats() statsJSON {
 		StateName:        stateName(mapped),
 		ErrorCode:        0,
 		ErrorMessage:     errMsg,
+		DiagNote:         diagNote,
 		RxBytes:          rxTotal,
 		TxBytes:          txTotal,
 		LastHandshakeSec: lastHS,

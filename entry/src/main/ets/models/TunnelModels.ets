@@ -277,6 +277,7 @@ export interface TunnelStatsPayload {
   stateName: string;
   errorCode: number;
   errorMessage: string;
+  diagNote?: string;
   rxBytes: number;
   txBytes: number;
   rxPackets: number;

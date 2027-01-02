@@ -163,6 +163,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private watchStartedAt: number = 0;
   private netBearers: Map<number, number[]> = new Map<number, number[]>();
   private lastError: string = '';
+  private lastDiagNote: string = '';
   private currentState: number = TunnelState.DISCONNECTED;
   private recovering: boolean = false;
   private dynamicTunLock: AsyncLock = new AsyncLock();
@@ -223,6 +224,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const empty = createEmptyStats(this.activeTunnelId);
       empty.state = this.currentState;
       empty.errorMessage = this.lastError;
+      if (this.lastDiagNote) {
+        empty.diagNote = this.lastDiagNote;
+      }
       return empty;
     }
     try {
@@ -232,10 +236,16 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const snap = JSON.parse(raw) as TunnelStatsPayload;
       snap.activeTunnelId = this.activeTunnelId;
       this.currentState = snap.state;
+      if (snap.diagNote) {
+        this.lastDiagNote = this.sanitizeErrorForLog(snap.diagNote);
+        snap.diagNote = this.lastDiagNote;
+      } else if (this.lastDiagNote) {
+        snap.diagNote = this.lastDiagNote;
+      }
       if (snap.errorMessage) {
         this.lastError = this.sanitizeErrorForLog(snap.errorMessage);
         snap.errorMessage = this.lastError;
-      } else if (this.lastError && (snap.state === TunnelState.FAILED || snap.state === TunnelState.DISCONNECTED)) {
+      } else if (this.lastError && (snap.state === TunnelState.FAILED || snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.STOPPING)) {
         snap.errorMessage = this.lastError;
       }
       return snap;
@@ -385,6 +395,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const expectedGen = this.sessionGen;
     this.currentState = TunnelState.PREPARING;
     this.lastError = '';
+    this.lastDiagNote = '';
     this.activeTunnelId = tunnelId;
 
     const appFilesDir = this.context.getApplicationContext().filesDir;
@@ -667,8 +678,17 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       try {
         const parsed = JSON.parse(payloadJson) as Record<string, Object>;
         const st = Number(parsed['state']);
+        const backendState = String(parsed['backendState'] ?? '');
         if (!isNaN(st)) {
           this.currentState = st;
+          if (st === TunnelState.STOPPING || st === TunnelState.FAILED || st === TunnelState.DISCONNECTED) {
+            const note = `${protocol} backendState=${backendState || st}`;
+            hilog.warn(DOMAIN, TAG, 'state_changed to %{public}d: %{public}s', st, note);
+            if (!this.lastError && st === TunnelState.FAILED) {
+              this.lastError = note;
+            }
+            this.lastDiagNote = note;
+          }
         }
       } catch (_) {}
     } else if (eventType === 'state_persist') {
@@ -791,10 +811,37 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         String(vpnConfig.isIPv4Accepted),
         String(vpnConfig.isIPv6Accepted));
       let tunFd: number = -1;
+      let activeConfig: vpnExtension.VpnConfig = vpnConfig;
       try {
         tunFd = await localConn.create(vpnConfig);
       } catch (createErr) {
-        throw new Error(`vpnConnection.create failed (${this.formatErrorMessage(createErr)})`);
+        const firstErr = this.sanitizeErrorForLog(this.formatErrorMessage(createErr));
+        const hasV4Addr = spec.addresses.some((a) => !a.ipv6);
+        if (vpnConfig.isIPv6Accepted && hasV4Addr) {
+          hilog.warn(DOMAIN, TAG, '%{public}s dual-stack vpnConnection.create failed (%{public}s); retrying IPv4-only',
+            protocol, firstErr);
+          const v4Spec: PendingTunSpec = {
+            sessionName: spec.sessionName,
+            addresses: spec.addresses.filter((a) => !a.ipv6),
+            routes: spec.routes.filter((r) => !r.ipv6),
+            dnsAddresses: (spec.dnsAddresses ?? []).filter((d) => !d.includes(':')),
+            searchDomains: spec.searchDomains ?? [],
+            mtu: spec.mtu,
+            allowIpv4: true,
+            allowIpv6: false,
+          };
+          activeConfig = this.buildVpnConfigFromSpec(v4Spec);
+          try {
+            tunFd = await localConn.create(activeConfig);
+            this.lastDiagNote = `${protocol}: dual-stack TUN rejected (${firstErr}); connected with IPv4-only`;
+            hilog.warn(DOMAIN, TAG, '%{public}s IPv4-only TUN fallback succeeded fd=%{public}d', protocol, tunFd);
+          } catch (v4Err) {
+            const secondErr = this.sanitizeErrorForLog(this.formatErrorMessage(v4Err));
+            throw new Error(`vpnConnection.create failed (dual-stack: ${firstErr}; ipv4-only: ${secondErr})`);
+          }
+        } else {
+          throw new Error(`vpnConnection.create failed (${firstErr})`);
+        }
       }
       createdLocal = tunFd >= 0;
 
@@ -816,8 +863,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.tunOwnerGen = expectedGen;
 
       const rc = wg.provideTunFd(sessionHandle, tunFd);
-      hilog.info(DOMAIN, TAG, '%{public}s dynamic TUN created fd=%{public}d mtu=%{public}d routes=%{public}d provideRc=%{public}d gen=%{public}d',
-        protocol, tunFd, vpnConfig.mtu ?? DEFAULT_MTU, vpnConfig.routes?.length ?? 0, rc, expectedGen);
+      hilog.info(DOMAIN, TAG, '%{public}s dynamic TUN created fd=%{public}d mtu=%{public}d routes=%{public}d v6=%{public}s provideRc=%{public}d gen=%{public}d',
+        protocol, tunFd, activeConfig.mtu ?? DEFAULT_MTU, activeConfig.routes?.length ?? 0,
+        String(activeConfig.isIPv6Accepted), rc, expectedGen);
       if (rc !== 0) {
         throw new Error(`交付 TUN 句柄失败（code=${rc}）`);
       }
@@ -848,10 +896,23 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const v4Addr = spec.addresses.find((a) => !a.ipv6);
     const v6Addr = spec.addresses.find((a) => a.ipv6);
 
-    const addresses: vpnExtension.LinkAddress[] = spec.addresses.map((a): vpnExtension.LinkAddress => {
-      const addr: connection.NetAddress = { address: a.address, family: a.ipv6 ? 2 : 1, port: 0 };
-      return { address: addr, prefixLength: a.prefixLength };
-    });
+    const selfHostRoutes = new Set<string>();
+    const addresses: vpnExtension.LinkAddress[] = [];
+    for (const a of spec.addresses) {
+      const ip = (a.address ?? '').trim();
+      if (!ip) {
+        continue;
+      }
+      const maxPrefix = a.ipv6 ? 128 : 32;
+      const prefix = typeof a.prefixLength === 'number' && a.prefixLength >= 0 && a.prefixLength <= maxPrefix
+        ? a.prefixLength
+        : maxPrefix;
+      const addr: connection.NetAddress = { address: ip, family: a.ipv6 ? 2 : 1, port: 0 };
+      addresses.push({ address: addr, prefixLength: prefix });
+      if (prefix === maxPrefix) {
+        selfHostRoutes.add(`${ip}/${prefix}`);
+      }
+    }
 
     if (addresses.length === 0) {
       throw new Error('服务端未下发有效的虚拟网卡地址');
@@ -859,8 +920,20 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
     const routes: vpnExtension.RouteInfo[] = [];
     const seen = new Set<string>();
-    for (const r of spec.routes) {
-      const key = `${r.address}/${r.prefixLength}/${r.excluded ? 'x' : 'i'}`;
+    for (const r of spec.routes ?? []) {
+      const rip = (r.address ?? '').trim();
+      if (!rip) {
+        continue;
+      }
+      const maxPrefix = r.ipv6 ? 128 : 32;
+      if (typeof r.prefixLength !== 'number' || r.prefixLength < 0 || r.prefixLength > maxPrefix) {
+        continue;
+      }
+      // Skip redundant exact self-address /32 or /128 route so HarmonyOS never rejects duplicate routes.
+      if (!r.excluded && selfHostRoutes.has(`${rip}/${r.prefixLength}`)) {
+        continue;
+      }
+      const key = `${rip}/${r.prefixLength}/${r.excluded ? 'x' : 'i'}`;
       if (seen.has(key)) {
         continue;
       }
@@ -869,7 +942,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         const route: vpnExtension.RouteInfo = {
           interface: 'vpn-tun',
           destination: {
-            address: { address: r.address, family: 1, port: 0 },
+            address: { address: rip, family: 1, port: 0 },
             prefixLength: r.prefixLength,
           },
           gateway: { address: r.excluded ? '0.0.0.0' : v4Addr.address, family: 1, port: 0 },
@@ -884,7 +957,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         const route: vpnExtension.RouteInfo = {
           interface: 'vpn-tun',
           destination: {
-            address: { address: r.address, family: 2, port: 0 },
+            address: { address: rip, family: 2, port: 0 },
             prefixLength: r.prefixLength,
           },
           gateway: { address: r.excluded ? '::' : v6Addr.address, family: 2, port: 0 },
@@ -898,18 +971,20 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
     }
 
+    const cleanDns = (spec.dnsAddresses ?? []).map((d) => d.trim()).filter((d) => d.length > 0);
+    const cleanDomains = (spec.searchDomains ?? []).map((d) => d.trim()).filter((d) => d.length > 0);
     const effectiveMtu = spec.mtu && spec.mtu >= 576 && spec.mtu <= 1500 ? spec.mtu : DEFAULT_MTU;
     const cfg: vpnExtension.VpnConfig = {
       addresses: addresses,
       routes: routes,
-      dnsAddresses: spec.dnsAddresses ?? [],
+      dnsAddresses: cleanDns,
       mtu: effectiveMtu,
       isIPv4Accepted: v4Addr !== undefined,
       isIPv6Accepted: v6Addr !== undefined,
       isBlocking: false,
     };
-    if (spec.searchDomains && spec.searchDomains.length > 0) {
-      cfg.searchDomains = spec.searchDomains;
+    if (cleanDomains.length > 0) {
+      cfg.searchDomains = cleanDomains;
     }
     return cfg;
   }
@@ -922,9 +997,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const protocol = this.activeProtocol;
     this.nativeHandle = 0;
 
-    // 1. Stop Rust thread FIRST (eventfd / condvar wakeup + join) before waiting/destroying TUN
+    // 1. Stop native thread FIRST (eventfd / condvar wakeup + join) before waiting/destroying TUN
     if (handle > 0) {
-      this.currentState = TunnelState.STOPPING;
+      // Preserve FAILED (6) during failure teardown so AppController never sees a stuck STOPPING (5).
+      this.currentState = preserveFailed ? TunnelState.FAILED : TunnelState.STOPPING;
       try {
         if (protocol === 'wireguard') {
           await wg.stopTunnel(handle);
@@ -961,9 +1037,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.pendingInteraction = { kind: 'none', tunnelId: '', sessionGen: this.sessionGen, challengeId: 0 };
     await this.drainStatePersistQueues();
     await this.cleanupTempCertFiles();
-    if (!preserveFailed) {
+    if (preserveFailed) {
+      this.currentState = TunnelState.FAILED;
+    } else {
       this.activeTunnelId = '';
       this.lastError = '';
+      this.lastDiagNote = '';
       this.currentState = TunnelState.DISCONNECTED;
     }
   }

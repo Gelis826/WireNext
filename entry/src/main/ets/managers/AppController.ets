@@ -84,6 +84,7 @@ export class AppController {
   private interactionListener: ((item: PendingInteractionPayload) => void) | null = null;
   private lastInteractionKey: string = '';
   private lastLoggedErrorKey: string = '';
+  private lastLoggedDiagKey: string = '';
 
   setExternalActionListener(cb: (() => void) | null): void {
     this.externalActionListener = cb;
@@ -495,9 +496,17 @@ export class AppController {
     }
     if (prevState !== snap.state) {
       if (snap.state === TunnelState.FAILED) {
-        const errText = snap.errorMessage || '未知错误';
+        const errText = snap.errorMessage || snap.diagNote || '未知错误';
         diagLogs.add('E', TAG, `Tunnel failed (state ${prevState} -> 6): ${errText}`);
         this.lastLoggedErrorKey = `${snap.activeTunnelId}:${snap.state}:${errText}`;
+      } else if (snap.state === TunnelState.STOPPING) {
+        const detail = snap.errorMessage || snap.diagNote;
+        if (detail) {
+          diagLogs.add('W', TAG, `Tunnel stopping (state ${prevState} -> 5): ${detail}`);
+          this.lastLoggedErrorKey = `${snap.activeTunnelId}:${snap.state}:${detail}`;
+        } else {
+          diagLogs.add('I', TAG, `Tunnel state ${prevState} -> ${snap.state}`);
+        }
       } else if (snap.state === TunnelState.DISCONNECTED && this.isLiveState(prevState) && snap.errorMessage) {
         diagLogs.add('E', TAG, `Tunnel dropped (state ${prevState} -> 0): ${snap.errorMessage}`);
         this.lastLoggedErrorKey = `${snap.activeTunnelId}:${snap.state}:${snap.errorMessage}`;
@@ -508,7 +517,7 @@ export class AppController {
         }
       }
       this.pushFormSnapshot(true);
-    } else if (snap.state === TunnelState.FAILED && snap.errorMessage) {
+    } else if (snap.state !== TunnelState.CONNECTED && snap.errorMessage) {
       const errKey = `${snap.activeTunnelId}:${snap.state}:${snap.errorMessage}`;
       if (errKey !== this.lastLoggedErrorKey) {
         this.lastLoggedErrorKey = errKey;
@@ -516,6 +525,15 @@ export class AppController {
       }
     } else if (snap.state === TunnelState.CONNECTED) {
       this.pushFormSnapshot(false);
+    }
+    if (snap.diagNote) {
+      const diagKey = `${snap.activeTunnelId}:${snap.diagNote}`;
+      if (diagKey !== this.lastLoggedDiagKey) {
+        this.lastLoggedDiagKey = diagKey;
+        diagLogs.add('W', TAG, snap.diagNote);
+      }
+    } else if (snap.state === TunnelState.PREPARING || snap.state === TunnelState.DISCONNECTED) {
+      this.lastLoggedDiagKey = '';
     }
 
     // Update single silent notification strictly on semantic state change (zero periodic vibration!)
