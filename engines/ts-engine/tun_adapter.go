@@ -100,6 +100,19 @@ func (d *dynamicTUN) IsAttached() bool {
 	return d.attached.Load()
 }
 
+func (d *dynamicTUN) innerStats() (bool, uint64, uint64, uint64, uint64, uint64, uint64, string) {
+	d.mu.RLock()
+	inner := d.inner
+	d.mu.RUnlock()
+	if s, ok := inner.(interface {
+		statsSnapshot() (uint64, uint64, uint64, uint64, uint64, uint64, string)
+	}); ok {
+		rp, rb, re, wp, wb, we, le := s.statsSnapshot()
+		return true, rp, rb, re, wp, wb, we, le
+	}
+	return false, 0, 0, 0, 0, 0, 0, ""
+}
+
 func (d *dynamicTUN) File() *os.File {
 	d.mu.RLock()
 	inner := d.inner

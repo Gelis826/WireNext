@@ -57,6 +57,7 @@ interface PhysicalNetHint {
 
 interface TailscaleSessionOptions {
   physicalNetId: number;
+  processProtected: boolean;
   stateJson: string;
   physicalIface?: PhysicalIfaceHint;
 }
@@ -165,6 +166,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private lastError: string = '';
   private lastDiagNote: string = '';
   private lastTunSummary: string = '';
+  private processProtected: boolean = false;
   private currentState: number = TunnelState.DISCONNECTED;
   private recovering: boolean = false;
   private dynamicTunLock: AsyncLock = new AsyncLock();
@@ -419,6 +421,26 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     await this.bringUpWireGuardLocked(tunnelId, appFilesDir);
   }
 
+  private async tryProtectProcessNet(protocol: TunnelProtocol): Promise<boolean> {
+    if (!this.vpnConnection) {
+      return false;
+    }
+    try {
+      await this.vpnConnection.protectProcessNet();
+      hilog.info(DOMAIN, TAG, '%{public}s protectProcessNet succeeded', protocol);
+      return true;
+    } catch (err) {
+      const msg = this.sanitizeErrorForLog(this.formatErrorMessage(err));
+      hilog.warn(DOMAIN, TAG, '%{public}s protectProcessNet unavailable/failed: %{public}s', protocol, msg);
+      return false;
+    }
+  }
+
+  private getSelfBundleList(): string[] {
+    const bundle = (this.context?.applicationInfo?.name ?? '').trim();
+    return bundle ? [bundle] : [];
+  }
+
   private async bringUpWireGuardLocked(tunnelId: string, appFilesDir: string): Promise<void> {
     // 1. Decrypt WireGuard .conf locally inside the same UID via HUKS
     const vault = new SecretVault(appFilesDir);
@@ -440,6 +462,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (!this.vpnConnection) {
       this.vpnConnection = vpnExtension.createVpnConnection(this.context);
     }
+    this.processProtected = await this.tryProtectProcessNet('wireguard');
 
     // 4. Phase 1 start: prepare Rust engine + open UDP sockets (returns fds)
     const prepRaw = await wg.prepareTunnel(confText, JSON.stringify(resolved));
@@ -565,6 +588,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
 
+    if (!this.vpnConnection) {
+      this.vpnConnection = vpnExtension.createVpnConnection(this.context);
+    }
+    this.processProtected = await this.tryProtectProcessNet(protocol);
+
     let optionsJson: string = JSON.stringify({ physicalNetId: physicalNetId });
     if (protocol === 'openvpn') {
       const credsRaw = await vault.loadDecryptedCredentials(tunnelId);
@@ -589,6 +617,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
       const tsOpts: TailscaleSessionOptions = {
         physicalNetId: physicalNetId,
+        processProtected: this.processProtected,
         stateJson: stateJson ?? '',
       };
       if (netHint.iface) {
@@ -624,9 +653,6 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
     }
 
-    if (!this.vpnConnection) {
-      this.vpnConnection = vpnExtension.createVpnConnection(this.context);
-    }
     this.hasCreatedDynamicTun = false;
 
     const prepRaw = await wg.prepareSession(protocol, secretText, optionsJson);
@@ -987,6 +1013,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     const maxMtu = protocol === 'tailscale' ? 1280 : 1500;
     const defaultMtu = protocol === 'tailscale' ? 1280 : DEFAULT_MTU;
     const effectiveMtu = spec.mtu && spec.mtu >= 576 && spec.mtu <= maxMtu ? spec.mtu : defaultMtu;
+    const blockedApps = this.getSelfBundleList();
     const cfg: vpnExtension.VpnConfig = {
       addresses: addresses,
       routes: routes,
@@ -996,6 +1023,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       isIPv6Accepted: v6Addr !== undefined,
       isBlocking: false,
     };
+    if (blockedApps.length > 0) {
+      cfg.blockedApplications = blockedApps;
+    }
     if (cleanDomains.length > 0) {
       cfg.searchDomains = cleanDomains;
     }
@@ -1426,7 +1456,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       ? summary.mtu
       : DEFAULT_MTU;
 
-    return {
+    const blockedApps = this.getSelfBundleList();
+    const cfg: vpnExtension.VpnConfig = {
       addresses: addresses,
       routes: routes,
       dnsAddresses: summary.dns.length > 0 ? summary.dns : [],
@@ -1435,6 +1466,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       isIPv6Accepted: v6Addr !== undefined,
       isBlocking: false,
     };
+    if (blockedApps.length > 0) {
+      cfg.blockedApplications = blockedApps;
+    }
+    return cfg;
   }
 
   private parseCidr(raw: string): ParsedNetAddr | null {

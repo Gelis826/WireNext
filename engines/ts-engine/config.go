@@ -69,10 +69,11 @@ type PhysicalIfaceOption struct {
 
 // SessionOptions carries runtime hints and decrypted SecretVault state JSON.
 type SessionOptions struct {
-	PhysicalNetID int32                `json:"physicalNetId"`
-	PhysicalIface *PhysicalIfaceOption `json:"physicalIface,omitempty"`
-	StateJSON     string               `json:"stateJson,omitempty"`
-	AuthKey       string               `json:"authKey,omitempty"`
+	PhysicalNetID    int32                `json:"physicalNetId"`
+	ProcessProtected bool                 `json:"processProtected,omitempty"`
+	PhysicalIface    *PhysicalIfaceOption `json:"physicalIface,omitempty"`
+	StateJSON        string               `json:"stateJson,omitempty"`
+	AuthKey          string               `json:"authKey,omitempty"`
 }
 
 // SanitizeControlURL strips userinfo, path, query, and fragment so only

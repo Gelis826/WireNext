@@ -14,6 +14,19 @@ var (
 	protectZeroNetWarn  atomic.Bool
 )
 
+func configurePlatformNetProtection(processProtected bool) {
+	if processProtected {
+		// HarmonyOS protectProcessNet() + blockedApplications already exclude
+		// this process from VPN routing; disabling netns avoids stale netId
+		// pins or OH_NetConn_BindSocket errors breaking DERP/STUN/UDP.
+		netns.SetEnabled(false)
+		netns.SetAndroidProtectFunc(nil)
+		return
+	}
+	netns.SetEnabled(true)
+	registerPlatformProtectFunc()
+}
+
 func registerPlatformProtectFunc() {
 	netns.SetAndroidProtectFunc(func(fd int) error {
 		nid := physicalNetID.Load()

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/tailscale/wireguard-go/tun"
@@ -178,5 +179,42 @@ func TestRawFdTUNLargePacket1280AndBurst(t *testing.T) {
 			t.Fatalf("burst payload corrupted at offset %d", sent)
 		}
 		sent += sz
+	}
+
+	raw := dev.(*rawFdTUN)
+	rp, rb, re, wp, wb, we, le := raw.statsSnapshot()
+	if wp != 1 || wb != tailscaleDefaultMTU || we != 0 {
+		t.Fatalf("unexpected write counters: wp=%d wb=%d we=%d le=%q", wp, wb, we, le)
+	}
+	if rp == 0 || rb != total || re != 0 {
+		t.Fatalf("unexpected read counters: rp=%d rb=%d re=%d le=%q", rp, rb, re, le)
+	}
+}
+
+func TestNoteEngineLogAndBuildDiagNote(t *testing.T) {
+	s := &tsSession{
+		dynTun:      newDynamicTUN(func(string, ...any) {}, 1280),
+		tunMode:     "raw_fd",
+		protectMode: "processNet",
+	}
+	s.noteEngineLog("magicsock: derp-17 connected; connGen=1")
+	s.noteEngineLog("magicsock: derp-17 does not know about peer [rcRA4], removing route")
+	s.mu.Lock()
+	derp := s.lastDerp
+	warn := s.lastWarn
+	s.mu.Unlock()
+	if derp != "derp-17" {
+		t.Fatalf("expected lastDerp=derp-17, got %q", derp)
+	}
+	if !strings.Contains(warn, "does not know about peer") {
+		t.Fatalf("expected warn captured, got %q", warn)
+	}
+	note := s.buildDiagNote(StateConnected, "", warn, derp, s.tunMode, s.protectMode, []meshPeerJSON{
+		{ConnType: "relay", TunnelProto: "derp:lax"},
+	})
+	for _, want := range []string{"tun=raw_fd", "protect=processNet", "homeDERP=derp-17", "conn=relay(derp:lax)", "warn="} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("diagNote %q missing %q", note, want)
+		}
 	}
 }

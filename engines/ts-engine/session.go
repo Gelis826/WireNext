@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"os"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -215,10 +217,65 @@ type tsSession struct {
 	lastAuthURL   string
 	lastError     string
 	lastDiagNote  string
+	lastWarn      string
+	lastDerp      string
+	tunMode       string
+	protectMode   string
 	connectedAt   int64
 	stopping      atomic.Bool
 	failed        atomic.Bool
 	started       atomic.Bool
+}
+
+func truncateDiag(s string, maxLen int) string {
+	s = strings.TrimSpace(SanitizeError(s))
+	if len(s) > maxLen {
+		return s[:maxLen]
+	}
+	return s
+}
+
+func (s *tsSession) noteEngineLog(msg string) {
+	if msg == "" {
+		return
+	}
+	if strings.Contains(msg, "derp-") && strings.Contains(msg, "connected") {
+		if idx := strings.Index(msg, "derp-"); idx >= 0 {
+			end := idx + 5
+			for end < len(msg) && msg[end] >= '0' && msg[end] <= '9' {
+				end++
+			}
+			if end > idx+5 {
+				s.mu.Lock()
+				s.lastDerp = msg[idx:end]
+				s.mu.Unlock()
+			}
+		}
+		emitLog(4, msg)
+		return
+	}
+	if strings.Contains(msg, "derp.Recv(") ||
+		strings.Contains(msg, "does not know about peer") ||
+		strings.Contains(msg, "health(warnable=") ||
+		strings.Contains(msg, "OH_NetConn_BindSocket") ||
+		strings.Contains(msg, "rawFdTUN") ||
+		strings.Contains(msg, "endpoints changed:") ||
+		strings.Contains(msg, "ReSTUN(") {
+		isHealthOk := strings.Contains(msg, "health(") && strings.HasSuffix(strings.TrimSpace(msg), ": ok")
+		isWarn := !isHealthOk && (strings.Contains(msg, "derp.Recv(") ||
+			strings.Contains(msg, "does not know about peer") ||
+			strings.Contains(msg, "err") ||
+			strings.Contains(msg, "fail") ||
+			strings.Contains(msg, "warnable="))
+		if isWarn {
+			s.mu.Lock()
+			s.lastWarn = truncateDiag(msg, 140)
+			s.mu.Unlock()
+			emitLog(5, msg)
+		} else {
+			emitLog(4, msg)
+		}
+	}
 }
 
 func initMemoryLimits() {
@@ -233,26 +290,34 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	}
 	setPhysicalIfaceHint(opts.PhysicalIface)
 	registerSafeInterfaceGetter()
-	registerPlatformProtectFunc()
+	configurePlatformNetProtection(opts.ProcessProtected)
+	protectMode := "bindSocket"
+	if opts.ProcessProtected {
+		protectMode = "processNet"
+	} else if opts.PhysicalNetID > 0 {
+		protectMode = fmt.Sprintf("bindSocket(netId=%d)", opts.PhysicalNetID)
+	}
 	// Pass non-zero ifIndex so SetTailscaleInterfaceProps never calls net.Interfaces().
 	netmon.SetTailscaleInterfaceProps("vpn-tun", 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &tsSession{
-		handle:    handle,
-		cfg:       cfg,
-		opts:      opts,
-		ctx:       ctx,
-		cancel:    cancel,
-		lastState: StatePreparing,
+		handle:      handle,
+		cfg:         cfg,
+		opts:        opts,
+		ctx:         ctx,
+		cancel:      cancel,
+		lastState:   StatePreparing,
+		protectMode: protectMode,
 	}
 
 	logf := func(format string, args ...any) {
 		msg := SanitizeError(fmt.Sprintf(format, args...))
+		s.noteEngineLog(msg)
 		emitLog(3, msg)
 	}
 
-	emitLog(4, "[ts] step: netmon.NewStatic")
+	emitLog(4, fmt.Sprintf("[ts] step: netmon.NewStatic protect=%s", protectMode))
 	sys := tsd.NewSystem()
 	metrics := sys.UserMetricsRegistry()
 	ht := sys.HealthTracker.Get()
@@ -487,32 +552,50 @@ func (s *tsSession) provideTunFd(tunFd int) int32 {
 		emitLog(6, SanitizeError("F_DUPFD_CLOEXEC failed: "+err.Error()))
 		return -2
 	}
-	dev, _, err := tun.CreateUnmonitoredTUNFromFD(dupFd)
+	var dev tun.Device
 	tunMode := "native"
-	if err != nil {
-		// Note: CreateUnmonitoredTUNFromFD takes ownership of dupFd and closes it
-		// on error, so dup a fresh descriptor from tunFd before building rawFdTUN.
-		fallbackErr := SanitizeError(err.Error())
-		emitLog(5, "[ts] CreateUnmonitoredTUNFromFD failed ("+fallbackErr+"), falling back to rawFdTUN")
-		fallbackFd, fdupErr := unix.FcntlInt(uintptr(tunFd), unix.F_DUPFD_CLOEXEC, 0)
-		if fdupErr != nil {
-			emitLog(6, SanitizeError("rawFdTUN F_DUPFD_CLOEXEC failed: "+fdupErr.Error()))
-			return -2
-		}
-		rawDev, rawErr := newRawFdTUN(fallbackFd, "vpn-tun", 1280)
+	// On HarmonyOS (GOOS=android) or when explicitly forced, skip TUNGETIFF ioctl
+	// (always denied by SELinux) and go straight to non-blocking rawFdTUN.
+	if runtime.GOOS == "android" || os.Getenv("TS_FORCE_RAW_FD") == "1" {
+		rawDev, rawErr := newRawFdTUN(dupFd, "harmony-vpn-tun", tailscaleDefaultMTU)
 		if rawErr != nil {
-			_ = unix.Close(fallbackFd)
-			emitLog(6, SanitizeError("rawFdTUN fallback failed: "+rawErr.Error()))
+			_ = unix.Close(dupFd)
+			emitLog(6, SanitizeError("rawFdTUN init failed: "+rawErr.Error()))
 			return -3
 		}
 		dev = rawDev
 		tunMode = "raw_fd"
-		s.mu.Lock()
-		s.lastDiagNote = "ts-engine TUN raw_fd fallback (" + fallbackErr + ")"
-		s.mu.Unlock()
+	} else {
+		var createErr error
+		dev, _, createErr = tun.CreateUnmonitoredTUNFromFD(dupFd)
+		if createErr != nil {
+			// Note: CreateUnmonitoredTUNFromFD takes ownership of dupFd and closes it
+			// on error, so dup a fresh descriptor from tunFd before building rawFdTUN.
+			fallbackErr := SanitizeError(createErr.Error())
+			emitLog(5, "[ts] CreateUnmonitoredTUNFromFD failed ("+fallbackErr+"), falling back to rawFdTUN")
+			fallbackFd, fdupErr := unix.FcntlInt(uintptr(tunFd), unix.F_DUPFD_CLOEXEC, 0)
+			if fdupErr != nil {
+				emitLog(6, SanitizeError("rawFdTUN F_DUPFD_CLOEXEC failed: "+fdupErr.Error()))
+				return -2
+			}
+			rawDev, rawErr := newRawFdTUN(fallbackFd, "harmony-vpn-tun", tailscaleDefaultMTU)
+			if rawErr != nil {
+				_ = unix.Close(fallbackFd)
+				emitLog(6, SanitizeError("rawFdTUN fallback failed: "+rawErr.Error()))
+				return -3
+			}
+			dev = rawDev
+			tunMode = "raw_fd"
+			s.mu.Lock()
+			s.lastWarn = truncateDiag("TUN raw_fd fallback ("+fallbackErr+")", 140)
+			s.mu.Unlock()
+		}
 	}
-	emitLog(4, "[ts] provideTunFd ok mode="+tunMode)
-	s.dynTun.Attach(dev, 1280)
+	s.mu.Lock()
+	s.tunMode = tunMode
+	s.mu.Unlock()
+	emitLog(4, "[ts] provideTunFd ok mode="+tunMode+" protect="+s.protectMode)
+	s.dynTun.Attach(dev, tailscaleDefaultMTU)
 	s.runSafe("provideTunFd.syncState", func() {
 		if s.stopping.Load() || s.lb == nil {
 			return
@@ -601,9 +684,14 @@ func (s *tsSession) getStats() statsJSON {
 
 	s.mu.Lock()
 	errMsg := s.lastError
-	diagNote := s.lastDiagNote
+	lastDiag := s.lastDiagNote
+	lastWarn := s.lastWarn
+	lastDerp := s.lastDerp
+	tunMode := s.tunMode
+	protectMode := s.protectMode
 	connAt := s.connectedAt
 	s.mu.Unlock()
+	diagNote := s.buildDiagNote(mapped, lastDiag, lastWarn, lastDerp, tunMode, protectMode, peers)
 	var uptime int64
 	if mapped == StateConnected && connAt > 0 {
 		uptime = time.Now().Unix() - connAt
@@ -632,9 +720,55 @@ func (s *tsSession) getStats() statsJSON {
 	}
 }
 
+func (s *tsSession) buildDiagNote(
+	mapped int,
+	baseDiag, lastWarn, lastDerp, tunMode, protectMode string,
+	peers []meshPeerJSON,
+) string {
+	parts := make([]string, 0, 6)
+	if baseDiag != "" {
+		parts = append(parts, baseDiag)
+	}
+	if tunMode != "" {
+		hasCounters, rp, rb, re, wp, wb, we, le := s.dynTun.innerStats()
+		if hasCounters && (mapped != StateConnected || re > 0 || we > 0) {
+			parts = append(parts, fmt.Sprintf("tun=%s(rx=%d/%dB tx=%d/%dB re=%d we=%d)",
+				tunMode, wp, wb, rp, rb, re, we))
+			if le != "" {
+				parts = append(parts, "tunErr="+le)
+			}
+		} else {
+			parts = append(parts, "tun="+tunMode)
+		}
+	}
+	if protectMode != "" {
+		parts = append(parts, "protect="+protectMode)
+	}
+	if lastDerp != "" {
+		parts = append(parts, "homeDERP="+lastDerp)
+	}
+	if len(peers) > 0 {
+		parts = append(parts, fmt.Sprintf("conn=%s(%s)", peers[0].ConnType, peers[0].TunnelProto))
+	}
+	if lastWarn != "" {
+		parts = append(parts, "warn="+lastWarn)
+	}
+	return strings.Join(parts, " ")
+}
+
 func (s *tsSession) stop() {
 	if s.stopping.Swap(true) {
 		return
+	}
+	if s.dynTun != nil {
+		if hasCounters, rp, rb, re, wp, wb, we, le := s.dynTun.innerStats(); hasCounters {
+			s.mu.Lock()
+			derp := s.lastDerp
+			warn := s.lastWarn
+			s.mu.Unlock()
+			emitLog(4, fmt.Sprintf("[ts] stopping tun(rx=%d/%dB tx=%d/%dB re=%d we=%d lastErr=%q) derp=%s warn=%q",
+				wp, wb, rp, rb, re, we, le, derp, warn))
+		}
 	}
 	s.cancel()
 	s.wg.Wait()

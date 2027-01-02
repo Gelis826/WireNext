@@ -530,7 +530,11 @@ export class AppController {
       const diagKey = `${snap.activeTunnelId}:${snap.diagNote}`;
       if (diagKey !== this.lastLoggedDiagKey) {
         this.lastLoggedDiagKey = diagKey;
-        diagLogs.add('W', TAG, snap.diagNote);
+        const isWarn = snap.diagNote.includes('warn=') ||
+          snap.diagNote.includes('tunErr=') ||
+          snap.diagNote.includes('fallback') ||
+          snap.diagNote.includes('rejected');
+        diagLogs.add(isWarn ? 'W' : 'I', TAG, snap.diagNote);
       }
     } else if (snap.state === TunnelState.PREPARING || snap.state === TunnelState.DISCONNECTED) {
       this.lastLoggedDiagKey = '';

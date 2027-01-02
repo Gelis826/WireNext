@@ -2,4 +2,6 @@
 
 package main
 
+func configurePlatformNetProtection(bool) {}
+
 func registerPlatformProtectFunc() {}
