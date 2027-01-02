@@ -115,7 +115,7 @@ struct MeshPeerRow {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
-            Text(this.isP2p ? 'P2P' : '中继')
+            Text(this.isP2p ? '直连' : 'DERP/中继')
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.isP2p ? $r('app.color.status_connected') : $r('app.color.status_pending'))
@@ -172,6 +172,8 @@ export struct TunnelDetailSheet {
   @Event onShare: (id: string) => void = () => {};
   @Event onEdit: (id: string) => void = () => {};
   @Event onEditOvpnCreds: (id: string) => void = () => {};
+  @Event onEditOcCreds: (id: string) => void = () => {};
+  @Event onClearOcTrust: (id: string) => void = () => {};
   @Event onExport: (id: string) => void = () => {};
   @Event onDelete: (id: string) => void = () => {};
 
@@ -529,6 +531,133 @@ export struct TunnelDetailSheet {
           .borderRadius(20)
           .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
           .clip(true)
+        } else if (this.profile.protocol === 'tailscale') {
+          Column() {
+            DetailInfoRow({
+              label: '控制平面',
+              value: this.profile.tailscaleSummary?.isHeadscale
+                ? (this.profile.tailscaleSummary?.controlUrl || '自建 Headscale')
+                : '官方 Tailscale',
+            })
+            DetailInfoRow({
+              label: '本机虚拟 IP',
+              value: (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.virtualIp)
+                ? this.telemetry.virtualIp
+                : '连接后分配',
+            })
+            DetailInfoRow({
+              label: '认证方式',
+              value: this.profile.tailscaleSummary?.hasAuthKey ? 'AuthKey（HUKS 加密）' : '浏览器 OAuth 授权',
+            })
+            DetailInfoRow({
+              label: 'MagicDNS',
+              value: this.profile.tailscaleSummary?.acceptDns !== false ? '已启用' : '已关闭',
+            })
+            DetailInfoRow({
+              label: '子网路由',
+              value: this.profile.tailscaleSummary?.acceptRoutes !== false ? '接收其他节点通告' : '未启用',
+            })
+            DetailInfoRow({
+              label: 'Exit Node',
+              value: this.profile.tailscaleSummary?.exitNodeIp || this.profile.tailscaleSummary?.exitNodeId || '未使用',
+              isLast: true,
+            })
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+
+          // Tailscale Peer list section (immutable peerId key)
+          Column({ space: 0 }) {
+            Row() {
+              Text('Peer 节点')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+              Text(`${this.telemetry.activeTunnelId === this.profile.id ? this.telemetry.meshPeers.length : 0}`)
+                .fontSize(12.5)
+                .fontColor($r('app.color.text_secondary'))
+                .fontFeature("'tnum' 1")
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 12, bottom: 8 })
+
+            if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.meshPeers.length > 0) {
+              Repeat<MeshPeerInfo>(this.telemetry.meshPeers)
+                .each((ri: RepeatItem<MeshPeerInfo>) => {
+                  MeshPeerRow({
+                    peer: ri.item,
+                    isLast: ri.index === this.telemetry.meshPeers.length - 1,
+                  })
+                })
+                .key((p: MeshPeerInfo) => `${p.peerId}`)
+            } else {
+              Text(this.isLive ? '暂未发现其他在线节点' : '连接后显示 Peer 主机名、虚拟 IP、直连/DERP 状态与延迟')
+                .fontSize(13)
+                .fontColor($r('app.color.text_tertiary'))
+                .width('100%')
+                .padding({ left: 16, right: 16, top: 8, bottom: 16 })
+            }
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+          .clip(true)
+        } else if (this.profile.protocol === 'openconnect') {
+          Column() {
+            DetailInfoRow({ label: '网关地址', value: this.profile.openconnectSummary?.serverUrl || this.profile.endpoint || '—' })
+            DetailInfoRow({
+              label: '传输协议',
+              value: this.profile.openconnectSummary?.allowDtls !== false ? 'DTLS 1.2（自动回退 TCP）' : 'HTTPS CSTP (TCP)',
+            })
+            if (this.telemetry.activeTunnelId === this.profile.id && this.telemetry.virtualIp) {
+              DetailInfoRow({ label: '虚拟 IP', value: this.telemetry.virtualIp })
+            }
+            DetailInfoRow({
+              label: '认证分组',
+              value: this.profile.openconnectSummary?.authGroup || '连接时选择',
+            })
+            DetailInfoRow({
+              label: '用户名',
+              value: this.profile.openconnectSummary?.username || '连接时输入',
+            })
+            DetailInfoRow({
+              label: '客户端证书',
+              value: this.profile.hasPresharedKey ? '已导入（HUKS 加密）' : '未配置',
+            })
+            DetailInfoRow({
+              label: '已信任证书',
+              value: this.profile.openconnectSummary?.trustedSha256
+                ? shortKey(this.profile.openconnectSummary.trustedSha256)
+                : '仅信任系统 CA',
+              isLast: true,
+            })
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+
+          if (this.profile.openconnectSummary?.trustedSha256) {
+            Row() {
+              Text('已固定自签证书 SHA-256 指纹，下次连接将自动校验')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+              Button('清除信任')
+                .height(30)
+                .padding({ left: 12, right: 12 })
+                .fontSize(12)
+                .fontColor($r('app.color.status_failed'))
+                .backgroundColor($r('app.color.status_failed_soft'))
+                .borderRadius(15)
+                .onClick(() => this.onClearOcTrust(this.profile.id))
+            }
+            .width('100%')
+            .padding({ left: 16, right: 14, top: 10, bottom: 10 })
+            .borderRadius(16)
+            .backgroundColor(this.isInlinePanel ? $r('app.color.surface_card') : $r('app.color.surface_sheet_card'))
+          }
         } else {
           // Safe WireGuard config summary card (no secrets)
           Column() {
@@ -607,6 +736,17 @@ export struct TunnelDetailSheet {
                 .borderRadius(21)
                 .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => this.onEditOvpnCreds(this.profile.id))
+            } else if (this.profile.protocol === 'openconnect') {
+              Button('修改凭据')
+                .height(42)
+                .padding({ left: 18, right: 18 })
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.brand'))
+                .backgroundColor($r('app.color.brand_soft'))
+                .borderRadius(21)
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => this.onEditOcCreds(this.profile.id))
             } else if (this.profile.protocol === 'wireguard') {
               Button('编辑')
                 .height(42)
@@ -700,6 +840,17 @@ export struct TunnelDetailSheet {
                 .borderRadius(22)
                 .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => this.onEditOvpnCreds(this.profile.id))
+            } else if (this.profile.protocol === 'openconnect') {
+              Button('修改凭据')
+                .layoutWeight(1)
+                .height(44)
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.brand'))
+                .backgroundColor($r('app.color.brand_soft'))
+                .borderRadius(22)
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => this.onEditOcCreds(this.profile.id))
             } else if (this.profile.protocol === 'wireguard') {
               Button('编辑')
                 .layoutWeight(1)

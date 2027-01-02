@@ -15,7 +15,6 @@ import (
 
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/sys/unix"
-	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/net/dns"
@@ -250,7 +249,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 
 	sys := tsd.NewSystem()
 	metrics := sys.UserMetricsRegistry()
-	ht := health.NewTracker(sys.Bus.Get())
+	ht := sys.HealthTracker.Get()
 	nm, err := netmon.New(sys.Bus.Get(), logf)
 	if err != nil {
 		cancel()
@@ -272,7 +271,9 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 		lastMTU: 1280,
 		onTunSpec: func(spec tunSpecJSON) {
 			if raw, err := json.Marshal(spec); err == nil {
-				s.emitEvent("tun_spec_ready", string(raw))
+				payload := string(raw)
+				// Dispatch asynchronously to avoid lock inversion with wgengine/LocalBackend.
+				go s.emitEvent("tun_spec_ready", payload)
 			}
 		},
 	}
@@ -288,6 +289,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 		HealthTracker: ht,
 		Metrics:       metrics,
 		EventBus:      sys.Bus.Get(),
+		SetSubsystem:  sys.Set,
 	})
 	if err != nil {
 		cancel()
@@ -295,6 +297,10 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	}
 	sys.Engine.Set(eng)
 	sys.Set(ohRouter)
+	// Mandatory: without Wrapper.Start(), tstun never reads/writes packets.
+	if w, ok := sys.Tun.GetOK(); ok {
+		w.Start()
+	}
 
 	lb, err := ipnlocal.NewLocalBackend(logf, logid.PublicID{}, sys, 0)
 	if err != nil {
@@ -374,14 +380,13 @@ func (s *tsSession) start() error {
 		return fmt.Errorf("%s", safeErr)
 	}
 
-	// If no AuthKey and not yet logged in, trigger interactive OAuth URL flow.
-	if authKey == "" {
-		st := s.lb.StatusWithoutPeers()
-		if st.BackendState == "NeedsLogin" {
-			go func() {
-				_ = s.lb.StartLoginInteractive(s.ctx)
-			}()
-		}
+	// Trigger login whenever backend is in NeedsLogin (both AuthKey and interactive OAuth flows).
+	if s.lb.State() == ipn.NeedsLogin {
+		go func() {
+			if loginErr := s.lb.StartLoginInteractive(s.ctx); loginErr != nil {
+				emitLog(5, SanitizeError("StartLoginInteractive failed: "+loginErr.Error()))
+			}
+		}()
 	}
 
 	s.wg.Add(1)
@@ -442,17 +447,23 @@ func (s *tsSession) provideTunFd(tunFd int) int32 {
 		return -3
 	}
 	s.dynTun.Attach(dev, 1280)
-	s.mu.Lock()
-	if s.lb != nil {
+	go func() {
+		if s.stopping.Load() || s.lb == nil {
+			return
+		}
 		st := s.lb.StatusWithoutPeers()
-		s.lastState = MapBackendState(st.BackendState, true)
-		if s.lastState == StateConnected && s.connectedAt == 0 {
+		mapped := MapBackendState(st.BackendState, true)
+		s.mu.Lock()
+		prev := s.lastState
+		s.lastState = mapped
+		if mapped == StateConnected && s.connectedAt == 0 {
 			s.connectedAt = time.Now().Unix()
 		}
-	}
-	newState := s.lastState
-	s.mu.Unlock()
-	s.emitEvent("state_changed", fmt.Sprintf(`{"state":%d}`, newState))
+		s.mu.Unlock()
+		if mapped != prev {
+			s.emitEvent("state_changed", fmt.Sprintf(`{"state":%d,"backendState":%s}`, mapped, quoteJSON(st.BackendState)))
+		}
+	}()
 	return 0
 }
 

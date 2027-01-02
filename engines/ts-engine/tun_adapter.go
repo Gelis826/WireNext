@@ -52,6 +52,8 @@ func (d *dynamicTUN) Attach(dev tun.Device, mtu int) {
 	}
 	if dev != nil {
 		select {
+		case <-d.closed:
+			return
 		case d.events <- tun.EventUp:
 		default:
 		}
@@ -160,7 +162,6 @@ func (d *dynamicTUN) Close() error {
 		if old != nil {
 			err = old.Close()
 		}
-		close(d.events)
 	})
 	return err
 }

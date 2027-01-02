@@ -1,5 +1,19 @@
 import { TunnelProtocol } from '../models/TunnelModels';
 
+interface ProtoSegment {
+  id: TunnelProtocol;
+  shortLabel: string;
+  fullLabel: string;
+}
+
+const PROTO_SEGMENTS: ProtoSegment[] = [
+  { id: 'wireguard', shortLabel: 'WG', fullLabel: 'WireGuard' },
+  { id: 'openvpn', shortLabel: 'OVPN', fullLabel: 'OpenVPN' },
+  { id: 'easytier', shortLabel: 'ET', fullLabel: 'EasyTier' },
+  { id: 'tailscale', shortLabel: 'TS', fullLabel: 'Tailscale' },
+  { id: 'openconnect', shortLabel: 'OC', fullLabel: 'OpenConnect' },
+];
+
 @ComponentV2
 export struct ImportSheetContent {
   @Param is2in1: boolean = false;
@@ -9,6 +23,8 @@ export struct ImportSheetContent {
   @Event onPasteConfig: (protocol: TunnelProtocol) => void = () => {};
   @Event onCreateManual: () => void = () => {};
   @Event onCreateEasyTier: () => void = () => {};
+  @Event onCreateTailscale: () => void = () => {};
+  @Event onCreateOpenConnect: () => void = () => {};
 
   @Local selectedProtocol: TunnelProtocol = 'wireguard';
 
@@ -68,6 +84,16 @@ export struct ImportSheetContent {
   }
 
   @Computed
+  get activeFullLabel(): string {
+    for (const seg of PROTO_SEGMENTS) {
+      if (seg.id === this.selectedProtocol) {
+        return seg.fullLabel;
+      }
+    }
+    return 'WireGuard';
+  }
+
+  @Computed
   get pasteSubtitle(): string {
     if (this.selectedProtocol === 'openvpn') {
       return '一键读取剪贴板 .ovpn 内容';
@@ -75,45 +101,41 @@ export struct ImportSheetContent {
     if (this.selectedProtocol === 'easytier') {
       return '一键读取剪贴板 .toml 内容';
     }
+    if (this.selectedProtocol === 'tailscale') {
+      return '粘贴 Tailscale JSON 配置';
+    }
+    if (this.selectedProtocol === 'openconnect') {
+      return '一键读取剪贴板 OpenConnect URL';
+    }
     return '一键读取剪贴板 .conf 内容';
   }
 
   build() {
     Column({ space: 12 }) {
-      // Compact 3-way protocol selector (zero nested blur)
-      Row({ space: 4 }) {
-        Text('WireGuard')
-          .layoutWeight(1)
-          .height(34)
-          .textAlign(TextAlign.Center)
-          .fontSize(13)
-          .fontWeight(this.selectedProtocol === 'wireguard' ? 600 : FontWeight.Medium)
-          .fontColor(this.selectedProtocol === 'wireguard' ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
-          .borderRadius(9)
-          .backgroundColor(this.selectedProtocol === 'wireguard' ? $r('app.color.surface_sheet_card') : Color.Transparent)
-          .onClick(() => { this.selectedProtocol = 'wireguard'; })
-
-        Text('OpenVPN')
-          .layoutWeight(1)
-          .height(34)
-          .textAlign(TextAlign.Center)
-          .fontSize(13)
-          .fontWeight(this.selectedProtocol === 'openvpn' ? 600 : FontWeight.Medium)
-          .fontColor(this.selectedProtocol === 'openvpn' ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
-          .borderRadius(9)
-          .backgroundColor(this.selectedProtocol === 'openvpn' ? $r('app.color.surface_sheet_card') : Color.Transparent)
-          .onClick(() => { this.selectedProtocol = 'openvpn'; })
-
-        Text('EasyTier')
-          .layoutWeight(1)
-          .height(34)
-          .textAlign(TextAlign.Center)
-          .fontSize(13)
-          .fontWeight(this.selectedProtocol === 'easytier' ? 600 : FontWeight.Medium)
-          .fontColor(this.selectedProtocol === 'easytier' ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
-          .borderRadius(9)
-          .backgroundColor(this.selectedProtocol === 'easytier' ? $r('app.color.surface_sheet_card') : Color.Transparent)
-          .onClick(() => { this.selectedProtocol = 'easytier'; })
+      // Compact single-row 5-protocol segmented switcher (zero wrap, zero truncation, zero nested blur)
+      Row({ space: 2 }) {
+        ForEach(PROTO_SEGMENTS, (seg: ProtoSegment) => {
+          Text(seg.shortLabel)
+            .layoutWeight(1)
+            .height(34)
+            .textAlign(TextAlign.Center)
+            .fontSize(12.5)
+            .maxLines(1)
+            .fontWeight(this.selectedProtocol === seg.id ? 600 : FontWeight.Medium)
+            .fontColor(
+              this.selectedProtocol === seg.id
+                ? $r('app.color.text_primary')
+                : $r('app.color.text_secondary')
+            )
+            .borderRadius(9)
+            .backgroundColor(
+              this.selectedProtocol === seg.id
+                ? $r('app.color.surface_sheet_card')
+                : Color.Transparent
+            )
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => { this.selectedProtocol = seg.id; })
+        }, (seg: ProtoSegment) => seg.id)
       }
       .width('100%')
       .padding(3)
@@ -135,10 +157,12 @@ export struct ImportSheetContent {
         .justifyContent(FlexAlign.Center)
 
         Column({ space: 2 }) {
-          Text('粘贴配置')
+          Text(`粘贴 ${this.activeFullLabel} 配置`)
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.pasteSubtitle)
             .fontSize(13)
             .fontColor($r('app.color.text_secondary'))
@@ -230,7 +254,7 @@ export struct ImportSheetContent {
           .borderRadius(20)
           .backgroundColor($r('app.color.surface_sheet_card'))
           .clip(true)
-        } else {
+        } else if (this.selectedProtocol === 'easytier') {
           Column() {
             this.actionRow(
               $r('sys.symbol.square_and_pencil'),
@@ -248,6 +272,36 @@ export struct ImportSheetContent {
               '导入 .toml 配置',
               '从文件选择器导入 EasyTier 配置',
               () => this.onPickFile('easytier')
+            )
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor($r('app.color.surface_sheet_card'))
+          .clip(true)
+        } else if (this.selectedProtocol === 'tailscale') {
+          Column() {
+            this.actionRow(
+              $r('sys.symbol.square_and_pencil'),
+              $r('app.color.proto_ts_bg'),
+              $r('app.color.proto_ts_fg'),
+              '配置 Tailscale / Headscale',
+              '官方或自建 Headscale · OAuth',
+              () => this.onCreateTailscale()
+            )
+          }
+          .width('100%')
+          .borderRadius(20)
+          .backgroundColor($r('app.color.surface_sheet_card'))
+          .clip(true)
+        } else {
+          Column() {
+            this.actionRow(
+              $r('sys.symbol.square_and_pencil'),
+              $r('app.color.proto_oc_bg'),
+              $r('app.color.proto_oc_fg'),
+              '添加 OpenConnect 网关',
+              'AnyConnect / ocserv · TOTP',
+              () => this.onCreateOpenConnect()
             )
           }
           .width('100%')

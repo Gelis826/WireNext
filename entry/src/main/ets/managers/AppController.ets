@@ -7,9 +7,11 @@ import wg from 'libwg.so';
 import {
   LiveTelemetryVM,
   ManualTunnelDraft,
+  OcCredentialsPayload,
   OvpnCredentialsPayload,
   OvpnSummaryMeta,
   ParseProfileResponse,
+  PendingInteractionPayload,
   StoredProfileMeta,
   TunnelProfileVM,
   TunnelProtocol,
@@ -79,6 +81,8 @@ export class AppController {
   private externalSeqCounter: number = 0;
   private externalActionListener: (() => void) | null = null;
   private privacyAcceptedListener: (() => void) | null = null;
+  private interactionListener: ((item: PendingInteractionPayload) => void) | null = null;
+  private lastInteractionKey: string = '';
 
   setExternalActionListener(cb: (() => void) | null): void {
     this.externalActionListener = cb;
@@ -86,6 +90,10 @@ export class AppController {
 
   setPrivacyAcceptedListener(cb: (() => void) | null): void {
     this.privacyAcceptedListener = cb;
+  }
+
+  setInteractionListener(cb: ((item: PendingInteractionPayload) => void) | null): void {
+    this.interactionListener = cb;
   }
 
   setMainWindow(win: window.Window | null): void {
@@ -503,10 +511,24 @@ export class AppController {
         };
         this.keepAlive.updateState(notifSnap);
       }
+      // Poll pending interactive auth/cert/OAuth events while session is live
+      if (this.interactionListener) {
+        const pending = await this.vpnClient.getPendingInteraction();
+        if (pending && pending.kind !== 'none') {
+          const key = `${pending.kind}:${pending.tunnelId}:${pending.authUrl ?? ''}:${pending.certConfirm?.sha256 ?? ''}:${pending.authChallenge?.banner ?? ''}:${pending.authChallenge?.fields?.length ?? 0}`;
+          if (key !== this.lastInteractionKey) {
+            this.lastInteractionKey = key;
+            this.interactionListener(pending);
+          }
+        } else {
+          this.lastInteractionKey = '';
+        }
+      }
     } else if (
       (snap.state === TunnelState.DISCONNECTED || snap.state === TunnelState.FAILED) &&
       this.keepAlive
     ) {
+      this.lastInteractionKey = '';
       const transitionedFromLive = this.isLiveState(prevState);
       this.repo?.setRunningHint(false);
       this.keepAlive.stop();
@@ -821,6 +843,115 @@ export class AppController {
     diagLogs.add('I', TAG, `Imported EasyTier "${meta.name}" (peers=${meta.peerCount})`);
     this.pushFormSnapshot(true);
     return vm;
+  }
+
+  async importTailscaleProfile(name: string, configJson: string): Promise<TunnelProfileVM> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    const meta = await this.repo.createTailscaleProfile(name, configJson);
+    const vm = TunnelProfileVM.fromMeta(meta);
+    this.store.profiles = [vm, ...this.store.profiles];
+    if (!this.store.selectedId) {
+      this.store.selectedId = vm.id;
+      await this.repo.setActiveTunnelId(vm.id);
+    }
+    diagLogs.add('I', TAG, `Imported Tailscale "${meta.name}" (headscale=${meta.tailscaleSummary?.isHeadscale ?? false})`);
+    this.pushFormSnapshot(true);
+    return vm;
+  }
+
+  async importOpenConnectProfile(
+    name: string,
+    configJson: string,
+    creds?: OcCredentialsPayload
+  ): Promise<TunnelProfileVM> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    const meta = await this.repo.createOpenConnectProfile(name, configJson, creds);
+    const vm = TunnelProfileVM.fromMeta(meta);
+    this.store.profiles = [vm, ...this.store.profiles];
+    if (!this.store.selectedId) {
+      this.store.selectedId = vm.id;
+      await this.repo.setActiveTunnelId(vm.id);
+    }
+    diagLogs.add('I', TAG, `Imported OpenConnect "${meta.name}" (dtls=${meta.openconnectSummary?.allowDtls ?? true})`);
+    this.pushFormSnapshot(true);
+    return vm;
+  }
+
+  async readOpenConnectCredentials(id: string): Promise<OcCredentialsPayload | null> {
+    if (!this.repo) {
+      return null;
+    }
+    return await this.repo.readOpenConnectCredentials(id);
+  }
+
+  async updateOpenConnectCredentials(id: string, creds: OcCredentialsPayload): Promise<void> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    await this.repo.updateOpenConnectCredentials(id, creds);
+    const prof = this.getProfileById(id);
+    if (prof) {
+      prof.hasPresharedKey = Boolean(creds.clientCertPem) || prof.hasPresharedKey;
+      if (prof.openconnectSummary) {
+        prof.openconnectSummary = {
+          serverUrl: prof.openconnectSummary.serverUrl,
+          host: prof.openconnectSummary.host,
+          port: prof.openconnectSummary.port,
+          path: prof.openconnectSummary.path,
+          authGroup: creds.authGroup ?? '',
+          username: creds.username ?? '',
+          trustedSha256: prof.openconnectSummary.trustedSha256,
+          allowDtls: prof.openconnectSummary.allowDtls,
+        };
+      }
+    }
+    diagLogs.add('I', TAG, `Updated OpenConnect credentials for id=${id}`);
+  }
+
+  async updateOpenConnectTrustedCert(id: string, sha256: string): Promise<void> {
+    if (!this.repo) {
+      throw new Error('存储尚未就绪');
+    }
+    await this.repo.updateOpenConnectTrustedCert(id, sha256);
+    const prof = this.getProfileById(id);
+    if (prof?.openconnectSummary) {
+      prof.openconnectSummary = {
+        serverUrl: prof.openconnectSummary.serverUrl,
+        host: prof.openconnectSummary.host,
+        port: prof.openconnectSummary.port,
+        path: prof.openconnectSummary.path,
+        authGroup: prof.openconnectSummary.authGroup,
+        username: prof.openconnectSummary.username,
+        trustedSha256: sha256,
+        allowDtls: prof.openconnectSummary.allowDtls,
+      };
+    }
+    diagLogs.add('I', TAG, sha256 ? `Pinned OpenConnect cert for id=${id}` : `Cleared OpenConnect cert pin for id=${id}`);
+  }
+
+  async submitAuthResponse(responseJson: string): Promise<string> {
+    this.lastInteractionKey = '';
+    if (!this.vpnClient) {
+      return '服务尚未就绪';
+    }
+    const res = await this.vpnClient.submitAuthResponse(responseJson);
+    return res.ok ? '' : res.error;
+  }
+
+  async confirmServerCert(tunnelId: string, sha256: string, trust: boolean): Promise<string> {
+    this.lastInteractionKey = '';
+    if (!this.vpnClient) {
+      return '服务尚未就绪';
+    }
+    const res = await this.vpnClient.confirmServerCert(sha256, trust);
+    if (trust && sha256 && tunnelId) {
+      await this.updateOpenConnectTrustedCert(tunnelId, sha256).catch(() => {});
+    }
+    return res.ok ? '' : res.error;
   }
 
   async saveFromDraft(editingId: string, draft: ManualTunnelDraft): Promise<TunnelProfileVM> {

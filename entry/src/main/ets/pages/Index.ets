@@ -8,8 +8,11 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { appController, AppStore } from '../managers/AppController';
 import {
   ManualTunnelDraft,
+  OcAuthChallengePayload,
+  OcCredentialsPayload,
   OvpnCredentialsPayload,
   OvpnSummaryMeta,
+  PendingInteractionPayload,
   TunnelProfileVM,
   TunnelProtocol,
   TunnelState,
@@ -17,6 +20,9 @@ import {
 import { ImportSheetContent } from '../components/ImportSheet';
 import { OpenVpnImportSheet } from '../components/OpenVpnImportSheet';
 import { EasyTierEditorSheet } from '../components/EasyTierEditorSheet';
+import { TailscaleEditorSheet } from '../components/TailscaleEditorSheet';
+import { OpenConnectEditorSheet } from '../components/OpenConnectEditorSheet';
+import { OpenConnectAuthSheet } from '../components/OpenConnectAuthSheet';
 import { HeroTunnelCard } from '../components/HeroTunnelCard';
 import { ProfileRowCard } from '../components/ProfileRowCard';
 import { TunnelEditorSheet } from '../components/TunnelEditorSheet';
@@ -64,12 +70,27 @@ struct Index {
   @Local showEditorSheet: boolean = false;
   @Local showOvpnSheet: boolean = false;
   @Local showEasyTierSheet: boolean = false;
+  @Local showTailscaleSheet: boolean = false;
+  @Local showOpenConnectSheet: boolean = false;
+  @Local showOcAuthSheet: boolean = false;
   @Local showDetailSheet: boolean = false;
   @Local showAboutSheet: boolean = false;
   @Local editingId: string = '';
   @Local editorDraft: ManualTunnelDraft = emptyDraft();
   @Local editorDirty: boolean = false;
   @Local etDirty: boolean = false;
+  @Local tsDirty: boolean = false;
+  @Local ocDirty: boolean = false;
+  @Local ocCredsOnly: boolean = false;
+  @Local ocEditProfileId: string = '';
+  @Local ocInitName: string = '';
+  @Local ocInitServerUrl: string = '';
+  @Local ocInitAuthGroup: string = '';
+  @Local ocInitUsername: string = '';
+  @Local ocInitAllowDtls: boolean = true;
+  @Local ocHasExistingCert: boolean = false;
+  @Local ocAuthChallenge: OcAuthChallengePayload = { banner: '', fields: [] };
+  @Local ocAuthSubmitted: boolean = false;
   @Local ovpnDirty: boolean = false;
   @Local ovpnPendingName: string = '';
   @Local ovpnPendingText: string = '';
@@ -94,12 +115,82 @@ struct Index {
     appController.setExternalActionListener(() => {
       this.processPendingExternalAction();
     });
+    appController.setInteractionListener((item: PendingInteractionPayload) => {
+      this.handlePendingInteraction(item);
+    });
     this.processPendingExternalAction();
   }
 
   aboutToDisappear(): void {
     appController.setExternalActionListener(null);
+    appController.setInteractionListener(null);
     unregisterKnockShare();
+  }
+
+  private handlePendingInteraction(item: PendingInteractionPayload): void {
+    if (item.kind === 'auth_url' && item.authUrl) {
+      const authUrl = item.authUrl;
+      let hostLabel = '控制面';
+      try {
+        const sep = authUrl.indexOf('://');
+        if (sep > 0) {
+          const rest = authUrl.slice(sep + 3);
+          const slash = rest.indexOf('/');
+          hostLabel = slash > 0 ? rest.slice(0, slash) : rest;
+        }
+      } catch (_) {}
+      this.getUIContext().showAlertDialog({
+        title: 'Tailscale / Headscale 授权',
+        message: `需要在系统浏览器中打开 ${hostLabel} 完成节点登录授权。`,
+        autoCancel: true,
+        alignment: DialogAlignment.Center,
+        primaryButton: { value: '稍后', action: () => {} },
+        secondaryButton: {
+          value: '打开浏览器',
+          fontColor: $r('app.color.brand'),
+          action: () => {
+            try {
+              const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+              ctx.startAbility({
+                action: 'ohos.want.action.viewData',
+                uri: authUrl,
+              }).catch(() => {
+                this.toast('未能拉起浏览器，请检查系统默认浏览器设置');
+              });
+            } catch (_) {
+              this.toast('未能拉起浏览器');
+            }
+          },
+        },
+      });
+    } else if (item.kind === 'cert_confirm' && item.certConfirm) {
+      const cert = item.certConfirm;
+      const tid = item.tunnelId;
+      this.getUIContext().showAlertDialog({
+        title: '确认服务端证书指纹',
+        message: `网关 ${cert.host}:${cert.port} 的证书未受系统 CA 信任（${cert.reason}）。\n\nSHA-256 指纹：\n${cert.sha256}\n\n仅在确认指纹来自您自建或企业网关时点击信任。`,
+        autoCancel: false,
+        alignment: DialogAlignment.Center,
+        primaryButton: {
+          value: '拒绝并断开',
+          fontColor: $r('app.color.status_failed'),
+          action: () => {
+            appController.confirmServerCert(tid, cert.sha256, false).catch(() => {});
+          },
+        },
+        secondaryButton: {
+          value: '信任并继续',
+          fontColor: $r('app.color.brand'),
+          action: () => {
+            appController.confirmServerCert(tid, cert.sha256, true).catch(() => {});
+          },
+        },
+      });
+    } else if (item.kind === 'auth_challenge' && item.authChallenge) {
+      this.ocAuthChallenge = item.authChallenge;
+      this.ocAuthSubmitted = false;
+      this.showOcAuthSheet = true;
+    }
   }
 
   @Computed
@@ -441,6 +532,24 @@ struct Index {
         this.showImportSheet = false;
       } else if (this.showAboutSheet) {
         this.showAboutSheet = false;
+      } else if (this.showOcAuthSheet) {
+        this.showOcAuthSheet = false;
+      } else if (this.showTailscaleSheet) {
+        if (!this.tsDirty) {
+          this.showTailscaleSheet = false;
+        }
+      } else if (this.showOpenConnectSheet) {
+        if (!this.ocDirty) {
+          this.showOpenConnectSheet = false;
+        }
+      } else if (this.showEasyTierSheet) {
+        if (!this.etDirty) {
+          this.showEasyTierSheet = false;
+        }
+      } else if (this.showOvpnSheet) {
+        if (!this.ovpnDirty) {
+          this.showOvpnSheet = false;
+        }
       } else if (this.showEditorSheet) {
         if (!this.editorDirty) {
           this.showEditorSheet = false;
@@ -590,6 +699,67 @@ struct Index {
     this.showImportSheet = false;
   }
 
+  private openNewTailscaleSheet(): void {
+    this.tsDirty = false;
+    this.pendingSheetAction = 'openTailscale';
+    this.showImportSheet = false;
+  }
+
+  private openNewOpenConnectSheet(): void {
+    this.ocCredsOnly = false;
+    this.ocEditProfileId = '';
+    this.ocInitName = '';
+    this.ocInitServerUrl = '';
+    this.ocInitAuthGroup = '';
+    this.ocInitUsername = '';
+    this.ocInitAllowDtls = true;
+    this.ocHasExistingCert = false;
+    this.ocDirty = false;
+    this.pendingSheetAction = 'openOpenConnect';
+    this.showImportSheet = false;
+  }
+
+  private async openEditOcCredentials(id: string): Promise<void> {
+    const prof = appController.getProfileById(id);
+    if (!prof) {
+      return;
+    }
+    const existing = await appController.readOpenConnectCredentials(id);
+    this.ocCredsOnly = true;
+    this.ocEditProfileId = id;
+    this.ocInitName = prof.name;
+    this.ocInitServerUrl = prof.openconnectSummary?.serverUrl ?? '';
+    this.ocInitAuthGroup = existing?.authGroup ?? prof.openconnectSummary?.authGroup ?? '';
+    this.ocInitUsername = existing?.username ?? prof.openconnectSummary?.username ?? '';
+    this.ocInitAllowDtls = prof.openconnectSummary?.allowDtls ?? true;
+    this.ocHasExistingCert = prof.hasPresharedKey;
+    this.ocDirty = false;
+    if (this.store.isWideSplit && !this.showDetailSheet) {
+      this.showOpenConnectSheet = true;
+    } else {
+      this.pendingSheetAction = 'openOpenConnect';
+      this.showDetailSheet = false;
+    }
+  }
+
+  private confirmClearOcTrust(id: string): void {
+    this.getUIContext().showAlertDialog({
+      title: '清除已信任证书',
+      message: '清除后下次连接该网关时将重新校验并提示确认 SHA-256 指纹。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '清除',
+        fontColor: $r('app.color.status_failed'),
+        action: async () => {
+          await appController.updateOpenConnectTrustedCert(id, '');
+          this.toast('已清除证书信任');
+        },
+      },
+    });
+  }
+
   private async handlePickConfFile(protocol: TunnelProtocol = 'wireguard'): Promise<void> {
     this.showImportSheet = false;
     try {
@@ -630,6 +800,19 @@ struct Index {
       if (protocol === 'easytier') {
         const defaultName = `EasyTier ${this.store.profiles.length + 1}`;
         await appController.importEasyTierProfile(defaultName, text);
+        this.toast(`已导入「${defaultName}」`);
+        return;
+      }
+      if (protocol === 'tailscale') {
+        const defaultName = `Tailscale ${this.store.profiles.length + 1}`;
+        await appController.importTailscaleProfile(defaultName, text);
+        this.toast(`已导入「${defaultName}」`);
+        return;
+      }
+      if (protocol === 'openconnect') {
+        const defaultName = `OpenConnect ${this.store.profiles.length + 1}`;
+        const rawCfg = text.trim().startsWith('{') ? text : JSON.stringify({ serverUrl: text.trim(), allowDtls: true });
+        await appController.importOpenConnectProfile(defaultName, rawCfg);
         this.toast(`已导入「${defaultName}」`);
         return;
       }
@@ -775,7 +958,11 @@ struct Index {
     if (!prof) {
       return;
     }
-    const ext = prof.protocol === 'openvpn' ? '.ovpn' : (prof.protocol === 'easytier' ? '.toml' : '.conf');
+    const ext = prof.protocol === 'openvpn'
+      ? '.ovpn'
+      : (prof.protocol === 'easytier'
+        ? '.toml'
+        : (prof.protocol === 'tailscale' || prof.protocol === 'openconnect' ? '.json' : '.conf'));
     this.getUIContext().showAlertDialog({
       title: '导出配置文件',
       message: `导出的 ${ext} 文件可能包含敏感密钥或凭据，请妥善保管并避免在不安全渠道传输。`,
@@ -856,6 +1043,10 @@ struct Index {
       this.showOvpnSheet = true;
     } else if (next === 'openEasyTier') {
       this.showEasyTierSheet = true;
+    } else if (next === 'openTailscale') {
+      this.showTailscaleSheet = true;
+    } else if (next === 'openOpenConnect') {
+      this.showOpenConnectSheet = true;
     }
   }
 
@@ -878,6 +1069,8 @@ struct Index {
       onPasteConfig: (protocol: TunnelProtocol) => { this.handlePasteConfig(protocol); },
       onCreateManual: () => { this.openNewEditor(); },
       onCreateEasyTier: () => { this.openNewEasyTierSheet(); },
+      onCreateTailscale: () => { this.openNewTailscaleSheet(); },
+      onCreateOpenConnect: () => { this.openNewOpenConnectSheet(); },
     })
   }
 
@@ -967,6 +1160,80 @@ struct Index {
   }
 
   @Builder
+  private tailscaleSheetBuilder() {
+    TailscaleEditorSheet({
+      onDirtyChange: (dirty: boolean) => { this.tsDirty = dirty; },
+      onCancel: () => {
+        this.confirmDiscardAndClose(
+          this.tsDirty,
+          () => { this.tsDirty = false; },
+          () => { this.showTailscaleSheet = false; },
+          '关闭将丢失当前填写的 Tailscale / Headscale 参数。'
+        );
+      },
+      onSave: async (name: string, configJson: string): Promise<void> => {
+        await appController.importTailscaleProfile(name, configJson);
+        this.tsDirty = false;
+        this.showTailscaleSheet = false;
+        this.toast(`已创建「${name}」`);
+      },
+    })
+  }
+
+  @Builder
+  private openConnectSheetBuilder() {
+    OpenConnectEditorSheet({
+      credentialsOnly: this.ocCredsOnly,
+      initialName: this.ocInitName,
+      initialServerUrl: this.ocInitServerUrl,
+      initialAuthGroup: this.ocInitAuthGroup,
+      initialUsername: this.ocInitUsername,
+      initialAllowDtls: this.ocInitAllowDtls,
+      hasExistingCert: this.ocHasExistingCert,
+      onDirtyChange: (dirty: boolean) => { this.ocDirty = dirty; },
+      onCancel: () => {
+        this.confirmDiscardAndClose(
+          this.ocDirty,
+          () => { this.ocDirty = false; },
+          () => { this.showOpenConnectSheet = false; },
+          '关闭将丢失当前填写的网关配置或凭据。'
+        );
+      },
+      onSaveCreate: async (name: string, configJson: string, creds: OcCredentialsPayload): Promise<void> => {
+        await appController.importOpenConnectProfile(name, configJson, creds);
+        this.ocDirty = false;
+        this.showOpenConnectSheet = false;
+        this.toast(`已添加「${name}」`);
+      },
+      onSaveCredentials: async (creds: OcCredentialsPayload): Promise<void> => {
+        if (this.ocEditProfileId) {
+          await appController.updateOpenConnectCredentials(this.ocEditProfileId, creds);
+        }
+        this.ocDirty = false;
+        this.showOpenConnectSheet = false;
+        this.toast('已更新网关凭据');
+      },
+    })
+  }
+
+  @Builder
+  private ocAuthSheetBuilder() {
+    OpenConnectAuthSheet({
+      challenge: this.ocAuthChallenge,
+      onCancel: () => {
+        this.ocAuthSubmitted = true;
+        this.showOcAuthSheet = false;
+        appController.submitAuthResponse(JSON.stringify({ cancel: true })).catch(() => {});
+      },
+      onSubmit: (responseJson: string) => {
+        this.ocAuthSubmitted = true;
+        this.showOcAuthSheet = false;
+        appController.submitAuthResponse(responseJson).catch(() => {});
+      },
+    })
+  }
+
+  @Builder
   private editorSheetBuilder() {
     TunnelEditorSheet({
       editingId: this.editingId,
@@ -1041,6 +1308,8 @@ struct Index {
         onShare: (id: string) => { this.confirmShare(id); },
         onEdit: (id: string) => { this.openEditFromDetail(id); },
         onEditOvpnCreds: (id: string) => { this.openEditOvpnCredentials(id); },
+        onEditOcCreds: (id: string) => { this.openEditOcCredentials(id); },
+        onClearOcTrust: (id: string) => { this.confirmClearOcTrust(id); },
         onExport: (id: string) => { this.confirmExport(id); },
         onDelete: (id: string) => { this.confirmDelete(id); },
       })
@@ -1067,9 +1336,10 @@ struct Index {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
 
-      Text('支持 WireGuard、OpenVPN 与 EasyTier 异地组网')
+      Text('支持 WireGuard、OpenVPN、EasyTier、Tailscale 与 OpenConnect')
         .fontSize(14)
         .fontColor($r('app.color.text_secondary'))
+        .textAlign(TextAlign.Center)
 
       Button('添加隧道')
         .height(44)
@@ -1423,6 +1693,8 @@ struct Index {
                   onShare: (id: string) => { this.confirmShare(id); },
                   onEdit: (id: string) => { this.openEditFromDetail(id); },
                   onEditOvpnCreds: (id: string) => { this.openEditOvpnCredentials(id); },
+                  onEditOcCreds: (id: string) => { this.openEditOcCredentials(id); },
+                  onClearOcTrust: (id: string) => { this.confirmClearOcTrust(id); },
                   onExport: (id: string) => { this.confirmExport(id); },
                   onDelete: (id: string) => { this.confirmDelete(id); },
                 })
@@ -1554,6 +1826,75 @@ struct Index {
               () => { action.dismiss(); },
               '关闭将丢失当前填写的隧道参数。'
             );
+          },
+        })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showTailscaleSheet, this.tailscaleSheetBuilder(), {
+          detents: [SheetSize.LARGE],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: !this.isWideSheet,
+          scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: '配置 Tailscale / Headscale' },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.confirmDiscardAndClose(
+              this.tsDirty,
+              () => { this.tsDirty = false; },
+              () => { action.dismiss(); },
+              '关闭将丢失当前填写的 Tailscale / Headscale 参数。'
+            );
+          },
+        })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showOpenConnectSheet, this.openConnectSheetBuilder(), {
+          detents: [SheetSize.LARGE],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: !this.isWideSheet,
+          scrollSizeMode: this.isWideSheet ? ScrollSizeMode.FOLLOW_DETENT : ScrollSizeMode.CONTINUOUS,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: this.ocCredsOnly ? '修改网关凭据' : '添加 OpenConnect 网关' },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.confirmDiscardAndClose(
+              this.ocDirty,
+              () => { this.ocDirty = false; },
+              () => { action.dismiss(); },
+              '关闭将丢失当前填写的网关配置或凭据。'
+            );
+          },
+        })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showOcAuthSheet, this.ocAuthSheetBuilder(), {
+          detents: [SheetSize.FIT_CONTENT],
+          preferType: this.sheetPreferType,
+          showClose: true,
+          dragBar: false,
+          scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
+          backgroundColor: $r('app.color.surface_sheet'),
+          title: { title: '网关安全认证' },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          onDisappear: () => {
+            if (!this.ocAuthSubmitted) {
+              appController.submitAuthResponse(JSON.stringify({ cancel: true })).catch(() => {});
+            }
+          },
+          onWillDismiss: (action: DismissSheetAction) => {
+            action.dismiss();
           },
         })
     }

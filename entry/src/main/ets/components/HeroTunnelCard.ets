@@ -88,6 +88,19 @@ export struct HeroTunnelCard {
       const ip = (!ms || ms.dhcp) ? 'DHCP 自动' : `${ms.virtualIpv4}/${ms.networkLength || 24}`;
       return `EasyTier · ${net} · ${ip}`;
     }
+    if (this.profile.protocol === 'tailscale') {
+      const ts = this.profile.tailscaleSummary;
+      const label = ts?.isHeadscale ? 'Headscale' : 'Tailscale';
+      const host = ts?.controlHost || 'controlplane.tailscale.com';
+      const extra = ts?.exitNodeIp || ts?.exitNodeId ? ' · Exit' : (ts?.acceptRoutes ? ' · 子网' : '');
+      return `${label} · ${host}${extra}`;
+    }
+    if (this.profile.protocol === 'openconnect') {
+      const oc = this.profile.openconnectSummary;
+      const ep = oc?.host ? (oc.port > 0 && oc.port !== 443 ? `${oc.host}:${oc.port}` : oc.host) : (this.profile.endpoint || '—');
+      const proto = oc?.allowDtls !== false ? 'DTLS/TLS' : 'TCP';
+      return `OpenConnect · ${ep} · ${proto}`;
+    }
     const ip = this.profile.addresses.length > 0
       ? this.profile.addresses[0]
       : (this.profile.endpoint || '—');

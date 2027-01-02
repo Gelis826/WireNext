@@ -7,12 +7,12 @@
 
   <h1>WireNext</h1>
 
-  <p><strong>面向 HarmonyOS NEXT 的纯血原生三核 VPN 客户端</strong><br />WireGuard · OpenVPN · EasyTier · 手机 / 平板 / 二合一</p>
+  <p><strong>面向 HarmonyOS NEXT 的纯血原生五核 VPN 客户端</strong><br />WireGuard · OpenVPN · EasyTier · Tailscale / Headscale · OpenConnect · 手机 / 平板 / 二合一</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-V_1.1.0-9E181B?style=flat-square" alt="Version V 1.1.0" />
+    <img src="https://img.shields.io/badge/Version-V_1.2.0-9E181B?style=flat-square" alt="Version V 1.2.0" />
     <img src="https://img.shields.io/badge/HarmonyOS_NEXT-API_23%2B-16A34A?style=flat-square" alt="HarmonyOS NEXT API 23+" />
-    <img src="https://img.shields.io/badge/Cores-WG_%7C_OpenVPN_%7C_EasyTier-DEA584?style=flat-square" alt="WireGuard OpenVPN EasyTier" />
+    <img src="https://img.shields.io/badge/Cores-WG_%7C_OVPN_%7C_ET_%7C_TS_%7C_OC-DEA584?style=flat-square" alt="WireGuard OpenVPN EasyTier Tailscale OpenConnect" />
     <img src="https://img.shields.io/badge/Permissions-Zero_ACL-0A59F7?style=flat-square" alt="Zero ACL Permissions" />
     <img src="https://img.shields.io/badge/Devices-Phone_%7C_Tablet_%7C_2in1-6366F1?style=flat-square" alt="Phone Tablet 2in1" />
     <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
@@ -34,7 +34,7 @@
 
 ---
 
-**WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与独立隔离 Rust 引擎构建的 HarmonyOS NEXT 原生三核 VPN 客户端，同时支持 **WireGuard®**、**OpenVPN（UDP / TCP）** 与 **EasyTier 异地组网**。面向企业远程办公、NAS 内网访问与异地组网，无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
+**WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与独立隔离多协议引擎构建的 HarmonyOS NEXT 原生五核 VPN 客户端，同时支持 **WireGuard®**、**OpenVPN（UDP / TCP）**、**EasyTier 异地组网**、**Tailscale / Headscale** 与 **OpenConnect（AnyConnect / `ocserv`）**。面向企业远程办公、NAS 内网访问与异地组网，无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
 
 > **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（版本 `1.0.1` / `1000001`，支持 HarmonyOS 手机 / 平板 / PC(2in1)）
 >
@@ -57,10 +57,12 @@
 
 ## 核心特性
 
-- **三核独立隔离引擎**：
+- **五核独立隔离引擎**：
   - `wgcore`（`boringtun 0.7`）：静态链接进 `libwg.so`，单线程 `poll`、Cryptokey Routing、零 Tokio 启动开销；
   - `libovpn_engine.so`（`openvpn-connect 0.1.2` / OpenVPN 3 Core `3.11.7` + `rustls` + `RustCrypto` + 静态 `lz4`）：纯 C ABI 独立动态库（隔离 `libc++_static`），兼容群晖 / 飞牛 / OpenWrt 服务端（UDP / TCP、`tls-crypt` / `tls-auth`、账密认证、`push-route` / DNS）；
-  - `libet_engine.so`（`EasyTier v2.7.2`）：纯 C ABI 独立动态库（LGPL-3.0 边界隔离），惰性精简单线程 Tokio 运行时 + 断开 `mallopt` 回收，支持 DHCP/静态虚拟 IP、Peer 列表与 P2P/中继状态。
+  - `libet_engine.so`（`EasyTier v2.7.2`）：纯 C ABI 独立动态库（LGPL-3.0 边界隔离），惰性精简单线程 Tokio 运行时 + 断开 `mallopt` 回收，支持 DHCP/静态虚拟 IP、Peer 列表与 P2P/中继状态；
+  - `libts_engine.so`（`Tailscale v1.106.8` + `wireguard-go`，BSD-3-Clause）：`GOOS=android` + `RTLD_LOCAL` 零 `STATIC_TLS` 懒加载，支持官方 Tailscale 与自建 Headscale、AuthKey / 浏览器 OAuth 回调、MagicDNS、子网路由与 Exit Node，状态经 HUKS 加密持久化；
+  - `liboc_engine.so`（`OpenConnect v9.21`，LGPL-2.1 边界隔离 + 静态 `OpenSSL 3.5.10` / `libxml2` / `zlib`）：支持 HTTPS CSTP + DTLS 1.2（失败自动回退 TCP）、多步认证表单 / AuthGroup / TOTP、服务端自签证书 SHA-256 指纹确认与客户端证书导入。
 - **HUKS 硬件级加密**：私钥、PSK 与配置经 `HUKS AES-256-GCM` 加密保存，UI 与 `VpnExtensionAbility` 同 UID 解密；敏感参数不经 `Want` / RPC 明文传输，Rust 侧使用 `zeroize` 擦除内存。
 - **5 种零权限导入**：`.conf` 文件选择器、系统相机扫码（`ScanKit`）、相册二维码离线识别（纯 Rust 解码）、剪贴板 `PasteButton` 安全控件导入与手动创建/编辑。
 - **鸿蒙原生全家桶**：2×2 / 2×4 桌面服务卡片、桌面长按快捷方式、系统分享与碰一碰分享、单卡片静默常驻通知（支持一键断开）、实时流量曲线与浅/深色自适应。

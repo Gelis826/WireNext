@@ -40,6 +40,10 @@
     { "name": "proto_ovpn_fg", "value": "#7EB0DE" },
     { "name": "proto_ovpn_bg", "value": "#182635" },
     { "name": "proto_et_fg", "value": "#68C4B2" },
-    { "name": "proto_et_bg", "value": "#142B27" }
+    { "name": "proto_et_bg", "value": "#142B27" },
+    { "name": "proto_ts_fg", "value": "#9BA3E6" },
+    { "name": "proto_ts_bg", "value": "#1E2036" },
+    { "name": "proto_oc_fg", "value": "#DDA86C" },
+    { "name": "proto_oc_bg", "value": "#2E2216" }
   ]
 }

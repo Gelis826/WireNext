@@ -475,6 +475,42 @@ export class ProfileRepository {
     await this.saveMetadataList(list);
   }
 
+  async readOpenConnectCredentials(id: string): Promise<OcCredentialsPayload | null> {
+    const raw = await this.vault.loadDecryptedCredentials(id);
+    if (!raw) {
+      return null;
+    }
+    try {
+      return JSON.parse(raw) as OcCredentialsPayload;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async updateOpenConnectCredentials(id: string, creds: OcCredentialsPayload): Promise<void> {
+    const existing = await this.readOpenConnectCredentials(id);
+    const merged: OcCredentialsPayload = {
+      username: creds.username,
+      password: creds.password,
+      privateKeyPassword: creds.privateKeyPassword || existing?.privateKeyPassword,
+      authGroup: creds.authGroup,
+      clientCertPem: creds.clientCertPem || existing?.clientCertPem,
+      clientKeyPem: creds.clientKeyPem || existing?.clientKeyPem,
+    };
+    await this.vault.saveEncryptedCredentials(id, JSON.stringify(merged));
+    const list = await this.list();
+    const idx = list.findIndex((p) => p.id === id);
+    if (idx >= 0) {
+      list[idx].hasPresharedKey = Boolean(merged.clientCertPem);
+      if (list[idx].openconnectSummary) {
+        list[idx].openconnectSummary!.authGroup = merged.authGroup ?? '';
+        list[idx].openconnectSummary!.username = merged.username ?? '';
+      }
+      list[idx].updatedAt = Date.now();
+      await this.saveMetadataList(list);
+    }
+  }
+
   async createProfile(name: string, confText: string): Promise<StoredProfileMeta> {
     const parsed = await this.parseAndValidate(confText);
     if (!parsed.ok || !parsed.summary) {

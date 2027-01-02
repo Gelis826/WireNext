@@ -68,6 +68,12 @@ export struct ProfileRowCard {
     if (this.profile.protocol === 'easytier') {
       return $r('app.color.proto_et_fg');
     }
+    if (this.profile.protocol === 'tailscale') {
+      return $r('app.color.proto_ts_fg');
+    }
+    if (this.profile.protocol === 'openconnect') {
+      return $r('app.color.proto_oc_fg');
+    }
     return $r('app.color.proto_wg_fg');
   }
 
@@ -78,6 +84,12 @@ export struct ProfileRowCard {
     }
     if (this.profile.protocol === 'easytier') {
       return $r('app.color.proto_et_bg');
+    }
+    if (this.profile.protocol === 'tailscale') {
+      return $r('app.color.proto_ts_bg');
+    }
+    if (this.profile.protocol === 'openconnect') {
+      return $r('app.color.proto_oc_bg');
     }
     return $r('app.color.proto_wg_bg');
   }
@@ -96,6 +108,20 @@ export struct ProfileRowCard {
       const net = ms?.networkName || 'Mesh';
       const ip = (!ms || ms.dhcp) ? 'DHCP' : `${ms.virtualIpv4}/${ms.networkLength || 24}`;
       return `${net} · ${ip}`;
+    }
+    if (this.profile.protocol === 'tailscale') {
+      const ts = this.profile.tailscaleSummary;
+      const mode = ts?.isHeadscale ? (ts.controlHost || 'Headscale') : '官方控制面';
+      const auth = ts?.hasAuthKey ? 'AuthKey' : 'OAuth';
+      const extra = ts?.acceptRoutes ? ' · 子网路由' : '';
+      return `${mode} · ${auth}${extra}`;
+    }
+    if (this.profile.protocol === 'openconnect') {
+      const oc = this.profile.openconnectSummary;
+      const ep = oc?.host ? (oc.port > 0 && oc.port !== 443 ? `${oc.host}:${oc.port}` : oc.host) : (this.profile.endpoint || '—');
+      const proto = oc?.allowDtls !== false ? 'DTLS/TLS' : 'TCP';
+      const grp = oc?.authGroup ? ` · ${oc.authGroup}` : '';
+      return `${ep} · ${proto}${grp}`;
     }
     const ip = this.profile.addresses.length > 0 ? this.profile.addresses.join(', ') : '—';
     const routes = this.profile.allowedIps.length > 0 ? this.profile.allowedIps.join(', ') : '—';
@@ -116,7 +142,15 @@ export struct ProfileRowCard {
         MenuItem({ content: '编辑配置' })
           .onClick(() => { this.onEdit(this.profile.id); })
       }
-      MenuItem({ content: this.profile.protocol === 'openvpn' ? '导出 .ovpn' : (this.profile.protocol === 'easytier' ? '导出配置' : '导出 .conf') })
+      MenuItem({
+        content: this.profile.protocol === 'openvpn'
+          ? '导出 .ovpn'
+          : (this.profile.protocol === 'easytier'
+            ? '导出 .toml'
+            : (this.profile.protocol === 'tailscale' || this.profile.protocol === 'openconnect'
+              ? '导出 .json'
+              : '导出 .conf'))
+      })
         .onClick(() => { this.onExport(this.profile.id); })
       MenuItem({ content: '删除' })
         .contentFontColor($r('app.color.status_failed'))

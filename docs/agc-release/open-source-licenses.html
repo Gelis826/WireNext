@@ -75,7 +75,7 @@
     <header>
       <div class="badge">WireNext · MIT License</div>
       <h1>开源许可声明</h1>
-      <p class="meta">依 rust/Cargo.lock 如实列示 · 更新日期：2027-01-02</p>
+      <p class="meta">依 rust/Cargo.lock、engines/ts-engine/go.mod 与 OpenConnect 构建清单如实列示 · 更新日期：2027-01-02</p>
     </header>
 
     <section class="card">
@@ -96,7 +96,13 @@
           <tr><td><a href="https://github.com/chriskohlhoff/asio">Asio</a></td><td>1.24.0</td><td>BSL-1.0</td><td>OpenVPN 3 C++ 异步网络库</td></tr>
           <tr><td><a href="https://github.com/lz4/lz4">lz4</a></td><td>1.10.0</td><td>BSD-2-Clause</td><td>OpenVPN 3 静态压缩支持</td></tr>
           <tr><td><a href="https://github.com/EasyTier/EasyTier">EasyTier</a></td><td>v2.7.2</td><td>LGPL-3.0</td><td>异地 Mesh 组网引擎（独立 libet_engine.so）</td></tr>
-          <tr><td>rustls</td><td>0.23.x</td><td>Apache-2.0 OR ISC OR MIT</td><td>纯 Rust TLS 1.2/1.3 协议栈（无 OpenSSL）</td></tr>
+          <tr><td><a href="https://github.com/tailscale/tailscale">Tailscale</a></td><td>v1.106.8</td><td>BSD-3-Clause</td><td>私有异地组网与 Headscale 兼容引擎（独立 libts_engine.so）</td></tr>
+          <tr><td><a href="https://github.com/tailscale/wireguard-go">wireguard-go</a></td><td>tailscale fork</td><td>MIT / BSD-3-Clause</td><td>Tailscale 引擎用户态 WireGuard 数据面</td></tr>
+          <tr><td><a href="https://gitlab.com/openconnect/openconnect">OpenConnect</a></td><td>v9.21</td><td>LGPL-2.1</td><td>Cisco AnyConnect / ocserv 兼容引擎（独立 liboc_engine.so）</td></tr>
+          <tr><td><a href="https://www.openssl.org/">OpenSSL</a></td><td>3.5.10</td><td>Apache-2.0</td><td>OpenConnect 引擎 TLS / DTLS 1.2 密码学库</td></tr>
+          <tr><td><a href="https://gitlab.gnome.org/GNOME/libxml2">libxml2</a></td><td>2.15.4</td><td>MIT</td><td>OpenConnect XML 认证表单解析</td></tr>
+          <tr><td><a href="https://zlib.net/">zlib</a></td><td>1.3.1</td><td>Zlib</td><td>OpenConnect 数据流压缩</td></tr>
+          <tr><td>rustls</td><td>0.23.x</td><td>Apache-2.0 OR ISC OR MIT</td><td>纯 Rust TLS 1.2/1.3 协议栈</td></tr>
           <tr><td>ring</td><td>0.17.14</td><td>ISC / BoringSSL / OpenSSL</td><td>底层密码学原语</td></tr>
           <tr><td>x25519-dalek</td><td>2.0.1</td><td>BSD-3-Clause</td><td>X25519 密钥交换与公钥派生</td></tr>
           <tr><td>chacha20poly1305</td><td>0.10.1</td><td>Apache-2.0 OR MIT</td><td>ChaCha20-Poly1305 AEAD 加密</td></tr>
@@ -117,13 +123,13 @@
     </section>
 
     <section class="card">
-      <h2>LGPL-3.0 与 MPL-2.0 源码说明</h2>
-      <p><strong>libet_engine.so</strong>（EasyTier v2.7.2，LGPL-3.0）与 <strong>libovpn_engine.so</strong>（openvpn-connect-rs / OpenVPN 3 Core，MPL-2.0）均以独立动态库形式集成于应用包内。对应上游源码与本项目的适配层可在上述仓库及 <a href="https://github.com/Gelis826/WireNext">WireNext</a> 仓库获取。</p>
+      <h2>LGPL / MPL 独立动态链接边界与源码获取</h2>
+      <p><strong>libet_engine.so</strong>（EasyTier v2.7.2，LGPL-3.0）、<strong>libovpn_engine.so</strong>（openvpn-connect-rs / OpenVPN 3 Core，MPL-2.0）与 <strong>liboc_engine.so</strong>（OpenConnect v9.21，LGPL-2.1）均以独立动态库形式集成于应用包内，满足各自动态链接边界要求。对应上游源码与本项目的 C ABI 适配封装层可在上述官方仓库及 <a href="https://github.com/Gelis826/WireNext">WireNext</a> 仓库获取。</p>
     </section>
 
     <section class="card">
       <h2>商标声明</h2>
-      <p>WireGuard® 是 Jason A. Donenfeld 的注册商标；OpenVPN® 是 OpenVPN Inc. 的注册商标；EasyTier 为对应开源项目名称。WireNext 为独立开源协议客户端，与上述各官方项目无隶属或背书关系。</p>
+      <p>WireGuard® 是 Jason A. Donenfeld 的注册商标；OpenVPN® 是 OpenVPN Inc. 的注册商标；Tailscale® 是 Tailscale Inc. 的注册商标；EasyTier、Headscale 与 OpenConnect 为对应开源项目名称。WireNext 为独立开源协议客户端，与上述各官方项目无隶属或背书关系。</p>
     </section>
 
     <footer>

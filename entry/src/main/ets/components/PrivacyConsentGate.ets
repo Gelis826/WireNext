@@ -130,7 +130,7 @@ export struct PrivacyConsentGate {
                     .fontSize(15)
                     .fontWeight(FontWeight.Medium)
                     .fontColor($r('app.color.text_primary'))
-                  Text('开源协议多核 VPN 原生客户端')
+                  Text('开源协议五核 VPN 原生客户端')
                     .fontSize(12)
                     .fontColor($r('app.color.text_secondary'))
                 }
@@ -144,7 +144,7 @@ export struct PrivacyConsentGate {
                 .fontColor($r('app.color.text_secondary'))
                 .width('100%')
 
-              Text('2. VPN 扩展与硬件级密钥加密\nVPN 服务仅在您主动连接并授权后启动，用于连接您自配的 WireGuard、OpenVPN 或 EasyTier 节点；私钥、证书与配置经系统 HUKS AES-256-GCM 加密存储于本机。')
+              Text('2. VPN 扩展与硬件级密钥加密\nVPN 服务仅在您主动连接并授权后启动，用于连接您自配的 WireGuard、OpenVPN、EasyTier、Tailscale/Headscale 或 OpenConnect 节点；私钥、证书、AuthKey、节点状态与凭据均经系统 HUKS AES-256-GCM 加密存储于本机。')
                 .fontSize(13)
                 .lineHeight(19.5)
                 .fontColor($r('app.color.text_secondary'))

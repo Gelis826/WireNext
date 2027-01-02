@@ -7,12 +7,12 @@
 
   <h1>WireNext</h1>
 
-  <p><strong>Native WireGuard® Client for HarmonyOS NEXT</strong><br />Rust BoringTun Core · Phone / Tablet / 2-in-1</p>
+  <p><strong>Native 5-Core VPN Client for HarmonyOS NEXT</strong><br />WireGuard · OpenVPN · EasyTier · Tailscale / Headscale · OpenConnect · Phone / Tablet / 2-in-1</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-V_1.0.1-9E181B?style=flat-square" alt="Version V 1.0.1" />
+    <img src="https://img.shields.io/badge/Version-V_1.2.0-9E181B?style=flat-square" alt="Version V 1.2.0" />
     <img src="https://img.shields.io/badge/HarmonyOS_NEXT-API_23%2B-16A34A?style=flat-square" alt="HarmonyOS NEXT API 23+" />
-    <img src="https://img.shields.io/badge/Rust-BoringTun_0.7-DEA584?style=flat-square" alt="Rust BoringTun 0.7" />
+    <img src="https://img.shields.io/badge/Cores-WG_%7C_OVPN_%7C_ET_%7C_TS_%7C_OC-DEA584?style=flat-square" alt="WireGuard OpenVPN EasyTier Tailscale OpenConnect" />
     <img src="https://img.shields.io/badge/Permissions-Zero_ACL-0A59F7?style=flat-square" alt="Zero ACL Permissions" />
     <img src="https://img.shields.io/badge/Devices-Phone_%7C_Tablet_%7C_2in1-6366F1?style=flat-square" alt="Phone Tablet 2in1" />
     <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
@@ -34,7 +34,7 @@
 
 ---
 
-**WireNext** (`dev.gelis.wglink`) is a native WireGuard® client for **HarmonyOS NEXT**, built with **ArkTS / ArkUI V2**, **C++ NAPI**, and **Rust BoringTun 0.7**. It ships with zero built-in servers, zero accounts, and zero restricted ACL permissions, adapting across **phone, tablet, and 2-in-1** devices.
+**WireNext** (`dev.gelis.wglink`) is a native 5-core VPN client for **HarmonyOS NEXT**, built with **ArkTS / ArkUI V2**, **C++ NAPI**, and isolated multi-protocol engines (**WireGuard®**, **OpenVPN**, **EasyTier**, **Tailscale / Headscale**, and **OpenConnect**). It ships with zero built-in servers, zero accounts, and zero restricted ACL permissions, adapting across **phone, tablet, and 2-in-1** devices.
 
 > **Docs**: [Privacy Policy](https://gelis826.github.io/WireNext/privacy-policy.html) · [User Agreement](https://gelis826.github.io/WireNext/user-agreement.html) · [Open Source Licenses](https://gelis826.github.io/WireNext/open-source-licenses.html) · [Architecture (docs/architecture.md)](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
