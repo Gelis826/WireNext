@@ -51,7 +51,7 @@ $OmitTags = @(
   'ts_omit_routecheck','ts_omit_runtimemetrics','ts_omit_sdnotify','ts_omit_serve',
   'ts_omit_serviceclientprefs','ts_omit_ssh','ts_omit_synology','ts_omit_syslog',
   'ts_omit_syspolicy','ts_omit_systray','ts_omit_taildrop','ts_omit_tailnetlock',
-  'ts_omit_tap','ts_omit_tpm','ts_omit_tundevstats','ts_omit_udptransport',
+  'ts_omit_tap','ts_omit_tpm','ts_omit_tundevstats',
   'ts_omit_unixsocketidentity','ts_omit_useproxy','ts_omit_wakeonlan','ts_omit_webbrowser',
   'ts_omit_webclient'
 ) -join ','

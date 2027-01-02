@@ -788,7 +788,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return;
       }
       const spec = JSON.parse(payloadJson) as PendingTunSpec;
-      const vpnConfig = this.buildVpnConfigFromSpec(spec);
+      const vpnConfig = this.buildVpnConfigFromSpec(spec, protocol);
 
       // Rebuild TUN when dynamic DHCP/routes/MagicDNS update after initial attach owned by this gen
       if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen &&
@@ -833,7 +833,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             allowIpv4: true,
             allowIpv6: false,
           };
-          activeConfig = this.buildVpnConfigFromSpec(v4Spec);
+          activeConfig = this.buildVpnConfigFromSpec(v4Spec, protocol);
           try {
             tunFd = await localConn.create(activeConfig);
             this.lastDiagNote = `${protocol}: dual-stack TUN rejected (${firstErr}); connected with IPv4-only`;
@@ -877,7 +877,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const routeSummary = routeList.length > 8
         ? `${routeList.slice(0, 8).join(',')},+${routeList.length - 8}`
         : routeList.join(',');
-      const tunUpLine = `TUN up (ip=${ipSummary}, routes=${routeSummary || 'none'}, dns=${activeConfig.dnsAddresses?.length ?? 0})`;
+      const tunUpLine = `TUN up (ip=${ipSummary}, mtu=${activeConfig.mtu ?? DEFAULT_MTU}, routes=${routeSummary || 'none'}, dns=${activeConfig.dnsAddresses?.length ?? 0})`;
       this.lastTunSummary = tunUpLine;
       hilog.info(DOMAIN, TAG, '%{public}s %{public}s', protocol, tunUpLine);
     } catch (err) {
@@ -903,7 +903,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
-  private buildVpnConfigFromSpec(spec: PendingTunSpec): vpnExtension.VpnConfig {
+  private buildVpnConfigFromSpec(spec: PendingTunSpec, protocol?: TunnelProtocol): vpnExtension.VpnConfig {
     const v4Addr = spec.addresses.find((a) => !a.ipv6);
     const v6Addr = spec.addresses.find((a) => a.ipv6);
 
@@ -984,7 +984,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
     const cleanDns = (spec.dnsAddresses ?? []).map((d) => d.trim()).filter((d) => d.length > 0);
     const cleanDomains = (spec.searchDomains ?? []).map((d) => d.trim()).filter((d) => d.length > 0);
-    const effectiveMtu = spec.mtu && spec.mtu >= 576 && spec.mtu <= 1500 ? spec.mtu : DEFAULT_MTU;
+    const maxMtu = protocol === 'tailscale' ? 1280 : 1500;
+    const defaultMtu = protocol === 'tailscale' ? 1280 : DEFAULT_MTU;
+    const effectiveMtu = spec.mtu && spec.mtu >= 576 && spec.mtu <= maxMtu ? spec.mtu : defaultMtu;
     const cfg: vpnExtension.VpnConfig = {
       addresses: addresses,
       routes: routes,

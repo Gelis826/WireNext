@@ -3,9 +3,12 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/sys/unix"
@@ -35,8 +38,8 @@ func newRawFdTUN(fd int, name string, mtu int) (tun.Device, error) {
 	if name == "" {
 		name = "vpn-tun"
 	}
-	if mtu < 576 || mtu > 1500 {
-		mtu = 1280
+	if mtu < 576 || mtu > tailscaleDefaultMTU {
+		mtu = tailscaleDefaultMTU
 	}
 	t := &rawFdTUN{
 		file:   os.NewFile(uintptr(fd), name),
@@ -62,21 +65,29 @@ func (t *rawFdTUN) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
 		start = 0
 		end = len(slab)
 	}
-	n, err := t.file.Read(slab[start:end])
-	if n > 0 {
-		if t.loggedTx.CompareAndSwap(false, true) {
-			emitLog(4, "[ts] rawFdTUN first TX packet read")
+	for {
+		n, err := t.file.Read(slab[start:end])
+		if n > 0 {
+			if t.loggedTx.CompareAndSwap(false, true) {
+				emitLog(4, fmt.Sprintf("[ts] rawFdTUN first TX packet read (len=%d)", n))
+			}
+			packets[0] = tun.ReadPacket{
+				Offset: start,
+				Size:   n,
+			}
+			return 1, err
 		}
-		packets[0] = tun.ReadPacket{
-			Offset: start,
-			Size:   n,
+		if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+			if t.closed.Load() {
+				return 0, os.ErrClosed
+			}
+			continue
 		}
-		return 1, err
+		if err != nil && !t.closed.Load() && err != os.ErrClosed && t.loggedErrs.Add(1) <= 3 {
+			emitLog(5, SanitizeError("[ts] rawFdTUN read err: "+err.Error()))
+		}
+		return 0, err
 	}
-	if err != nil && !t.closed.Load() && err != os.ErrClosed && t.loggedErrs.Add(1) <= 3 {
-		emitLog(5, SanitizeError("[ts] rawFdTUN read err: "+err.Error()))
-	}
-	return 0, err
 }
 
 func (t *rawFdTUN) Write(bufs [][]byte, offset int) (int, error) {
@@ -86,14 +97,22 @@ func (t *rawFdTUN) Write(bufs [][]byte, offset int) (int, error) {
 			written++
 			continue
 		}
-		if _, err := t.file.Write(buf[offset:]); err != nil {
-			if !t.closed.Load() && err != os.ErrClosed && t.loggedErrs.Add(1) <= 3 {
-				emitLog(5, SanitizeError("[ts] rawFdTUN write err: "+err.Error()))
+		pkt := buf[offset:]
+		if len(pkt) > tailscaleDefaultMTU && t.loggedErrs.Add(1) <= 5 {
+			emitLog(5, fmt.Sprintf("[ts] rawFdTUN oversized RX packet len=%d (>mtu %d)", len(pkt), tailscaleDefaultMTU))
+		}
+		nw, err := t.file.Write(pkt)
+		if err != nil {
+			if !t.closed.Load() && err != os.ErrClosed && t.loggedErrs.Add(1) <= 5 {
+				emitLog(5, SanitizeError(fmt.Sprintf("[ts] rawFdTUN write err (len=%d nw=%d): %s", len(pkt), nw, err.Error())))
 			}
 			return written, err
 		}
+		if nw != len(pkt) && t.loggedErrs.Add(1) <= 5 {
+			emitLog(5, fmt.Sprintf("[ts] rawFdTUN short write (nw=%d len=%d)", nw, len(pkt)))
+		}
 		if t.loggedRx.CompareAndSwap(false, true) {
-			emitLog(4, "[ts] rawFdTUN first RX packet written")
+			emitLog(4, fmt.Sprintf("[ts] rawFdTUN first RX packet written (len=%d)", nw))
 		}
 		written++
 	}

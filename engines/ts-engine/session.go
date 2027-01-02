@@ -51,6 +51,8 @@ type tunSpecJSON struct {
 	AllowIPv6     bool             `json:"allowIpv6"`
 }
 
+const tailscaleDefaultMTU = 1280
+
 type ohosRouter struct {
 	mu          sync.Mutex
 	onTunSpec   func(spec tunSpecJSON)
@@ -81,8 +83,8 @@ func (r *ohosRouter) Set(cfg *router.Config) error {
 	copy(domains, r.lastDomains)
 	cb := r.onTunSpec
 	mtu := r.lastMTU
-	if mtu < 576 || mtu > 1500 {
-		mtu = 1280
+	if mtu < 576 || mtu > tailscaleDefaultMTU {
+		mtu = tailscaleDefaultMTU
 	}
 	spec := tunSpecJSON{
 		SessionName:   "WireNext-TS",

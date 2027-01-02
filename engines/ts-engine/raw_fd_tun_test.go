@@ -98,3 +98,85 @@ func TestRawFdTUNReadWriteWithoutIoctl(t *testing.T) {
 		t.Fatalf("Read payload mismatch: %q", got)
 	}
 }
+
+func TestOhosRouterClampsMTUTo1280(t *testing.T) {
+	for _, inMTU := range []int{0, 400, 1420, 1500} {
+		var got int
+		r := &ohosRouter{
+			lastMTU: inMTU,
+			onTunSpec: func(spec tunSpecJSON) {
+				got = spec.MTU
+			},
+		}
+		err := r.Set(&router.Config{
+			LocalAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")},
+		})
+		if err != nil {
+			t.Fatalf("Set failed for mtu=%d: %v", inMTU, err)
+		}
+		if got != tailscaleDefaultMTU {
+			t.Fatalf("expected mtu clamped to %d for input %d, got %d", tailscaleDefaultMTU, inMTU, got)
+		}
+	}
+}
+
+func TestRawFdTUNLargePacket1280AndBurst(t *testing.T) {
+	sv, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair failed: %v", err)
+	}
+	defer unix.Close(sv[1])
+
+	dev, err := newRawFdTUN(sv[0], "vpn-tun", 1500)
+	if err != nil {
+		unix.Close(sv[0])
+		t.Fatalf("newRawFdTUN failed: %v", err)
+	}
+	defer dev.Close()
+
+	if mtu, err := dev.MTU(); err != nil || mtu != tailscaleDefaultMTU {
+		t.Fatalf("expected MTU %d, got %d err=%v", tailscaleDefaultMTU, mtu, err)
+	}
+
+	const offset = 32
+	pkt := make([]byte, offset+tailscaleDefaultMTU)
+	for i := 0; i < tailscaleDefaultMTU; i++ {
+		pkt[offset+i] = byte(i * 7 % 251)
+	}
+	if n, err := dev.Write([][]byte{pkt}, offset); err != nil || n != 1 {
+		t.Fatalf("Write 1280B failed: n=%d err=%v", n, err)
+	}
+	rxBuf := make([]byte, 2048)
+	rn, err := unix.Read(sv[1], rxBuf)
+	if err != nil || rn != tailscaleDefaultMTU || !bytes.Equal(rxBuf[:rn], pkt[offset:]) {
+		t.Fatalf("1280B round-trip mismatch: rn=%d err=%v", rn, err)
+	}
+
+	// Burst 32 KB across 26 packets (1240 bytes each, matching IPv4 TCP MSS over MTU=1280)
+	const total = 32 * 1024
+	const chunk = 1240
+	sent := 0
+	for sent < total {
+		sz := chunk
+		if total-sent < sz {
+			sz = total - sent
+		}
+		frame := make([]byte, sz)
+		for i := range frame {
+			frame[i] = byte((sent + i) % 253)
+		}
+		if _, err := unix.Write(sv[1], frame); err != nil {
+			t.Fatalf("peer burst write failed at %d: %v", sent, err)
+		}
+		slab := make([]byte, 2048)
+		pkts := make([]tun.ReadPacket, 1)
+		cnt, err := dev.Read(slab, pkts)
+		if err != nil || cnt != 1 || pkts[0].Size != sz {
+			t.Fatalf("burst Read mismatch at %d: cnt=%d size=%d want=%d err=%v", sent, cnt, pkts[0].Size, sz, err)
+		}
+		if !bytes.Equal(slab[pkts[0].Offset:pkts[0].Offset+pkts[0].Size], frame) {
+			t.Fatalf("burst payload corrupted at offset %d", sent)
+		}
+		sent += sz
+	}
+}
