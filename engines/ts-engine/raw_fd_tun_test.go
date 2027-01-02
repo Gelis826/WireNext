@@ -218,3 +218,66 @@ func TestNoteEngineLogAndBuildDiagNote(t *testing.T) {
 		}
 	}
 }
+
+func TestOhosRouterMagicDNSLocalRoutesAndClear(t *testing.T) {
+	var specs []tunSpecJSON
+	clears := 0
+	r := &ohosRouter{
+		lastMTU: 1280,
+		onTunSpec: func(spec tunSpecJSON) {
+			specs = append(specs, spec)
+		},
+		onTunClear: func() {
+			clears++
+		},
+	}
+	err := r.Set(&router.Config{
+		LocalAddrs:  []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")},
+		Routes:      []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+		LocalRoutes: []netip.Prefix{netip.MustParsePrefix("192.168.3.0/24")},
+	})
+	if err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	if len(specs) != 1 {
+		t.Fatalf("expected 1 spec, got %d", len(specs))
+	}
+	hasExcluded := false
+	for _, rt := range specs[0].Routes {
+		if rt.Address == "192.168.3.0" && rt.PrefixLength == 24 && rt.Excluded {
+			hasExcluded = true
+		}
+	}
+	if !hasExcluded {
+		t.Fatalf("expected LocalRoutes mapped as excluded route, got %+v", specs[0].Routes)
+	}
+
+	// Pure DNS update MUST trigger a fresh tun_spec_ready
+	r.SetDNSConfig([]string{"100.100.100.100"}, []string{"tailnet.ts.net"})
+	if len(specs) != 2 || len(specs[1].DNSAddresses) != 1 || specs[1].DNSAddresses[0] != "100.100.100.100" {
+		t.Fatalf("expected DNS update to re-emit spec, got %+v", specs)
+	}
+	if len(specs[1].SearchDomains) != 1 || specs[1].SearchDomains[0] != "tailnet.ts.net" {
+		t.Fatalf("expected search domain propagated, got %+v", specs[1].SearchDomains)
+	}
+
+	// Empty LocalAddrs clears lastSpecKey and fires onTunClear
+	if err := r.Set(&router.Config{}); err != nil {
+		t.Fatalf("empty Set failed: %v", err)
+	}
+	if clears != 1 {
+		t.Fatalf("expected 1 clear event, got %d", clears)
+	}
+
+	// Re-applying identical config after clear MUST emit again
+	if err := r.Set(&router.Config{
+		LocalAddrs:  []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")},
+		Routes:      []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+		LocalRoutes: []netip.Prefix{netip.MustParsePrefix("192.168.3.0/24")},
+	}); err != nil {
+		t.Fatalf("re-apply Set failed: %v", err)
+	}
+	if len(specs) != 3 {
+		t.Fatalf("expected spec re-emitted after clear, got %d specs", len(specs))
+	}
+}

@@ -422,23 +422,21 @@ void NativeSessionEventTrampoline(
     const char* payload_json
 ) {
     uint64_t tagged = wglink::TagSessionHandle(proto, raw_handle);
-    napi_threadsafe_function tsfn = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_tsfn_mu);
-        auto it = g_session_tsfns.find(tagged);
-        if (it == g_session_tsfns.end()) {
-            return;
-        }
-        tsfn = it->second;
-    }
-    if (tsfn == nullptr) {
-        return;
-    }
     auto* payload = new SessionEventPayload{
         event_type ? event_type : "",
         payload_json ? payload_json : "{}",
     };
-    if (napi_call_threadsafe_function(tsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+    napi_status st = napi_closing;
+    {
+        // Hold g_tsfn_mu across the non-blocking enqueue so ReleaseSessionTsfn
+        // can never release the handle concurrently (zero UAF race).
+        std::lock_guard<std::mutex> lock(g_tsfn_mu);
+        auto it = g_session_tsfns.find(tagged);
+        if (it != g_session_tsfns.end() && it->second != nullptr) {
+            st = napi_call_threadsafe_function(it->second, payload, napi_tsfn_nonblocking);
+        }
+    }
+    if (st != napi_ok) {
         delete payload;
     }
 }

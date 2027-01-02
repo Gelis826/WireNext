@@ -51,6 +51,7 @@ typedef struct {
     char server_host[256];
     int32_t server_port;
     char server_path[256];
+    char protocol[32];
     char auth_group[128];
     char username[128];
     char password[256];
@@ -61,6 +62,11 @@ typedef struct {
     char virtual_ip[64];
     int allow_dtls;
     int prefill_auth_attempts;
+    int reconnect_requested;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t rx_packets;
+    uint64_t tx_packets;
 
     struct openconnect_info* vpninfo;
     pthread_t worker;
@@ -103,11 +109,36 @@ static int32_t g_physical_net_id = 0;
 
 static void emit_log(int32_t level, const char* msg) {
     if (!msg) return;
-    oc_log_cb_t cb = g_log_cb;
+    oc_log_cb_t cb = __atomic_load_n(&g_log_cb, __ATOMIC_ACQUIRE);
     if (!cb) return;
     char safe[512];
     oc_sanitize_error(msg, safe, sizeof(safe));
     cb(level, safe);
+}
+
+static void stats_handler_cb(void* privdata, const struct oc_stats* stats) {
+    oc_session_t* s = (oc_session_t*)privdata;
+    if (!s || !stats) return;
+    __atomic_store_n(&s->rx_bytes, stats->rx_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->tx_bytes, stats->tx_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->rx_packets, stats->rx_pkts, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->tx_packets, stats->tx_pkts, __ATOMIC_RELAXED);
+}
+
+static int json_get_string(const char* json, const char* key, char* out, size_t out_len) {
+    return oc_json_get_string(json, key, out, out_len);
+}
+
+static int json_get_bool(const char* json, const char* key, int default_val) {
+    return oc_json_get_bool(json, key, default_val);
+}
+
+static int json_get_int(const char* json, const char* key, int default_val) {
+    return oc_json_get_int(json, key, default_val);
+}
+
+static uint64_t json_get_uint64(const char* json, const char* key, uint64_t default_val) {
+    return oc_json_get_uint64(json, key, default_val);
 }
 
 static void emit_event(oc_session_t* s, const char* ev, const char* payload) {
@@ -119,87 +150,6 @@ static void emit_event(oc_session_t* s, const char* ev, const char* payload) {
     if (cb) {
         cb(h, ev, payload ? payload : "{}");
     }
-}
-
-/* Minimal JSON extractors (no external dependency) */
-static int json_get_string(const char* json, const char* key, char* out, size_t out_len) {
-    if (!json || !key || !out || out_len == 0) return 0;
-    out[0] = '\0';
-    char needle[128];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    const char* p = strstr(json, needle);
-    if (!p) return 0;
-    p += strlen(needle);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return 0;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != '"') return 0;
-    p++;
-    size_t j = 0;
-    while (*p && *p != '"' && j + 1 < out_len) {
-        if (*p == '\\' && p[1]) {
-            p++;
-            switch (*p) {
-                case 'n': out[j++] = '\n'; break;
-                case 'r': out[j++] = '\r'; break;
-                case 't': out[j++] = '\t'; break;
-                case '\\': out[j++] = '\\'; break;
-                case '"': out[j++] = '"'; break;
-                default: out[j++] = *p; break;
-            }
-            p++;
-        } else {
-            out[j++] = *p++;
-        }
-    }
-    out[j] = '\0';
-    return 1;
-}
-
-static int json_get_bool(const char* json, const char* key, int default_val) {
-    if (!json || !key) return default_val;
-    char needle[128];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    const char* p = strstr(json, needle);
-    if (!p) return default_val;
-    p += strlen(needle);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return default_val;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (strncmp(p, "true", 4) == 0) return 1;
-    if (strncmp(p, "false", 5) == 0) return 0;
-    return default_val;
-}
-
-static int json_get_int(const char* json, const char* key, int default_val) {
-    if (!json || !key) return default_val;
-    char needle[128];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    const char* p = strstr(json, needle);
-    if (!p) return default_val;
-    p += strlen(needle);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return default_val;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    return atoi(p);
-}
-
-static uint64_t json_get_uint64(const char* json, const char* key, uint64_t default_val) {
-    if (!json || !key) return default_val;
-    char needle[128];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    const char* p = strstr(json, needle);
-    if (!p) return default_val;
-    p += strlen(needle);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return default_val;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p < '0' || *p > '9') return default_val;
-    return (uint64_t)strtoull(p, NULL, 10);
 }
 
 static int cond_wait_timeout_ms(pthread_cond_t* cond, pthread_mutex_t* mu, int timeout_ms) {
@@ -283,7 +233,8 @@ static int validate_peer_cert_cb(void* privdata, const char* reason) {
     if (!hash || !hash[0]) {
         return -1;
     }
-    if (s->trusted_sha256[0] && strcasecmp(hash, s->trusted_sha256) == 0) {
+    /* Case-sensitive comparison: Base64 pin-sha256 fingerprints are case-sensitive. */
+    if (s->trusted_sha256[0] && strcmp(hash, s->trusted_sha256) == 0) {
         return 0;
     }
 
@@ -353,6 +304,11 @@ static int is_username_opt_name(const char* name) {
     return (strcasecmp(name, "username") == 0 || strcasecmp(name, "user") == 0);
 }
 
+static int is_authgroup_opt(const struct oc_auth_form* form, const struct oc_form_opt* opt) {
+    if (!form || !opt || !form->authgroup_opt) return 0;
+    return (opt == &form->authgroup_opt->form);
+}
+
 static void build_form_banner(const struct oc_auth_form* form, char* out, size_t out_len) {
     if (!out || out_len == 0) return;
     out[0] = '\0';
@@ -389,11 +345,11 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
         if (opt->flags & OC_FORM_OPT_IGNORE) continue;
         if (opt->type == OC_FORM_OPT_SELECT) {
-            if (!s->auth_group[0]) {
+            if (!is_authgroup_opt(form, opt) || !s->auth_group[0]) {
                 needs_prompt = 1;
             }
         } else if (opt->type == OC_FORM_OPT_TEXT) {
-            if (!s->username[0]) {
+            if (!is_username_opt_name(opt->name) || !s->username[0]) {
                 needs_prompt = 1;
             }
         } else if (opt->type == OC_FORM_OPT_PASSWORD) {
@@ -409,9 +365,9 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     if (!needs_prompt) {
         for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
             if (opt->flags & OC_FORM_OPT_IGNORE) continue;
-            if (opt->type == OC_FORM_OPT_SELECT && s->auth_group[0]) {
+            if (opt->type == OC_FORM_OPT_SELECT && is_authgroup_opt(form, opt) && s->auth_group[0]) {
                 openconnect_set_option_value(opt, s->auth_group);
-            } else if (opt->type == OC_FORM_OPT_TEXT && s->username[0]) {
+            } else if (opt->type == OC_FORM_OPT_TEXT && is_username_opt_name(opt->name) && s->username[0]) {
                 openconnect_set_option_value(opt, s->username);
             } else if (opt->type == OC_FORM_OPT_PASSWORD && s->password[0]) {
                 openconnect_set_option_value(opt, s->password);
@@ -456,11 +412,12 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
         if (opt->type == OC_FORM_OPT_HIDDEN) continue;
         const char* kind = "text";
         const char* default_val = "";
+        int is_group = (opt->type == OC_FORM_OPT_SELECT && is_authgroup_opt(form, opt));
         if (opt->type == OC_FORM_OPT_PASSWORD) {
             kind = "password";
         } else if (opt->type == OC_FORM_OPT_SELECT) {
             kind = "select";
-            if (s->auth_group[0]) default_val = s->auth_group;
+            if (is_group && s->auth_group[0]) default_val = s->auth_group;
             else if (opt->_value && opt->_value[0]) default_val = opt->_value;
         } else if (opt->type == OC_FORM_OPT_TOKEN) {
             kind = "token";
@@ -474,10 +431,11 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
         oc_json_escape(opt->label ? opt->label : "", esc_label, sizeof(esc_label));
         oc_json_escape(default_val, esc_def, sizeof(esc_def));
         if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                           "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s,\"defaultValue\":\"%s\"",
+                           "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s,\"isAuthGroup\":%s,\"defaultValue\":\"%s\"",
                            first_field ? "" : ",",
                            esc_name, esc_label, kind,
                            (opt->flags & OC_FORM_OPT_SECOND_AUTH) ? "true" : "false",
+                           is_group ? "true" : "false",
                            esc_def) != 0) {
             goto serialize_fail;
         }
@@ -543,7 +501,7 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
         if (opt->flags & OC_FORM_OPT_IGNORE) continue;
         if (!opt->name) continue;
         char val[256];
-        if (changed_group && opt->type != OC_FORM_OPT_SELECT) {
+        if (changed_group && !is_authgroup_opt(form, opt)) {
             continue;
         }
         if (json_get_string(resp_copy, opt->name, val, sizeof(val))) {
@@ -560,7 +518,7 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
             }
             if (!missing_username) {
                 openconnect_set_option_value(opt, val);
-                if (opt->type == OC_FORM_OPT_SELECT && val[0]) {
+                if (opt->type == OC_FORM_OPT_SELECT && is_authgroup_opt(form, opt) && val[0]) {
                     snprintf(s->auth_group, sizeof(s->auth_group), "%s", val);
                 }
             }
@@ -598,8 +556,6 @@ serialize_fail:
 
 static int emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info* info) {
     if (!info) return -1;
-    char payload[4096];
-    size_t pos = 0;
     int mtu = (info->mtu >= 576 && info->mtu <= 1500) ? info->mtu : 1400;
     int has_v4 = (info->addr && info->addr[0]);
     int has_v6 = (info->addr6 && info->addr6[0]);
@@ -613,17 +569,21 @@ static int emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info* 
         snprintf(s->virtual_ip, sizeof(s->virtual_ip), "%s", info->addr6);
     }
 
-    if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                       "{\"sessionName\":\"WireNext-OC\",\"addresses\":[") != 0) {
+    oc_dyn_buf_t db;
+    if (oc_dyn_init(&db, 4096, 131072) != 0) {
         return -1;
+    }
+    if (oc_dyn_appendf(&db, "{\"sessionName\":\"WireNext-OC\",\"addresses\":[") != 0) {
+        goto fail;
     }
     int addr_count = 0;
     if (has_v4) {
         int prefix = oc_netmask_to_prefix(info->netmask);
-        if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                           "{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":false}",
-                           info->addr, prefix) != 0) {
-            return -1;
+        char esc_ip[128];
+        oc_json_escape(info->addr, esc_ip, sizeof(esc_ip));
+        if (oc_dyn_appendf(&db, "{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":false}",
+                           esc_ip, prefix) != 0) {
+            goto fail;
         }
         addr_count++;
     }
@@ -634,94 +594,118 @@ static int emit_tun_spec_from_ip_info(oc_session_t* s, const struct oc_ip_info* 
         char* slash = strchr(addr6_copy, '/');
         if (slash) {
             *slash = '\0';
-            prefix6 = atoi(slash + 1);
-            if (prefix6 < 0 || prefix6 > 128) prefix6 = 128;
+            prefix6 = oc_ipv6_netmask_to_prefix(slash + 1);
+        } else if (info->netmask6 && info->netmask6[0]) {
+            prefix6 = oc_ipv6_netmask_to_prefix(info->netmask6);
         }
-        if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                           "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":true}",
-                           addr_count > 0 ? "," : "", addr6_copy, prefix6) != 0) {
-            return -1;
+        char esc_ip6[192];
+        oc_json_escape(addr6_copy, esc_ip6, sizeof(esc_ip6));
+        if (oc_dyn_appendf(&db, "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":true}",
+                           addr_count > 0 ? "," : "", esc_ip6, prefix6) != 0) {
+            goto fail;
         }
     }
 
-    if (oc_buf_appendf(payload, sizeof(payload), &pos, "],\"routes\":[") != 0) {
-        return -1;
+    if (oc_dyn_appendf(&db, "],\"routes\":[") != 0) {
+        goto fail;
     }
     int rt_count = 0;
     if (info->split_includes) {
         for (struct oc_split_include* r = info->split_includes; r; r = r->next) {
             if (!r->route) continue;
-            char rc[128];
-            snprintf(rc, sizeof(rc), "%s", r->route);
-            char* sl = strchr(rc, '/');
-            int pref = 32;
-            int is6 = (strchr(rc, ':') != NULL);
-            if (sl) {
-                *sl = '\0';
-                pref = is6 ? atoi(sl + 1) : oc_netmask_to_prefix(sl + 1);
-            } else {
-                pref = is6 ? 128 : 32;
-            }
-            if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                               "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":false}",
-                               rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false") != 0) {
-                return -1;
+            char rc[128], esc_rc[192];
+            int pref = 32, is6 = 0;
+            if (oc_parse_split_route(r->route, rc, sizeof(rc), &pref, &is6) != 0) continue;
+            oc_json_escape(rc, esc_rc, sizeof(esc_rc));
+            if (oc_dyn_appendf(&db, "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":false}",
+                               rt_count > 0 ? "," : "", esc_rc, pref, is6 ? "true" : "false") != 0) {
+                goto fail;
             }
             rt_count++;
         }
-    } else if (has_v4) {
-        if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                           "{\"address\":\"0.0.0.0\",\"prefixLength\":0,\"ipv6\":false,\"excluded\":false}") != 0) {
-            return -1;
+    } else {
+        if (has_v4) {
+            if (oc_dyn_appendf(&db, "{\"address\":\"0.0.0.0\",\"prefixLength\":0,\"ipv6\":false,\"excluded\":false}") != 0) {
+                goto fail;
+            }
+            rt_count++;
         }
-        rt_count++;
+        if (has_v6) {
+            if (oc_dyn_appendf(&db, "%s{\"address\":\"::\",\"prefixLength\":0,\"ipv6\":true,\"excluded\":false}",
+                               rt_count > 0 ? "," : "") != 0) {
+                goto fail;
+            }
+            rt_count++;
+        }
     }
     if (info->split_excludes) {
         for (struct oc_split_include* r = info->split_excludes; r; r = r->next) {
             if (!r->route) continue;
-            char rc[128];
-            snprintf(rc, sizeof(rc), "%s", r->route);
-            char* sl = strchr(rc, '/');
-            int pref = 32;
-            int is6 = (strchr(rc, ':') != NULL);
-            if (sl) {
-                *sl = '\0';
-                pref = is6 ? atoi(sl + 1) : oc_netmask_to_prefix(sl + 1);
-            }
-            if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                               "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":true}",
-                               rt_count > 0 ? "," : "", rc, pref, is6 ? "true" : "false") != 0) {
-                return -1;
+            char rc[128], esc_rc[192];
+            int pref = 32, is6 = 0;
+            if (oc_parse_split_route(r->route, rc, sizeof(rc), &pref, &is6) != 0) continue;
+            oc_json_escape(rc, esc_rc, sizeof(esc_rc));
+            if (oc_dyn_appendf(&db, "%s{\"address\":\"%s\",\"prefixLength\":%d,\"ipv6\":%s,\"excluded\":true}",
+                               rt_count > 0 ? "," : "", esc_rc, pref, is6 ? "true" : "false") != 0) {
+                goto fail;
             }
             rt_count++;
         }
     }
 
-    if (oc_buf_appendf(payload, sizeof(payload), &pos, "],\"dnsAddresses\":[") != 0) {
-        return -1;
+    if (oc_dyn_appendf(&db, "],\"dnsAddresses\":[") != 0) {
+        goto fail;
     }
     int dns_count = 0;
     for (int i = 0; i < 3; i++) {
         if (info->dns[i] && info->dns[i][0]) {
-            if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                               "%s\"%s\"", dns_count > 0 ? "," : "", info->dns[i]) != 0) {
-                return -1;
+            char esc_dns[192];
+            oc_json_escape(info->dns[i], esc_dns, sizeof(esc_dns));
+            if (oc_dyn_appendf(&db, "%s\"%s\"", dns_count > 0 ? "," : "", esc_dns) != 0) {
+                goto fail;
             }
             dns_count++;
         }
     }
 
-    char esc_dom[256];
-    oc_json_escape(info->domain ? info->domain : "", esc_dom, sizeof(esc_dom));
-    if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                       "],\"searchDomains\":[%s%s%s],\"mtu\":%d,\"allowIpv4\":%s,\"allowIpv6\":%s}",
-                       esc_dom[0] ? "\"" : "", esc_dom, esc_dom[0] ? "\"" : "",
-                       mtu, has_v4 ? "true" : "false", has_v6 ? "true" : "false") != 0) {
-        return -1;
+    if (oc_dyn_appendf(&db, "],\"searchDomains\":[") != 0) {
+        goto fail;
+    }
+    if (info->domain && info->domain[0]) {
+        const char* p = info->domain;
+        int dom_count = 0;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') p++;
+            if (!*p) break;
+            const char* start = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';') p++;
+            size_t len = (size_t)(p - start);
+            if (len > 0) {
+                char dom[256], esc_dom[320];
+                if (len >= sizeof(dom)) len = sizeof(dom) - 1;
+                memcpy(dom, start, len);
+                dom[len] = '\0';
+                oc_json_escape(dom, esc_dom, sizeof(esc_dom));
+                if (oc_dyn_appendf(&db, "%s\"%s\"", dom_count > 0 ? "," : "", esc_dom) != 0) {
+                    goto fail;
+                }
+                dom_count++;
+            }
+        }
     }
 
-    emit_event(s, "tun_spec_ready", payload);
+    if (oc_dyn_appendf(&db, "],\"mtu\":%d,\"allowIpv4\":%s,\"allowIpv6\":%s}",
+                       mtu, has_v4 ? "true" : "false", has_v6 ? "true" : "false") != 0) {
+        goto fail;
+    }
+
+    emit_event(s, "tun_spec_ready", db.data);
+    oc_dyn_free(&db);
     return 0;
+
+fail:
+    oc_dyn_free(&db);
+    return -1;
 }
 
 static void* worker_main(void* arg) {
@@ -823,7 +807,36 @@ static void* worker_main(void* arg) {
     }
 
     set_state(s, OC_STATE_CONNECTED);
-    (void)openconnect_mainloop(s->vpninfo, 60, 10);
+    while (!s->stopping) {
+        int ml_rc = openconnect_mainloop(s->vpninfo, 60, 10);
+        pthread_mutex_lock(&s->mu);
+        int want_reconnect = s->reconnect_requested && !s->stopping;
+        s->reconnect_requested = 0;
+        pthread_mutex_unlock(&s->mu);
+        if (s->stopping) {
+            break;
+        }
+        if (want_reconnect || ml_rc == -EAGAIN) {
+            set_state(s, OC_STATE_RECONNECTING);
+            /* If network is temporarily gone, wait until physicalNetId > 0 or stop. */
+            pthread_mutex_lock(&s->mu);
+            while (!s->stopping && __atomic_load_n(&g_physical_net_id, __ATOMIC_ACQUIRE) <= 0) {
+                cond_wait_timeout_ms(&s->cond, &s->mu, 1000);
+            }
+            int stop_now = s->stopping;
+            pthread_mutex_unlock(&s->mu);
+            if (stop_now) break;
+            if (openconnect_make_cstp_connection(s->vpninfo) == 0) {
+                if (s->allow_dtls) {
+                    (void)openconnect_setup_dtls(s->vpninfo, 60);
+                }
+                set_state(s, OC_STATE_CONNECTED);
+                continue;
+            }
+            emit_log(5, "OpenConnect reconnect failed, exiting mainloop");
+        }
+        break;
+    }
 
     if (!s->stopping) {
         set_state(s, OC_STATE_DISCONNECTED);
@@ -833,7 +846,7 @@ static void* worker_main(void* arg) {
 }
 
 void oc_set_log_cb(oc_log_cb_t cb) {
-    g_log_cb = cb;
+    __atomic_store_n(&g_log_cb, cb, __ATOMIC_RELEASE);
 }
 
 char* oc_engine_version(void) {
@@ -849,6 +862,17 @@ void oc_free_string(char* p) {
 
 void oc_set_physical_net_id(int32_t net_id) {
     __atomic_store_n(&g_physical_net_id, net_id, __ATOMIC_RELEASE);
+    if (net_id > 0) {
+        pthread_mutex_lock(&g_mgr_mu);
+        for (int i = 0; i < MAX_SESSIONS; i++) {
+            if (g_sessions[i].in_use) {
+                pthread_mutex_lock(&g_sessions[i].mu);
+                pthread_cond_broadcast(&g_sessions[i].cond);
+                pthread_mutex_unlock(&g_sessions[i].mu);
+            }
+        }
+        pthread_mutex_unlock(&g_mgr_mu);
+    }
 }
 
 void oc_trim_memory(void) {
@@ -943,6 +967,12 @@ char* oc_prepare_session(const char* secret_text, const char* options_json) {
     s->server_port = port;
     snprintf(s->server_path, sizeof(s->server_path), "%s", path);
     snprintf(s->server_url, sizeof(s->server_url), "%s://%s:%d%s", scheme, host, port, path);
+    char proto_raw[32];
+    if (json_get_string(secret_text, "protocol", proto_raw, sizeof(proto_raw))) {
+        snprintf(s->protocol, sizeof(s->protocol), "%s", oc_normalize_protocol(proto_raw));
+    } else {
+        snprintf(s->protocol, sizeof(s->protocol), "anyconnect");
+    }
     s->allow_dtls = json_get_bool(secret_text, "allowDtls", 1);
     json_get_string(secret_text, "authGroup", s->auth_group, sizeof(s->auth_group));
     json_get_string(secret_text, "username", s->username, sizeof(s->username));
@@ -982,11 +1012,14 @@ char* oc_prepare_session(const char* secret_text, const char* options_json) {
         cleanup_temp_files(s);
         pthread_mutex_destroy(&s->mu);
         pthread_cond_destroy(&s->cond);
+        pthread_mutex_lock(&g_mgr_mu);
         s->in_use = 0;
+        pthread_mutex_unlock(&g_mgr_mu);
         return strdup("{\"ok\":false,\"handle\":0,\"udpFds\":[],\"mode\":\"dynamic_tun\",\"error\":\"初始化 OpenConnect 失败\"}");
     }
 
-    openconnect_set_protocol(s->vpninfo, "anyconnect");
+    openconnect_set_protocol(s->vpninfo, s->protocol[0] ? s->protocol : "anyconnect");
+    openconnect_set_stats_handler(s->vpninfo, stats_handler_cb);
     openconnect_set_protect_socket_handler(s->vpninfo, protect_socket_cb);
     openconnect_parse_url(s->vpninfo, s->server_url);
     if (s->cert_file[0]) {
@@ -1125,7 +1158,8 @@ int32_t oc_confirm_server_cert(uint64_t handle, const char* sha256_or_scoped, in
         pthread_mutex_unlock(&s->mu);
         return -4; /* missing or mismatched challengeId */
     }
-    if (s->waiting_cert_hash[0] == '\0' || strcasecmp(hash_only, s->waiting_cert_hash) != 0) {
+    /* Case-sensitive comparison: Base64 pin-sha256 fingerprints are case-sensitive. */
+    if (s->waiting_cert_hash[0] == '\0' || strcmp(hash_only, s->waiting_cert_hash) != 0) {
         pthread_mutex_unlock(&s->mu);
         return -5; /* SHA-256 fingerprint mismatch */
     }
@@ -1143,9 +1177,16 @@ int32_t oc_reconnect_session(uint64_t handle) {
     pthread_mutex_lock(&g_mgr_mu);
     oc_session_t* s = find_session_locked(handle);
     pthread_mutex_unlock(&g_mgr_mu);
-    if (!s || s->cmd_fd < 0) return -1;
-    char cmd = OC_CMD_STATS;
-    (void)write(s->cmd_fd, &cmd, 1);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->mu);
+    s->reconnect_requested = 1;
+    int cmd_fd = s->cmd_fd;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    if (cmd_fd >= 0) {
+        char cmd = OC_CMD_PAUSE;
+        (void)write(cmd_fd, &cmd, 1);
+    }
     return 0;
 }
 
@@ -1165,7 +1206,18 @@ char* oc_get_stats(uint64_t handle) {
     oc_json_escape(s->virtual_ip, esc_vip, sizeof(esc_vip));
     oc_json_escape(s->server_host, esc_ep, sizeof(esc_ep));
     int port = s->server_port;
+    int cmd_fd = s->cmd_fd;
     pthread_mutex_unlock(&s->mu);
+
+    if (st == OC_STATE_CONNECTED && cmd_fd >= 0) {
+        char cmd = OC_CMD_STATS;
+        (void)write(cmd_fd, &cmd, 1);
+    }
+
+    uint64_t rx_b = __atomic_load_n(&s->rx_bytes, __ATOMIC_RELAXED);
+    uint64_t tx_b = __atomic_load_n(&s->tx_bytes, __ATOMIC_RELAXED);
+    uint64_t rx_p = __atomic_load_n(&s->rx_packets, __ATOMIC_RELAXED);
+    uint64_t tx_p = __atomic_load_n(&s->tx_packets, __ATOMIC_RELAXED);
 
     int64_t uptime = (st == OC_STATE_CONNECTED && conn_at > 0) ? ((int64_t)time(NULL) - conn_at) : 0;
     if (uptime < 0) uptime = 0;
@@ -1174,18 +1226,23 @@ char* oc_get_stats(uint64_t handle) {
     if (!out) return strdup("{\"ok\":false,\"state\":0}");
     snprintf(out, 1536,
              "{\"protocol\":5,\"state\":%d,\"stateName\":\"%s\",\"errorCode\":0,"
-             "\"errorMessage\":\"%s\",\"rxBytes\":0,\"txBytes\":0,\"rxPackets\":0,\"txPackets\":0,"
-             "\"rxDrops\":0,\"txDrops\":0,\"decryptErrors\":0,\"handshakes\":0,"
-             "\"lastHandshakeSec\":0,\"connectedAtSec\":%lld,\"uptimeSec\":%lld,"
+             "\"errorMessage\":\"%s\",\"rxBytes\":%llu,\"txBytes\":%llu,\"rxPackets\":%llu,\"txPackets\":%llu,"
+             "\"rxDrops\":0,\"txDrops\":0,\"decryptErrors\":0,\"handshakes\":%d,"
+             "\"lastHandshakeSec\":%lld,\"connectedAtSec\":%lld,\"uptimeSec\":%lld,"
              "\"peerCount\":1,\"endpointResolved\":\"%s:%d\",\"rttMs\":-1,"
              "\"virtualIp\":\"%s\",\"activeTunnelId\":\"\"}",
              st,
              st == OC_STATE_CONNECTED ? "connected" :
                (st == OC_STATE_CONNECTING ? "connecting" :
+               (st == OC_STATE_RECONNECTING ? "reconnecting" :
                (st == OC_STATE_PREPARING ? "preparing" :
                (st == OC_STATE_FAILED ? "failed" :
-               (st == OC_STATE_STOPPING ? "stopping" : "disconnected")))),
+               (st == OC_STATE_STOPPING ? "stopping" : "disconnected"))))),
              esc_err,
+             (unsigned long long)rx_b, (unsigned long long)tx_b,
+             (unsigned long long)rx_p, (unsigned long long)tx_p,
+             st == OC_STATE_CONNECTED ? 1 : 0,
+             (long long)conn_at,
              (long long)conn_at, (long long)uptime,
              esc_ep, port, esc_vip);
     return out;

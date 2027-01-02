@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub type SessionEventCallback =
@@ -202,6 +203,16 @@ pub struct UnifiedStats {
     pub mesh_peers: Vec<MeshPeerInfo>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CachedEtStats {
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    tx_packets: u64,
+    rtt_ms: i64,
+    mesh_peers: Vec<MeshPeerInfo>,
+}
+
 struct SharedState {
     handle: u64,
     state: AtomicI32,
@@ -214,6 +225,8 @@ struct SharedState {
     event_cb: AtomicPtr<()>,
     mtu: u16,
     last_routes: Mutex<Vec<String>>,
+    cached_stats: Mutex<CachedEtStats>,
+    refresh_notify: Arc<Notify>,
     tun_attached: AtomicBool,
     tun_ready: AtomicBool,
     tun_failed: AtomicBool,
@@ -233,6 +246,8 @@ impl SharedState {
             event_cb: AtomicPtr::new(std::ptr::null_mut()),
             mtu,
             last_routes: Mutex::new(Vec::new()),
+            cached_stats: Mutex::new(CachedEtStats::default()),
+            refresh_notify: Arc::new(Notify::new()),
             tun_attached: AtomicBool::new(false),
             tun_ready: AtomicBool::new(false),
             tun_failed: AtomicBool::new(false),
@@ -522,18 +537,7 @@ impl EasyTierSession {
                                     _ => {}
                                 },
                                 Err(RecvError::Lagged(_)) => {
-                                    let vip = shared
-                                        .virtual_ip
-                                        .lock()
-                                        .map(|g| g.clone())
-                                        .unwrap_or_default();
-                                    if !vip.is_empty() {
-                                        let routes =
-                                            collect_routes_for(&manager, id, &fallback_routes).await;
-                                        if update_last_routes_if_changed(&shared, &routes) {
-                                            shared.emit_tun_spec(&vip, &routes);
-                                        }
-                                    }
+                                    refresh_snapshot_and_tun(&shared, &manager, id, &fallback_routes).await;
                                 }
                                 Err(RecvError::Closed) => break,
                             }
@@ -541,6 +545,29 @@ impl EasyTierSession {
                     });
                 });
             }
+        }
+
+        // Background async stats refresher so et_get_stats() NEVER calls rt.block_on()
+        // on the ArkTS main thread (eliminates AppFreeze risk).
+        {
+            let shared = Arc::clone(&self.shared);
+            let manager = Arc::clone(&self.manager);
+            let fallback_routes = self.manual_routes.clone();
+            let _ = with_runtime(|rt, _| {
+                rt.spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                    while !shared.stop_flag.load(Ordering::SeqCst) {
+                        tokio::select! {
+                            _ = ticker.tick() => {},
+                            _ = shared.refresh_notify.notified() => {},
+                        }
+                        if shared.stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        refresh_snapshot_and_tun(&shared, &manager, id, &fallback_routes).await;
+                    }
+                });
+            });
         }
 
         Ok(())
@@ -575,140 +602,29 @@ impl EasyTierSession {
     pub fn reconnect(&self) {
         let _ = ohos_netconn::refresh_physical_network();
         self.shared.set_state(TunnelState::Reconnecting);
+        self.shared.refresh_notify.notify_one();
     }
 
+    /// Non-blocking snapshot read: NEVER executes `rt.block_on()` on the caller thread.
     pub fn stats(&self) -> UnifiedStats {
-        let state_val = self.shared.state.load(Ordering::SeqCst);
-        let mut rx_bytes = 0u64;
-        let mut tx_bytes = 0u64;
-        let mut rx_packets = 0u64;
-        let mut tx_packets = 0u64;
-        let mut min_rtt = -1i64;
-        let mut mesh_peers: Vec<MeshPeerInfo> = Vec::new();
-        let mut vip = self
+        let vip = self
             .shared
             .virtual_ip
-            .lock()
+            .try_lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let mut err_msg = self
+        let err_msg = self
             .shared
             .error_message
-            .lock()
+            .try_lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-
-        if let Some(id) = self.instance_id {
-            if let Some(Ok(infos)) =
-                with_runtime(|rt, mgr| rt.block_on(mgr.collect_network_infos()))
-            {
-                if let Some(info) = infos.get(&id) {
-                    if let Some(ref e) = info.error_msg {
-                        if !e.is_empty() {
-                            err_msg = sanitize_runtime_error(e);
-                        }
-                    }
-                    if let Some(ref my) = info.my_node_info {
-                        if let Some(ref inet) = my.virtual_ipv4 {
-                            vip = inet.to_string();
-                            if let Ok(mut g) = self.shared.virtual_ip.lock() {
-                                *g = vip.clone();
-                            }
-                        }
-                    }
-                    // Aggregate peer connection stats
-                    let mut conn_map: HashMap<u32, (u64, u64, u64, u64, i64, String, bool)> =
-                        HashMap::new();
-                    for peer in &info.peers {
-                        let has_direct = !peer.directly_connected_conns.is_empty();
-                        let mut p_rx = 0u64;
-                        let mut p_tx = 0u64;
-                        let mut p_rxp = 0u64;
-                        let mut p_txp = 0u64;
-                        let mut p_lat = -1i64;
-                        let mut p_proto = String::new();
-                        for conn in &peer.conns {
-                            if let Some(ref st) = conn.stats {
-                                p_rx = p_rx.saturating_add(st.rx_bytes);
-                                p_tx = p_tx.saturating_add(st.tx_bytes);
-                                p_rxp = p_rxp.saturating_add(st.rx_packets);
-                                p_txp = p_txp.saturating_add(st.tx_packets);
-                                if st.latency_us > 0 {
-                                    let ms = (st.latency_us / 1000).max(1) as i64;
-                                    if p_lat < 0 || ms < p_lat {
-                                        p_lat = ms;
-                                    }
-                                }
-                            }
-                            if p_proto.is_empty() {
-                                if let Some(ref t) = conn.tunnel {
-                                    p_proto = t.tunnel_type.clone();
-                                }
-                            }
-                        }
-                        rx_bytes = rx_bytes.saturating_add(p_rx);
-                        tx_bytes = tx_bytes.saturating_add(p_tx);
-                        rx_packets = rx_packets.saturating_add(p_rxp);
-                        tx_packets = tx_packets.saturating_add(p_txp);
-                        if p_lat > 0 && (min_rtt < 0 || p_lat < min_rtt) {
-                            min_rtt = p_lat;
-                        }
-                        conn_map.insert(
-                            peer.peer_id,
-                            (p_rx, p_tx, p_rxp, p_txp, p_lat, p_proto, has_direct),
-                        );
-                    }
-
-                    for route in &info.routes {
-                        let (prx, ptx, _, _, plat, pproto, has_direct) = conn_map
-                            .get(&route.peer_id)
-                            .cloned()
-                            .unwrap_or((0, 0, 0, 0, -1, String::new(), false));
-                        let latency_ms = if plat >= 0 {
-                            plat
-                        } else if route.path_latency > 0 {
-                            route.path_latency as i64
-                        } else {
-                            -1
-                        };
-                        let peer_vip = route
-                            .ipv4_addr
-                            .as_ref()
-                            .map(|inet| inet.to_string())
-                            .unwrap_or_default();
-                        let is_pub = route
-                            .feature_flag
-                            .as_ref()
-                            .map(|f| f.is_public_server)
-                            .unwrap_or(false);
-                        mesh_peers.push(MeshPeerInfo {
-                            peer_id: route.peer_id as u64,
-                            hostname: route.hostname.clone(),
-                            virtual_ip: peer_vip,
-                            latency_ms,
-                            conn_type: classify_conn_type(route.cost, has_direct),
-                            tunnel_proto: pproto,
-                            rx_bytes: prx,
-                            tx_bytes: ptx,
-                            proxy_cidrs: route.proxy_cidrs.clone(),
-                            is_public_server: is_pub,
-                        });
-                    }
-
-                    let cur = TunnelState::from_i32(self.shared.state.load(Ordering::SeqCst));
-                    let next = compute_et_effective_state(
-                        cur,
-                        info.running,
-                        self.shared.tun_ready.load(Ordering::Acquire),
-                        self.shared.tun_failed.load(Ordering::Acquire),
-                        !mesh_peers.is_empty() || !vip.is_empty(),
-                    );
-                    if next != cur {
-                        self.shared.set_state(next);
-                    }
-                }
-            }
-        }
+        let cached = self
+            .shared
+            .cached_stats
+            .try_lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
 
         let effective_state = TunnelState::from_i32(self.shared.state.load(Ordering::SeqCst));
         let connected_at = self.shared.connected_at_sec.load(Ordering::SeqCst);
@@ -721,7 +637,7 @@ impl EasyTierSession {
         let ep = self
             .shared
             .endpoint_resolved
-            .lock()
+            .try_lock()
             .map(|g| g.clone())
             .unwrap_or_default();
 
@@ -731,10 +647,10 @@ impl EasyTierSession {
             state_name: effective_state.as_str().to_string(),
             error_code: self.shared.error_code.load(Ordering::SeqCst),
             error_message: err_msg,
-            rx_bytes,
-            tx_bytes,
-            rx_packets,
-            tx_packets,
+            rx_bytes: cached.rx_bytes,
+            tx_bytes: cached.tx_bytes,
+            rx_packets: cached.rx_packets,
+            tx_packets: cached.tx_packets,
             rx_drops: 0,
             tx_drops: 0,
             decrypt_errors: 0,
@@ -746,17 +662,18 @@ impl EasyTierSession {
             last_handshake_sec: connected_at,
             connected_at_sec: connected_at,
             uptime_sec: uptime,
-            peer_count: mesh_peers.len(),
+            peer_count: cached.mesh_peers.len(),
             endpoint_resolved: ep,
-            rtt_ms: min_rtt,
+            rtt_ms: if cached.mesh_peers.is_empty() { -1 } else { cached.rtt_ms },
             virtual_ip: vip,
-            mesh_peers,
+            mesh_peers: cached.mesh_peers,
         }
     }
 
     pub fn stop(&mut self) {
         self.shared.set_state(TunnelState::Stopping);
         self.shared.stop_flag.store(true, Ordering::SeqCst);
+        self.shared.refresh_notify.notify_waiters();
         if let Some(id) = self.instance_id.take() {
             let _ = with_runtime(|rt, mgr| {
                 let _ = rt.block_on(mgr.delete_network_instances([id]));
@@ -771,6 +688,175 @@ impl EasyTierSession {
 impl Drop for EasyTierSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+async fn refresh_snapshot_and_tun(
+    shared: &Arc<SharedState>,
+    manager: &Arc<NativeInstanceManager>,
+    id: Uuid,
+    fallback_routes: &[String],
+) {
+    let Ok(infos) = manager.collect_network_infos().await else {
+        return;
+    };
+    let Some(info) = infos.get(&id) else {
+        // Instance disappeared while not stopping -> clear tun_ready and report Disconnected.
+        if !shared.stop_flag.load(Ordering::SeqCst) {
+            shared.tun_ready.store(false, Ordering::Release);
+            let cur = TunnelState::from_i32(shared.state.load(Ordering::SeqCst));
+            if cur == TunnelState::Connected || cur == TunnelState::Reconnecting {
+                shared.set_state(TunnelState::Disconnected);
+            }
+        }
+        return;
+    };
+
+    if let Some(ref e) = info.error_msg {
+        if !e.is_empty() {
+            let safe = sanitize_runtime_error(e);
+            if let Ok(mut g) = shared.error_message.lock() {
+                *g = safe;
+            }
+        }
+    }
+
+    let mut vip = shared
+        .virtual_ip
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut vip_updated = false;
+    if let Some(ref my) = info.my_node_info {
+        if let Some(ref inet) = my.virtual_ipv4 {
+            let next_vip = inet.to_string();
+            if next_vip != vip {
+                vip = next_vip;
+                vip_updated = true;
+                if let Ok(mut g) = shared.virtual_ip.lock() {
+                    *g = vip.clone();
+                }
+            }
+        }
+    }
+
+    let mut rx_bytes = 0u64;
+    let mut tx_bytes = 0u64;
+    let mut rx_packets = 0u64;
+    let mut tx_packets = 0u64;
+    let mut min_rtt = -1i64;
+    let mut conn_map: HashMap<u32, (u64, u64, u64, u64, i64, String, bool)> = HashMap::new();
+    for peer in &info.peers {
+        let has_direct = !peer.directly_connected_conns.is_empty();
+        let mut p_rx = 0u64;
+        let mut p_tx = 0u64;
+        let mut p_rxp = 0u64;
+        let mut p_txp = 0u64;
+        let mut p_lat = -1i64;
+        let mut p_proto = String::new();
+        for conn in &peer.conns {
+            if let Some(ref st) = conn.stats {
+                p_rx = p_rx.saturating_add(st.rx_bytes);
+                p_tx = p_tx.saturating_add(st.tx_bytes);
+                p_rxp = p_rxp.saturating_add(st.rx_packets);
+                p_txp = p_txp.saturating_add(st.tx_packets);
+                if st.latency_us > 0 {
+                    let ms = (st.latency_us / 1000).max(1) as i64;
+                    if p_lat < 0 || ms < p_lat {
+                        p_lat = ms;
+                    }
+                }
+            }
+            if p_proto.is_empty() {
+                if let Some(ref t) = conn.tunnel {
+                    p_proto = t.tunnel_type.clone();
+                }
+            }
+        }
+        rx_bytes = rx_bytes.saturating_add(p_rx);
+        tx_bytes = tx_bytes.saturating_add(p_tx);
+        rx_packets = rx_packets.saturating_add(p_rxp);
+        tx_packets = tx_packets.saturating_add(p_txp);
+        if p_lat > 0 && (min_rtt < 0 || p_lat < min_rtt) {
+            min_rtt = p_lat;
+        }
+        conn_map.insert(
+            peer.peer_id,
+            (p_rx, p_tx, p_rxp, p_txp, p_lat, p_proto, has_direct),
+        );
+    }
+
+    let mut mesh_peers: Vec<MeshPeerInfo> = Vec::new();
+    let mut routes = fallback_routes.to_vec();
+    for route in &info.routes {
+        push_route_cidrs(&mut routes, route);
+        let (prx, ptx, _, _, plat, pproto, has_direct) = conn_map
+            .get(&route.peer_id)
+            .cloned()
+            .unwrap_or((0, 0, 0, 0, -1, String::new(), false));
+        let latency_ms = if plat >= 0 {
+            plat
+        } else if route.path_latency > 0 {
+            route.path_latency as i64
+        } else {
+            -1
+        };
+        let peer_vip = route
+            .ipv4_addr
+            .as_ref()
+            .map(|inet| inet.to_string())
+            .unwrap_or_default();
+        let is_pub = route
+            .feature_flag
+            .as_ref()
+            .map(|f| f.is_public_server)
+            .unwrap_or(false);
+        mesh_peers.push(MeshPeerInfo {
+            peer_id: route.peer_id as u64,
+            hostname: route.hostname.clone(),
+            virtual_ip: peer_vip,
+            latency_ms,
+            conn_type: classify_conn_type(route.cost, has_direct),
+            tunnel_proto: pproto,
+            rx_bytes: prx,
+            tx_bytes: ptx,
+            proxy_cidrs: route.proxy_cidrs.clone(),
+            is_public_server: is_pub,
+        });
+    }
+    normalize_routes(&mut routes);
+
+    if !vip.is_empty() && (vip_updated || update_last_routes_if_changed(shared, &routes)) {
+        if let Ok(mut lr) = shared.last_routes.lock() {
+            *lr = routes.clone();
+        }
+        shared.emit_tun_spec(&vip, &routes);
+    }
+
+    if let Ok(mut g) = shared.cached_stats.lock() {
+        *g = CachedEtStats {
+            rx_bytes,
+            tx_bytes,
+            rx_packets,
+            tx_packets,
+            rtt_ms: min_rtt,
+            mesh_peers: mesh_peers.clone(),
+        };
+    }
+
+    if !info.running {
+        shared.tun_ready.store(false, Ordering::Release);
+    }
+    let cur = TunnelState::from_i32(shared.state.load(Ordering::SeqCst));
+    let next = compute_et_effective_state(
+        cur,
+        info.running,
+        shared.tun_ready.load(Ordering::Acquire),
+        shared.tun_failed.load(Ordering::Acquire),
+        !mesh_peers.is_empty() || !vip.is_empty(),
+    );
+    if next != cur {
+        shared.set_state(next);
     }
 }
 
@@ -863,6 +949,9 @@ pub fn compute_et_effective_state(
     if tun_failed {
         return TunnelState::Failed;
     }
+    if !running && matches!(current, TunnelState::Connected | TunnelState::Reconnecting) {
+        return TunnelState::Disconnected;
+    }
     if running && tun_ready && has_peer_or_vip {
         return TunnelState::Connected;
     }
@@ -913,6 +1002,14 @@ mod tests {
         assert_eq!(
             compute_et_effective_state(TunnelState::Failed, true, true, false, true),
             TunnelState::Failed
+        );
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Connected, false, true, false, true),
+            TunnelState::Disconnected
+        );
+        assert_eq!(
+            compute_et_effective_state(TunnelState::Reconnecting, false, true, false, true),
+            TunnelState::Disconnected
         );
     }
 

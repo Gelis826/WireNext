@@ -85,6 +85,7 @@ export class AppController {
   private lastInteractionKey: string = '';
   private lastLoggedErrorKey: string = '';
   private lastLoggedDiagKey: string = '';
+  private emptyStatsCount: number = 0;
 
   setExternalActionListener(cb: (() => void) | null): void {
     this.externalActionListener = cb;
@@ -139,9 +140,12 @@ export class AppController {
       this.store.is2in1 = false;
     }
     this.store.privacyAccepted = consentStore.hydrate(context);
-    cleanupCachedConfFiles(context).catch(() => {});
     const filesDir = context.getApplicationContext().filesDir;
     this.repo = new ProfileRepository(filesDir);
+    this.repo.getRunningHint()
+      .then((hasRunning: boolean) => cleanupCachedConfFiles(context, !hasRunning))
+      .catch(() => cleanupCachedConfFiles(context, false))
+      .catch(() => {});
     this.vpnClient = new VpnClient(context);
     this.keepAlive?.detachListeners();
     this.tray?.stop();
@@ -480,8 +484,22 @@ export class AppController {
     }
     const snap = await this.vpnClient.getStats(tryReconnect);
     if (!snap) {
+      this.emptyStatsCount += 1;
+      const hintActive = (await this.repo?.getRunningHint()) === true;
+      const wasLive = this.isLiveState(this.store.telemetry.state);
+      if (this.emptyStatsCount >= 3 && (hintActive || wasLive) && !this.vpnClient.isBound()) {
+        this.emptyStatsCount = 0;
+        await this.repo?.setRunningHint(false);
+        this.store.telemetry.resetToIdle();
+        this.keepAlive?.stop().catch(() => {});
+        this.store.keepAliveRunning = false;
+        this.pushFormSnapshot(true);
+        this.syncTray(true);
+        diagLogs.add('W', TAG, '后台隧道已由系统回收');
+      }
       return;
     }
+    this.emptyStatsCount = 0;
     const prevState = this.store.telemetry.state;
     this.store.telemetry.applySnapshot(snap);
     const snapLive =
@@ -1024,6 +1042,10 @@ export class AppController {
     }
     const confText = buildConfFromDraft(draft);
     if (editingId) {
+      const prevProf = this.getProfileById(editingId);
+      if (prevProf && prevProf.protocol === 'wireguard' && prevProf.peerCount > 1) {
+        throw new Error('此配置包含多个 Peer，请使用原文编辑以避免丢失其他节点');
+      }
       const meta = await this.repo.updateProfile(editingId, draft.name, confText);
       const existing = this.getProfileById(editingId);
       if (existing) {

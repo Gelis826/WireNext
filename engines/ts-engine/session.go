@@ -55,13 +55,17 @@ type tunSpecJSON struct {
 
 const tailscaleDefaultMTU = 1280
 
+var memLimitOnce sync.Once
+
 type ohosRouter struct {
-	mu          sync.Mutex
-	onTunSpec   func(spec tunSpecJSON)
-	lastDNS     []string
-	lastDomains []string
-	lastMTU     int
-	lastSpecKey string
+	mu           sync.Mutex
+	onTunSpec    func(spec tunSpecJSON)
+	onTunClear   func()
+	lastCfg      *router.Config
+	lastDNS      []string
+	lastDomains  []string
+	lastMTU      int
+	lastSpecKey  string
 }
 
 func (r *ohosRouter) Up() error    { return nil }
@@ -71,14 +75,19 @@ func (r *ohosRouter) SetDNSConfig(servers []string, domains []string) {
 	r.mu.Lock()
 	r.lastDNS = append([]string(nil), servers...)
 	r.lastDomains = append([]string(nil), domains...)
+	cfg := r.lastCfg
+	if cfg == nil || len(cfg.LocalAddrs) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	spec, changed, cb := r.buildAndDiffLocked(cfg)
 	r.mu.Unlock()
+	if changed && cb != nil {
+		cb(spec)
+	}
 }
 
-func (r *ohosRouter) Set(cfg *router.Config) error {
-	if cfg == nil || len(cfg.LocalAddrs) == 0 {
-		return nil
-	}
-	r.mu.Lock()
+func (r *ohosRouter) buildAndDiffLocked(cfg *router.Config) (tunSpecJSON, bool, func(tunSpecJSON)) {
 	dnsServers := make([]string, len(r.lastDNS))
 	copy(dnsServers, r.lastDNS)
 	domains := make([]string, len(r.lastDomains))
@@ -91,7 +100,7 @@ func (r *ohosRouter) Set(cfg *router.Config) error {
 	spec := tunSpecJSON{
 		SessionName:   "WireNext-TS",
 		Addresses:     make([]tunAddressJSON, 0, len(cfg.LocalAddrs)),
-		Routes:        make([]tunRouteJSON, 0, len(cfg.Routes)),
+		Routes:        make([]tunRouteJSON, 0, len(cfg.Routes)+len(cfg.LocalRoutes)),
 		DNSAddresses:  dnsServers,
 		SearchDomains: domains,
 		MTU:           mtu,
@@ -119,12 +128,40 @@ func (r *ohosRouter) Set(cfg *router.Config) error {
 			Excluded:     false,
 		})
 	}
+	for _, lr := range cfg.LocalRoutes {
+		is6 := lr.Addr().Is6()
+		spec.Routes = append(spec.Routes, tunRouteJSON{
+			Address:      lr.Addr().String(),
+			PrefixLength: lr.Bits(),
+			IPv6:         is6,
+			Excluded:     true,
+		})
+	}
 	raw, _ := json.Marshal(spec)
 	key := string(raw)
 	changed := key != r.lastSpecKey
 	if changed {
 		r.lastSpecKey = key
 	}
+	return spec, changed, cb
+}
+
+func (r *ohosRouter) Set(cfg *router.Config) error {
+	if cfg == nil || len(cfg.LocalAddrs) == 0 {
+		r.mu.Lock()
+		hadSpec := r.lastSpecKey != "" || r.lastCfg != nil
+		r.lastCfg = nil
+		r.lastSpecKey = ""
+		clearCb := r.onTunClear
+		r.mu.Unlock()
+		if hadSpec && clearCb != nil {
+			clearCb()
+		}
+		return nil
+	}
+	r.mu.Lock()
+	r.lastCfg = cfg.Clone()
+	spec, changed, cb := r.buildAndDiffLocked(r.lastCfg)
 	r.mu.Unlock()
 
 	if changed && cb != nil {
@@ -152,7 +189,8 @@ func (d *ohosDNSConfig) SetDNS(cfg dns.OSConfig) error {
 	return nil
 }
 
-func (d *ohosDNSConfig) SupportsSplitDNS() bool { return true }
+// HarmonyOS VpnConfig applies dnsAddresses globally on the VPN interface.
+func (d *ohosDNSConfig) SupportsSplitDNS() bool { return false }
 func (d *ohosDNSConfig) GetBaseConfig() (dns.OSConfig, error) {
 	return dns.OSConfig{}, nil
 }
@@ -279,8 +317,10 @@ func (s *tsSession) noteEngineLog(msg string) {
 }
 
 func initMemoryLimits() {
-	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(48 << 20) // 48 MiB soft ceiling for VpnExtensionAbility
+	memLimitOnce.Do(func() {
+		debug.SetGCPercent(50)
+		debug.SetMemoryLimit(48 << 20) // 48 MiB soft ceiling for VpnExtensionAbility
+	})
 }
 
 func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSession, error) {
@@ -337,7 +377,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	sys.Dialer.Set(dialer)
 
 	ohRouter := &ohosRouter{
-		lastMTU: 1280,
+		lastMTU: tailscaleDefaultMTU,
 		onTunSpec: func(spec tunSpecJSON) {
 			routePreview := make([]string, 0, len(spec.Routes))
 			for i, rt := range spec.Routes {
@@ -345,7 +385,11 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 					routePreview = append(routePreview, "...")
 					break
 				}
-				routePreview = append(routePreview, fmt.Sprintf("%s/%d", rt.Address, rt.PrefixLength))
+				prefix := ""
+				if rt.Excluded {
+					prefix = "!"
+				}
+				routePreview = append(routePreview, fmt.Sprintf("%s%s/%d", prefix, rt.Address, rt.PrefixLength))
 			}
 			emitLog(4, fmt.Sprintf("[ts] tun_spec_ready addrs=%d routes=%d [%s] dns=%d v4=%v v6=%v mtu=%d",
 				len(spec.Addresses), len(spec.Routes), strings.Join(routePreview, ","),
@@ -358,15 +402,21 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 				})
 			}
 		},
+		onTunClear: func() {
+			emitLog(4, "[ts] router cleared LocalAddrs, emitting tun_teardown")
+			s.runSafe("onTunClear", func() {
+				s.emitEvent("tun_teardown", "{}")
+			})
+		},
 	}
-	dynTun := newDynamicTUN(logf, 1280)
-	noopDNS, _ := dns.NewNoopManager()
+	dynTun := newDynamicTUN(logf, tailscaleDefaultMTU)
+	dnsCfg := &ohosDNSConfig{router: ohRouter}
 
 	emitLog(4, "[ts] step: wgengine.NewUserspaceEngine")
 	eng, err := wgengine.NewUserspaceEngine(logf, wgengine.Config{
 		Tun:           dynTun,
 		Router:        ohRouter,
-		DNS:           noopDNS,
+		DNS:           dnsCfg,
 		NetMon:        nm,
 		Dialer:        dialer,
 		HealthTracker: ht,
@@ -378,7 +428,11 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 		cancel()
 		return nil, err
 	}
-	eng = newClassicWGEngine(eng)
+	forceClassic := isCustomControlURL(cfg.ControlURL) || cfg.ClassicWireGuard
+	if forceClassic {
+		emitLog(4, "[ts] classic WireGuard handshake mode enabled (custom/headscale control plane)")
+	}
+	eng = newClassicWGEngine(eng, forceClassic)
 	sys.Engine.Set(eng)
 	sys.Set(ohRouter)
 	// Mandatory: without Wrapper.Start(), tstun never reads/writes packets.
@@ -522,16 +576,20 @@ func (s *tsSession) monitorLoop() {
 			prevState := s.lastState
 			prevURL := s.lastAuthURL
 			s.lastState = mapped
-			if mapped == StateConnected && s.connectedAt == 0 {
-				s.connectedAt = time.Now().Unix()
+			if mapped == StateConnected {
+				if s.connectedAt == 0 {
+					s.connectedAt = time.Now().Unix()
+				}
+				// Clear lastAuthURL once Running so future re-auth always notifies UI.
+				s.lastAuthURL = ""
 			}
 			authURL := strings.TrimSpace(st.AuthURL)
-			if authURL != "" && authURL != prevURL {
+			if mapped != StateConnected && authURL != "" && authURL != prevURL {
 				s.lastAuthURL = authURL
 			}
 			s.mu.Unlock()
 
-			if authURL != "" && authURL != prevURL {
+			if mapped != StateConnected && authURL != "" && authURL != prevURL {
 				s.emitEvent("auth_url_ready", fmt.Sprintf(`{"url":%s}`, quoteJSON(authURL)))
 			}
 			if mapped != prevState {
@@ -620,12 +678,22 @@ func (s *tsSession) reconnect() int32 {
 	if s.stopping.Load() || s.sys == nil {
 		return -1
 	}
-	registerSafeInterfaceGetter()
-	if s.eng != nil {
-		s.runSafe("reconnect.RequestStatus", func() {
+	s.runSafe("reconnect", func() {
+		if s.stopping.Load() {
+			return
+		}
+		if nm, ok := s.sys.NetMon.GetOK(); ok && nm != nil {
+			nm.InjectEvent()
+		}
+		if ms, ok := s.sys.MagicSock.GetOK(); ok && ms != nil {
+			ms.Rebind()
+			ms.ReSTUN("ohos-net-change")
+		}
+		if s.eng != nil {
 			s.eng.RequestStatus()
-		})
-	}
+		}
+		emitLog(4, fmt.Sprintf("[ts] reconnect triggered (netId=%d protect=%s)", physicalNetID.Load(), s.protectMode))
+	})
 	return 0
 }
 
@@ -771,15 +839,26 @@ func (s *tsSession) stop() {
 		}
 	}
 	s.cancel()
-	s.wg.Wait()
-	if s.lb != nil {
-		s.lb.Shutdown()
-	}
-	if s.eng != nil {
-		s.eng.Close()
-	}
+	// Close dynTun FIRST so any blocked Read/Write exits immediately before shutdown.
 	if s.dynTun != nil {
 		_ = s.dynTun.Close()
+	}
+	s.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		if s.lb != nil {
+			s.lb.Shutdown()
+		}
+		if s.eng != nil {
+			s.eng.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		emitLog(5, "[ts] stop() timed out after 4s waiting for LocalBackend/Engine shutdown")
 	}
 	debug.FreeOSMemory()
 }

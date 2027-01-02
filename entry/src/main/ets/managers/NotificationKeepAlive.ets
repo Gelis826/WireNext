@@ -173,12 +173,15 @@ export class NotificationKeepAlive {
     if (this.disconnectSubscriber) {
       return;
     }
-    try {
-      const subInfo: commonEventManager.CommonEventSubscribeInfo = {
-        events: [DISCONNECT_ACTION_EVENT],
-        publisherBundleName: this.context.applicationInfo.name,
-      };
-      this.disconnectSubscriber = commonEventManager.createSubscriberSync(subInfo);
+    const subInfo: commonEventManager.CommonEventSubscribeInfo = {
+      events: [DISCONNECT_ACTION_EVENT],
+      publisherBundleName: this.context.applicationInfo.name,
+    };
+    commonEventManager.createSubscriber(subInfo).then((subscriber) => {
+      if (this.disconnectSubscriber) {
+        return;
+      }
+      this.disconnectSubscriber = subscriber;
       commonEventManager.subscribe(this.disconnectSubscriber, (err, data) => {
         if (err) {
           hilog.warn(DOMAIN, TAG, 'disconnect event sub err: %{public}s', JSON.stringify(err));
@@ -197,10 +200,10 @@ export class NotificationKeepAlive {
           this.onDisconnectAction();
         }
       });
-    } catch (err) {
+    }).catch((err: Error) => {
       hilog.warn(DOMAIN, TAG, 'create disconnect subscriber failed: %{public}s', JSON.stringify(err));
       this.disconnectSubscriber = null;
-    }
+    });
   }
 
   private teardownDisconnectSubscriber(): void {

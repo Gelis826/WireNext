@@ -63,7 +63,7 @@ export struct QrShareSheet {
         this.errorMsg = parsed.error || '生成二维码失败';
         return;
       }
-      const bytes = base64ToArrayBuffer(parsed.pngBase64);
+      const bytes = await base64ToArrayBuffer(parsed.pngBase64);
       this.qrPngBytes = bytes;
       const src = image.createImageSource(bytes);
       this.imageSource = src;

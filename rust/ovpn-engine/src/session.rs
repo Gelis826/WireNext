@@ -328,9 +328,31 @@ impl EventHandler for BridgeHandler {
                 }
             }
             "AUTH_FAILED" => {
+                self.shared.stop_flag.store(true, Ordering::SeqCst);
                 self.shared.set_error(-401, "AUTH_FAILED");
                 self.shared.set_state(TunnelState::Failed);
                 self.shared.emit_event("auth_failed", "{\"message\":\"账号或密码认证失败\"}");
+                self.shared.provide_tun_fd(-1);
+            }
+            "DYNAMIC_CHALLENGE" => {
+                let payload = serde_json::json!({
+                    "kind": "dynamic_challenge",
+                    "message": "服务端要求动态口令或二次验证，请在凭据中补充后重连"
+                })
+                .to_string();
+                self.shared.emit_event("error", &payload);
+            }
+            "AUTH_PENDING" => {
+                self.shared.set_state(TunnelState::Connecting);
+                self.shared.emit_event(
+                    "state_changed",
+                    &serde_json::json!({
+                        "state": TunnelState::Connecting as i32,
+                        "stateName": "connecting",
+                        "backendState": "AUTH_PENDING"
+                    })
+                    .to_string(),
+                );
             }
             _ => {
                 if event.error || event.fatal {
@@ -748,6 +770,8 @@ impl OvpnSession {
 
     pub fn reconnect(&self) {
         self.shared.set_state(TunnelState::Reconnecting);
+        self.client.pause("network change");
+        self.client.resume();
         self.client.reconnect(1);
     }
 

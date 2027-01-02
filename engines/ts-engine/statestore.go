@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 
 	"tailscale.com/ipn"
@@ -13,9 +15,12 @@ import (
 // files to disk. On every state mutation it assigns a strictly monotonic seq
 // under mutex and emits a JSON snapshot via onPersist so ArkTS can serialize
 // HUKS AES-256-GCM persistence and drop any stale out-of-order writes.
+// It distinguishes missing keys (first login) from corrupt/unreadable snapshots
+// so existing node identity is never silently wiped on transient decode errors.
 type VaultStateStore struct {
 	mu        sync.RWMutex
 	entries   map[ipn.StateKey][]byte
+	loadErr   error
 	seq       uint64
 	onPersist func(seq uint64, snapshotJSON string)
 }
@@ -27,25 +32,39 @@ func NewVaultStateStore(initialJSON string, onPersist func(seq uint64, snapshotJ
 	}
 	if initialJSON != "" {
 		var raw map[string]string
-		if err := json.Unmarshal([]byte(initialJSON), &raw); err == nil {
-			for k, b64 := range raw {
-				if b, err := base64.StdEncoding.DecodeString(b64); err == nil {
-					s.entries[ipn.StateKey(k)] = b
-				}
+		if err := json.Unmarshal([]byte(initialJSON), &raw); err != nil {
+			s.loadErr = fmt.Errorf("state store json decode failed: %w", err)
+			return s
+		}
+		for k, b64 := range raw {
+			b, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				s.loadErr = fmt.Errorf("state store entry %q base64 decode failed: %w", k, err)
+				return s
 			}
+			s.entries[ipn.StateKey(k)] = b
 		}
 	}
 	return s
+}
+
+func (s *VaultStateStore) LoadError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadErr
 }
 
 func (s *VaultStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	v, ok := s.entries[id]
-	if !ok {
-		return nil, ipn.ErrStateNotExist
+	if ok {
+		return bytes.Clone(v), nil
 	}
-	return bytes.Clone(v), nil
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
+	return nil, ipn.ErrStateNotExist
 }
 
 func (s *VaultStateStore) WriteState(id ipn.StateKey, bs []byte) error {
@@ -53,6 +72,11 @@ func (s *VaultStateStore) WriteState(id ipn.StateKey, bs []byte) error {
 	var seq uint64
 	var cb func(uint64, string)
 	s.mu.Lock()
+	if s.loadErr != nil && len(s.entries) == 0 {
+		err := s.loadErr
+		s.mu.Unlock()
+		return errors.New("refusing to overwrite unreadable state store: " + err.Error())
+	}
 	if bs == nil {
 		delete(s.entries, id)
 	} else {

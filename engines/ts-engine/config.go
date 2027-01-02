@@ -34,13 +34,25 @@ const (
 // ProfileConfig is the full decrypted configuration consumed by ts-engine.
 // Secret fields (AuthKey) MUST never be echoed in ProfileSummary or logs.
 type ProfileConfig struct {
-	ControlURL   string `json:"controlUrl"`
-	AuthKey      string `json:"authKey,omitempty"`
-	AcceptRoutes bool   `json:"acceptRoutes"`
-	AcceptDNS    bool   `json:"acceptDns"`
-	ExitNodeID   string `json:"exitNodeId,omitempty"`
-	ExitNodeIP   string `json:"exitNodeIp,omitempty"`
-	Hostname     string `json:"hostname,omitempty"`
+	ControlURL       string `json:"controlUrl"`
+	AuthKey          string `json:"authKey,omitempty"`
+	AcceptRoutes     bool   `json:"acceptRoutes"`
+	AcceptDNS        bool   `json:"acceptDns"`
+	ExitNodeID       string `json:"exitNodeId,omitempty"`
+	ExitNodeIP       string `json:"exitNodeIp,omitempty"`
+	Hostname         string `json:"hostname,omitempty"`
+	ClassicWireGuard bool   `json:"classicWireGuard,omitempty"`
+}
+
+// isCustomControlURL reports whether controlURL points to a self-hosted
+// Headscale / custom server rather than official Tailscale controlplane.
+func isCustomControlURL(controlURL string) bool {
+	_, host, err := SanitizeControlURL(controlURL)
+	if err != nil {
+		return false
+	}
+	return !strings.EqualFold(host, "controlplane.tailscale.com") &&
+		!strings.EqualFold(host, "login.tailscale.com")
 }
 
 // ProfileSummary contains only non-secret metadata safe for profiles.json.
@@ -124,8 +136,7 @@ func ParseProfile(raw string) (ProfileConfig, ProfileSummary, error) {
 	cfg.ExitNodeID = strings.TrimSpace(cfg.ExitNodeID)
 	cfg.ExitNodeIP = strings.TrimSpace(cfg.ExitNodeIP)
 
-	isHeadscale := !strings.EqualFold(host, "controlplane.tailscale.com") &&
-		!strings.EqualFold(host, "login.tailscale.com")
+	isHeadscale := isCustomControlURL(safeURL)
 
 	summary := ProfileSummary{
 		ControlURL:   safeURL,

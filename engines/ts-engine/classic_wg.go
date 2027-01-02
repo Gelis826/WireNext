@@ -16,9 +16,14 @@ type classicWGEngine struct {
 	wgengine.Engine
 }
 
-func newClassicWGEngine(inner wgengine.Engine) wgengine.Engine {
-	if inner == nil {
-		return nil
+// newClassicWGEngine wraps wgengine.Engine when forceClassic is true (self-hosted
+// Headscale / custom control planes or explicit compatibility toggle) so peers
+// use classic WireGuard Noise_IKpsk2 handshakes (Hybrid = false).
+// For official controlplane.tailscale.com (forceClassic == false), inner is
+// returned unmodified so upstream per-peer PQ capability negotiation is preserved.
+func newClassicWGEngine(inner wgengine.Engine, forceClassic bool) wgengine.Engine {
+	if inner == nil || !forceClassic {
+		return inner
 	}
 	return &classicWGEngine{Engine: inner}
 }

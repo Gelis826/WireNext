@@ -7,7 +7,7 @@
 use serde::Serialize;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -22,6 +22,7 @@ pub struct SocketProtectState {
 }
 
 static PROTECT_ENABLED: AtomicBool = AtomicBool::new(false);
+static PROTECT_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
 static CACHED_PHYSICAL_NET_ID: AtomicI32 = AtomicI32::new(0);
 static PROTECT_OK_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROTECT_ERR_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -86,15 +87,34 @@ pub fn refresh_physical_network() -> i32 {
 }
 
 pub fn enable_socket_protect() -> SocketProtectState {
-    PROTECT_ENABLED.store(true, Ordering::Release);
-    platform::ensure_callback_registered();
-    let _ = platform::query_physical_net_id();
+    let prev = PROTECT_REFCOUNT.fetch_add(1, Ordering::AcqRel);
+    if prev == 0 {
+        PROTECT_ENABLED.store(true, Ordering::Release);
+        platform::ensure_callback_registered();
+        let _ = platform::query_physical_net_id();
+    }
     socket_protect_state()
 }
 
 pub fn disable_socket_protect() -> SocketProtectState {
-    PROTECT_ENABLED.store(false, Ordering::Release);
-    platform::unregister_callback();
+    let mut prev = PROTECT_REFCOUNT.load(Ordering::Acquire);
+    while prev > 0 {
+        match PROTECT_REFCOUNT.compare_exchange_weak(
+            prev,
+            prev - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                if prev == 1 {
+                    PROTECT_ENABLED.store(false, Ordering::Release);
+                    platform::unregister_callback();
+                }
+                break;
+            }
+            Err(actual) => prev = actual,
+        }
+    }
     socket_protect_state()
 }
 
@@ -122,9 +142,9 @@ pub fn protect_socket_fd_always(fd: i32) -> io::Result<()> {
     platform::bind_socket_to_physical(fd)
 }
 
-/// Hint the current physical network ID from ArkTS when available.
+/// Hint the current physical network ID from ArkTS (`0` clears stale cache on net loss).
 pub fn set_physical_net_id_hint(net_id: i32) {
-    if net_id > 0 {
+    if net_id >= 0 {
         CACHED_PHYSICAL_NET_ID.store(net_id, Ordering::Release);
     }
 }
@@ -472,5 +492,26 @@ mod tests {
     fn net_id_hint_updates_cache() {
         set_physical_net_id_hint(108);
         assert_eq!(refresh_physical_network(), 108);
+        set_physical_net_id_hint(0);
+        assert_eq!(refresh_physical_network(), 0);
+    }
+
+    #[test]
+    fn protect_refcount_prevents_premature_disable() {
+        // Drain any leftover count from parallel tests safely
+        while PROTECT_REFCOUNT.load(Ordering::Acquire) > 0 {
+            disable_socket_protect();
+        }
+        let s1 = enable_socket_protect();
+        assert!(s1.enabled);
+        let s2 = enable_socket_protect();
+        assert!(s2.enabled);
+        let after_one_drop = disable_socket_protect();
+        assert!(after_one_drop.enabled, "second holder still active");
+        let after_last_drop = disable_socket_protect();
+        assert!(!after_last_drop.enabled, "last holder released");
+        // Extra disable must not underflow
+        let extra = disable_socket_protect();
+        assert!(!extra.enabled);
     }
 }

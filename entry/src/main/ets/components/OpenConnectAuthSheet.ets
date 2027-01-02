@@ -119,7 +119,11 @@ export struct OpenConnectAuthSheet {
                           : $r('app.color.surface_subtle')
                       )
                       .onClick(() => {
+                        const prev = this.getVal(field.name);
                         this.setVal(field.name, choice.name);
+                        if (field.isAuthGroup && prev !== choice.name) {
+                          this.submitResponse(true);
+                        }
                       })
                   }, (choice: OcAuthChoice) => `${field.name}_${choice.name}`)
                 }

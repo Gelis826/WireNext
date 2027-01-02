@@ -363,3 +363,263 @@ int oc_netmask_to_prefix(const char* netmask) {
     }
     return bits;
 }
+
+int oc_ipv6_netmask_to_prefix(const char* netmask6) {
+    if (!netmask6 || netmask6[0] == '\0') return 128;
+    const char* p = netmask6;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (strchr(p, ':') == NULL) {
+        char* endp = NULL;
+        long v = strtol(p, &endp, 10);
+        if (endp && endp != p && v >= 0 && v <= 128) return (int)v;
+        return 128;
+    }
+    /* Parse colon-separated IPv6 mask groups (supports ::) */
+    uint16_t groups[8];
+    memset(groups, 0, sizeof(groups));
+    int left[8], right[8];
+    int nl = 0, nr = 0, seen_dcolon = 0;
+    const char* cur = p;
+    while (*cur) {
+        if (cur[0] == ':' && cur[1] == ':') {
+            if (seen_dcolon) return 128;
+            seen_dcolon = 1;
+            cur += 2;
+            if (!*cur) break;
+            continue;
+        }
+        if (*cur == ':') { cur++; continue; }
+        char* endp = NULL;
+        long g = strtol(cur, &endp, 16);
+        if (endp == cur || g < 0 || g > 0xFFFF) return 128;
+        if (!seen_dcolon) {
+            if (nl >= 8) return 128;
+            left[nl++] = (int)g;
+        } else {
+            if (nr >= 8) return 128;
+            right[nr++] = (int)g;
+        }
+        cur = endp;
+    }
+    for (int i = 0; i < nl; i++) groups[i] = (uint16_t)left[i];
+    for (int i = 0; i < nr; i++) groups[8 - nr + i] = (uint16_t)right[i];
+    int bits = 0;
+    for (int i = 0; i < 8; i++) {
+        for (int b = 15; b >= 0; b--) {
+            if ((groups[i] >> b) & 1U) bits++;
+            else return bits;
+        }
+    }
+    return bits;
+}
+
+int oc_dyn_init(oc_dyn_buf_t* b, size_t initial_cap, size_t max_cap) {
+    if (!b || max_cap == 0) return -1;
+    if (initial_cap == 0) initial_cap = 1024;
+    if (initial_cap > max_cap) initial_cap = max_cap;
+    b->data = (char*)malloc(initial_cap);
+    if (!b->data) return -1;
+    b->data[0] = '\0';
+    b->len = 0;
+    b->cap = initial_cap;
+    b->max_cap = max_cap;
+    return 0;
+}
+
+void oc_dyn_free(oc_dyn_buf_t* b) {
+    if (!b) return;
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+int oc_dyn_appendf(oc_dyn_buf_t* b, const char* fmt, ...) {
+    if (!b || !b->data || !fmt) return -1;
+    for (;;) {
+        size_t rem = b->cap - b->len;
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(b->data + b->len, rem, fmt, ap);
+        va_end(ap);
+        if (n < 0) {
+            b->data[b->len] = '\0';
+            return -1;
+        }
+        if ((size_t)n < rem) {
+            b->len += (size_t)n;
+            return 0;
+        }
+        size_t need = b->len + (size_t)n + 1;
+        if (need > b->max_cap || b->cap >= b->max_cap) {
+            b->data[b->len] = '\0';
+            return -1;
+        }
+        size_t new_cap = b->cap * 2;
+        if (new_cap < need) new_cap = need;
+        if (new_cap > b->max_cap) new_cap = b->max_cap;
+        char* next = (char*)realloc(b->data, new_cap);
+        if (!next) {
+            b->data[b->len] = '\0';
+            return -1;
+        }
+        b->data = next;
+        b->cap = new_cap;
+    }
+}
+
+static const char* skip_ws(const char* p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char* read_json_string_into(const char* p, char* out, size_t out_len) {
+    if (!p || *p != '"') return NULL;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\' && *p) {
+            char e = *p++;
+            switch (e) {
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                case 'b': ch = '\b'; break;
+                case 'f': ch = '\f'; break;
+                case '\\': ch = '\\'; break;
+                case '"': ch = '"'; break;
+                case '/': ch = '/'; break;
+                default: ch = e; break;
+            }
+        }
+        if (out && j + 1 < out_len) {
+            out[j++] = ch;
+        }
+    }
+    if (out && out_len > 0) out[j] = '\0';
+    return (*p == '"') ? (p + 1) : NULL;
+}
+
+static const char* skip_json_value(const char* p) {
+    p = skip_ws(p);
+    if (!p || !*p) return NULL;
+    if (*p == '"') return read_json_string_into(p, NULL, 0);
+    if (*p == '{' || *p == '[') {
+        char stack[64];
+        int depth = 0;
+        stack[depth++] = (*p == '{') ? '}' : ']';
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '"') {
+                p = read_json_string_into(p, NULL, 0);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == '{') {
+                if (depth >= 64) return NULL;
+                stack[depth++] = '}';
+            } else if (*p == '[') {
+                if (depth >= 64) return NULL;
+                stack[depth++] = ']';
+            } else if (*p == stack[depth - 1]) {
+                depth--;
+            }
+            p++;
+        }
+        return depth == 0 ? p : NULL;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+/* Finds the value pointer for an exact top-level JSON object key. */
+static const char* find_json_value(const char* json, const char* key) {
+    if (!json || !key) return NULL;
+    const char* p = skip_ws(json);
+    if (*p != '{') return NULL;
+    p = skip_ws(p + 1);
+    if (*p == '}') return NULL;
+    char cur_key[256];
+    while (*p) {
+        if (*p != '"') return NULL;
+        p = read_json_string_into(p, cur_key, sizeof(cur_key));
+        if (!p) return NULL;
+        p = skip_ws(p);
+        if (*p != ':') return NULL;
+        p = skip_ws(p + 1);
+        if (strcmp(cur_key, key) == 0) {
+            return p;
+        }
+        p = skip_json_value(p);
+        if (!p) return NULL;
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+            continue;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+int oc_json_get_string(const char* json, const char* key, char* out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    out[0] = '\0';
+    const char* v = find_json_value(json, key);
+    if (!v || *v != '"') return 0;
+    return read_json_string_into(v, out, out_len) != NULL ? 1 : 0;
+}
+
+int oc_json_get_bool(const char* json, const char* key, int default_val) {
+    const char* v = find_json_value(json, key);
+    if (!v) return default_val;
+    if (strncmp(v, "true", 4) == 0) return 1;
+    if (strncmp(v, "false", 5) == 0) return 0;
+    return default_val;
+}
+
+int oc_json_get_int(const char* json, const char* key, int default_val) {
+    const char* v = find_json_value(json, key);
+    if (!v) return default_val;
+    if (*v != '-' && (*v < '0' || *v > '9')) return default_val;
+    return atoi(v);
+}
+
+uint64_t oc_json_get_uint64(const char* json, const char* key, uint64_t default_val) {
+    const char* v = find_json_value(json, key);
+    if (!v || *v < '0' || *v > '9') return default_val;
+    return (uint64_t)strtoull(v, NULL, 10);
+}
+
+int oc_parse_split_route(const char* raw, char* addr_out, size_t addr_len, int* prefix_out, int* is_v6_out) {
+    if (!raw || !addr_out || addr_len == 0 || !prefix_out || !is_v6_out) return -1;
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    if (!*raw) return -1;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", raw);
+    char* sl = strchr(buf, '/');
+    int is6 = (strchr(buf, ':') != NULL);
+    int pref = is6 ? 128 : 32;
+    if (sl) {
+        *sl = '\0';
+        const char* mask_part = sl + 1;
+        pref = is6 ? oc_ipv6_netmask_to_prefix(mask_part) : oc_netmask_to_prefix(mask_part);
+    }
+    int max_pref = is6 ? 128 : 32;
+    if (pref < 0) pref = 0;
+    if (pref > max_pref) pref = max_pref;
+    snprintf(addr_out, addr_len, "%s", buf);
+    *prefix_out = pref;
+    *is_v6_out = is6;
+    return 0;
+}
+
+const char* oc_normalize_protocol(const char* raw) {
+    if (!raw || !raw[0]) return "anyconnect";
+    if (ci_starts_with(raw, "gp") && (raw[2] == '\0' || isspace((unsigned char)raw[2]))) return "gp";
+    if (ci_starts_with(raw, "fortinet") && (raw[8] == '\0' || isspace((unsigned char)raw[8]))) return "fortinet";
+    if (ci_starts_with(raw, "pulse") && (raw[5] == '\0' || isspace((unsigned char)raw[5]))) return "pulse";
+    if (ci_starts_with(raw, "nc") && (raw[2] == '\0' || isspace((unsigned char)raw[2]))) return "nc";
+    return "anyconnect";
+}

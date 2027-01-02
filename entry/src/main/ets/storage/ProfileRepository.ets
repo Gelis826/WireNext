@@ -110,6 +110,7 @@ export function extractDraftFromConf(name: string, confText: string): ManualTunn
     persistentKeepalive: '',
   };
   let section: string = '';
+  let peerIndex: number = 0;
   const lines = confText.split(/\r?\n/);
   for (const raw of lines) {
     const trimmed = raw.trim();
@@ -118,6 +119,9 @@ export function extractDraftFromConf(name: string, confText: string): ManualTunn
     }
     if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
       section = trimmed.slice(1, trimmed.length - 1).trim().toLowerCase();
+      if (section === 'peer') {
+        peerIndex += 1;
+      }
       continue;
     }
     const eq = trimmed.indexOf('=');
@@ -131,17 +135,13 @@ export function extractDraftFromConf(name: string, confText: string): ManualTunn
       else if (key === 'address') draft.address = val;
       else if (key === 'dns') draft.dns = val;
       else if (key === 'mtu') draft.mtu = val;
-    } else if (section === 'peer' && !draft.peerPublicKey) {
+    } else if (section === 'peer' && peerIndex === 1) {
+      // Strictly parse ONLY the first [Peer] block so Peer 2..N fields never bleed into Peer 1.
       if (key === 'publickey') draft.peerPublicKey = val;
       else if (key === 'presharedkey') draft.presharedKey = val;
       else if (key === 'allowedips') draft.allowedIps = val;
       else if (key === 'endpoint') draft.endpoint = val;
       else if (key === 'persistentkeepalive') draft.persistentKeepalive = val;
-    } else if (section === 'peer') {
-      if (key === 'presharedkey' && !draft.presharedKey) draft.presharedKey = val;
-      else if (key === 'allowedips' && !draft.allowedIps) draft.allowedIps = val;
-      else if (key === 'endpoint' && !draft.endpoint) draft.endpoint = val;
-      else if (key === 'persistentkeepalive' && !draft.persistentKeepalive) draft.persistentKeepalive = val;
     }
   }
   return draft;
@@ -470,6 +470,12 @@ export class ProfileRepository {
     if (idx < 0 || !list[idx].openconnectSummary) {
       return;
     }
+    // Persist inside encrypted config FIRST so reconnects and clears actually take effect.
+    const rawCfg = await this.vault.loadDecryptedConfig(id);
+    const cfgObj = JSON.parse(rawCfg) as Record<string, Object>;
+    cfgObj['trustedSha256'] = sha256;
+    await this.vault.saveEncryptedConfig(id, JSON.stringify(cfgObj));
+
     list[idx].openconnectSummary!.trustedSha256 = sha256;
     list[idx].updatedAt = Date.now();
     await this.saveMetadataList(list);

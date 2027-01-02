@@ -166,7 +166,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private lastError: string = '';
   private lastDiagNote: string = '';
   private lastTunSummary: string = '';
+  private downgradeNote: string = '';
+  private lastGoodSpec: PendingTunSpec | null = null;
   private processProtected: boolean = false;
+  private netDebounceTimer: number = -1;
+  private pendingNetReason: string = '';
+  private netLostWaiting: boolean = false;
+  private selfCleanupInFlight: boolean = false;
   private currentState: number = TunnelState.DISCONNECTED;
   private recovering: boolean = false;
   private dynamicTunLock: AsyncLock = new AsyncLock();
@@ -217,9 +223,21 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'VpnExtAbility destroying');
-    this.stopActiveTunnel().finally(() => {
-      this.unwatchNetwork();
-    });
+    // Synchronously detach network watcher & clear debounce timer first.
+    this.unwatchNetwork();
+    this.sessionGen += 1;
+    const handle = this.nativeHandle;
+    const protocol = this.activeProtocol;
+    if (handle > 0) {
+      this.currentState = TunnelState.STOPPING;
+      if (protocol === 'wireguard') {
+        wg.stopTunnel(handle).catch(() => {});
+      } else {
+        wg.stopSession(handle).catch(() => {});
+      }
+      this.nativeHandle = 0;
+    }
+    this.stopActiveTunnel().catch(() => {});
   }
 
   getStatsSnapshot(): TunnelStatsPayload {
@@ -239,12 +257,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const snap = JSON.parse(raw) as TunnelStatsPayload;
       snap.activeTunnelId = this.activeTunnelId;
       this.currentState = snap.state;
-      const mergedDiag = snap.diagNote && this.lastTunSummary
-        ? `${this.lastTunSummary}; ${this.sanitizeErrorForLog(snap.diagNote)}`
-        : (snap.diagNote ? this.sanitizeErrorForLog(snap.diagNote) : (this.lastTunSummary || this.lastDiagNote));
+      const mergedDiag = [this.downgradeNote, this.lastTunSummary, snap.diagNote ? this.sanitizeErrorForLog(snap.diagNote) : '']
+        .filter((part) => part.length > 0)
+        .join('; ');
       if (mergedDiag) {
         this.lastDiagNote = mergedDiag;
         snap.diagNote = mergedDiag;
+      } else if (this.lastDiagNote) {
+        snap.diagNote = this.lastDiagNote;
       }
       if (snap.errorMessage) {
         this.lastError = this.sanitizeErrorForLog(snap.errorMessage);
@@ -324,9 +344,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return { ok: false, error: '证书确认会话已过期或已切换' };
     }
     const expectedHash = this.pendingInteraction.certConfirm?.sha256 ?? '';
+    // Case-sensitive compare: Base64 pin-sha256 fingerprints are case-sensitive.
     if (this.pendingInteraction.kind !== 'cert_confirm' ||
       challengeId <= 0 || challengeId !== (this.pendingInteraction.challengeId ?? 0) ||
-      !expectedHash || sha256.toLowerCase() !== expectedHash.toLowerCase()) {
+      !expectedHash || sha256 !== expectedHash) {
       return { ok: false, error: '证书确认已失效或指纹不匹配' };
     }
     const scoped = `${challengeId}|${expectedHash}`;
@@ -401,6 +422,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.lastError = '';
     this.lastDiagNote = '';
     this.lastTunSummary = '';
+    this.downgradeNote = '';
+    this.lastGoodSpec = null;
+    this.netLostWaiting = false;
     this.activeTunnelId = tunnelId;
 
     const appFilesDir = this.context.getApplicationContext().filesDir;
@@ -703,6 +727,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
     if (eventType === 'tun_spec_ready') {
       this.applyDynamicTunSpec(sessionHandle, expectedGen, protocol, payloadJson);
+    } else if (eventType === 'tun_teardown') {
+      this.destroyDynamicTunOnly(sessionHandle, expectedGen, protocol);
     } else if (eventType === 'state_changed') {
       try {
         const parsed = JSON.parse(payloadJson) as Record<string, Object>;
@@ -710,13 +736,23 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         const backendState = String(parsed['backendState'] ?? '');
         if (!isNaN(st)) {
           this.currentState = st;
+          if (st === TunnelState.CONNECTED && this.pendingInteraction.kind === 'auth_url') {
+            this.pendingInteraction = { kind: 'none', tunnelId: '', sessionGen: expectedGen, challengeId: 0 };
+          }
           if (st === TunnelState.STOPPING || st === TunnelState.FAILED || st === TunnelState.DISCONNECTED) {
             const note = `${protocol} backendState=${backendState || st}`;
             hilog.warn(DOMAIN, TAG, 'state_changed to %{public}d: %{public}s', st, note);
             if (!this.lastError && st === TunnelState.FAILED) {
               this.lastError = note;
             }
-            this.lastDiagNote = note;
+            if (!this.downgradeNote) {
+              this.lastDiagNote = note;
+            }
+            // Self-clean dead TUN/routes/handle in background if native loop exited unexpectedly.
+            if ((st === TunnelState.FAILED || st === TunnelState.DISCONNECTED) &&
+              (this.hasCreatedDynamicTun || this.nativeHandle === sessionHandle)) {
+              this.cleanupTerminalDynamicSession(sessionHandle, expectedGen, st, note);
+            }
           }
         }
       } catch (_) {}
@@ -801,6 +837,58 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  private async destroyDynamicTunOnly(
+    sessionHandle: number,
+    expectedGen: number,
+    protocol: TunnelProtocol
+  ): Promise<void> {
+    const release = await this.dynamicTunLock.acquire();
+    try {
+      if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle || !this.vpnConnection) {
+        return;
+      }
+      if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen) {
+        try {
+          await this.vpnConnection.destroy();
+          hilog.info(DOMAIN, TAG, '%{public}s tun_teardown destroyed TUN', protocol);
+        } catch (_) {}
+        this.hasCreatedDynamicTun = false;
+        this.tunOwnerGen = 0;
+        this.lastGoodSpec = null;
+      }
+    } finally {
+      release();
+    }
+  }
+
+  private async cleanupTerminalDynamicSession(
+    sessionHandle: number,
+    expectedGen: number,
+    terminalState: number,
+    note: string
+  ): Promise<void> {
+    if (this.selfCleanupInFlight) {
+      return;
+    }
+    this.selfCleanupInFlight = true;
+    try {
+      const release = await this.lock.acquire();
+      try {
+        if (this.sessionGen !== expectedGen || this.nativeHandle !== sessionHandle) {
+          return;
+        }
+        hilog.warn(DOMAIN, TAG, 'Self-cleaning terminal dynamic session handle=%{public}d state=%{public}d (%{public}s)',
+          sessionHandle, terminalState, note);
+        const preserveFailed = terminalState === TunnelState.FAILED;
+        await this.teardownLocked(preserveFailed);
+      } finally {
+        release();
+      }
+    } finally {
+      this.selfCleanupInFlight = false;
+    }
+  }
+
   private async applyDynamicTunSpec(
     sessionHandle: number,
     expectedGen: number,
@@ -814,11 +902,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return;
       }
       const spec = JSON.parse(payloadJson) as PendingTunSpec;
+      // Validate candidate spec BEFORE destroying an existing working TUN.
       const vpnConfig = this.buildVpnConfigFromSpec(spec, protocol);
 
       // Rebuild TUN when dynamic DHCP/routes/MagicDNS update after initial attach owned by this gen
       if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen &&
-        (protocol === 'easytier' || protocol === 'tailscale')) {
+        (protocol === 'easytier' || protocol === 'tailscale' || protocol === 'openvpn')) {
         try {
           await this.vpnConnection.destroy();
         } catch (_) {}
@@ -841,12 +930,16 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         String(vpnConfig.isIPv6Accepted));
       let tunFd: number = -1;
       let activeConfig: vpnExtension.VpnConfig = vpnConfig;
+      let activeSpec: PendingTunSpec = spec;
       try {
         tunFd = await localConn.create(vpnConfig);
       } catch (createErr) {
         const firstErr = this.sanitizeErrorForLog(this.formatErrorMessage(createErr));
         const hasV4Addr = spec.addresses.some((a) => !a.ipv6);
-        if (vpnConfig.isIPv6Accepted && hasV4Addr) {
+        const hasV4Default = (spec.routes ?? []).some((r) => !r.ipv6 && !r.excluded && r.prefixLength === 0);
+        const hasV6Default = (spec.routes ?? []).some((r) => r.ipv6 && !r.excluded && r.prefixLength === 0);
+        const forcesV6OnlyDefault = hasV6Default && !hasV4Default;
+        if (vpnConfig.isIPv6Accepted && hasV4Addr && !forcesV6OnlyDefault) {
           hilog.warn(DOMAIN, TAG, '%{public}s dual-stack vpnConnection.create failed (%{public}s); retrying IPv4-only',
             protocol, firstErr);
           const v4Spec: PendingTunSpec = {
@@ -860,13 +953,37 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             allowIpv6: false,
           };
           activeConfig = this.buildVpnConfigFromSpec(v4Spec, protocol);
+          activeSpec = v4Spec;
           try {
             tunFd = await localConn.create(activeConfig);
-            this.lastDiagNote = `${protocol}: dual-stack TUN rejected (${firstErr}); connected with IPv4-only`;
+            this.downgradeNote = `${protocol}: dual-stack TUN rejected (${firstErr}); IPv4-only active`;
+            this.lastDiagNote = this.downgradeNote;
             hilog.warn(DOMAIN, TAG, '%{public}s IPv4-only TUN fallback succeeded fd=%{public}d', protocol, tunFd);
           } catch (v4Err) {
             const secondErr = this.sanitizeErrorForLog(this.formatErrorMessage(v4Err));
-            throw new Error(`vpnConnection.create failed (dual-stack: ${firstErr}; ipv4-only: ${secondErr})`);
+            if (this.lastGoodSpec) {
+              try {
+                const rollbackCfg = this.buildVpnConfigFromSpec(this.lastGoodSpec, protocol);
+                tunFd = await localConn.create(rollbackCfg);
+                activeConfig = rollbackCfg;
+                activeSpec = this.lastGoodSpec;
+                hilog.warn(DOMAIN, TAG, '%{public}s restored previous working TUN spec after rebuild failure', protocol);
+              } catch (_) {
+                throw new Error(`vpnConnection.create failed (dual-stack: ${firstErr}; ipv4-only: ${secondErr})`);
+              }
+            } else {
+              throw new Error(`vpnConnection.create failed (dual-stack: ${firstErr}; ipv4-only: ${secondErr})`);
+            }
+          }
+        } else if (this.lastGoodSpec) {
+          try {
+            const rollbackCfg = this.buildVpnConfigFromSpec(this.lastGoodSpec, protocol);
+            tunFd = await localConn.create(rollbackCfg);
+            activeConfig = rollbackCfg;
+            activeSpec = this.lastGoodSpec;
+            hilog.warn(DOMAIN, TAG, '%{public}s restored previous working TUN spec after rebuild failure (%{public}s)', protocol, firstErr);
+          } catch (_) {
+            throw new Error(`vpnConnection.create failed (${firstErr})`);
           }
         } else {
           throw new Error(`vpnConnection.create failed (${firstErr})`);
@@ -890,6 +1007,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
       this.hasCreatedDynamicTun = true;
       this.tunOwnerGen = expectedGen;
+      this.lastGoodSpec = activeSpec;
 
       const rc = wg.provideTunFd(sessionHandle, tunFd);
       hilog.info(DOMAIN, TAG, '%{public}s dynamic TUN created fd=%{public}d mtu=%{public}d routes=%{public}d v6=%{public}s provideRc=%{public}d gen=%{public}d',
@@ -1077,6 +1195,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.activeProtocol = 'wireguard';
     this.activeSummary = null;
     this.lastResolvedKey = '';
+    this.lastGoodSpec = null;
+    this.netLostWaiting = false;
     this.pendingInteraction = { kind: 'none', tunnelId: '', sessionGen: this.sessionGen, challengeId: 0 };
     await this.drainStatePersistQueues();
     await this.cleanupTempCertFiles();
@@ -1087,6 +1207,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.lastError = '';
       this.lastDiagNote = '';
       this.lastTunSummary = '';
+      this.downgradeNote = '';
       this.currentState = TunnelState.DISCONNECTED;
     }
   }
@@ -1230,6 +1351,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   private unwatchNetwork(): void {
+    if (this.netDebounceTimer >= 0) {
+      clearTimeout(this.netDebounceTimer);
+      this.netDebounceTimer = -1;
+    }
+    this.pendingNetReason = '';
     if (!this.netConn) {
       return;
     }
@@ -1252,7 +1378,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   private scheduleRecovery(reason: string): void {
-    if (this.nativeHandle <= 0 || this.recovering) {
+    if (this.nativeHandle <= 0) {
       return;
     }
     const now = Date.now();
@@ -1261,11 +1387,32 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       hilog.debug(DOMAIN, TAG, 'Ignoring initial sticky network event (%{public}s)', reason);
       return;
     }
-    if (now - this.lastNetEventAt < NET_CHANGE_DEBOUNCE_MS) {
+    if (reason === 'netLost') {
+      this.netLostWaiting = true;
+      // Immediately clear stale physicalNetId for dynamic protocols so reconnects don't bind dead netId.
+      if (this.activeProtocol !== 'wireguard' && this.nativeHandle > 0) {
+        try {
+          wg.updateSessionPhysicalNetId(this.nativeHandle, 0);
+        } catch (_) {}
+      }
+      // Do NOT tear down WireGuard on transient netLost; wait for netAvailable/capabilitiesChange.
       return;
     }
-    this.lastNetEventAt = now;
-    this.recoverNetwork(reason);
+    // Trailing debounce: always deliver the latest transition at the end of the window.
+    this.pendingNetReason = this.netLostWaiting ? 'netRecovered' : reason;
+    this.netLostWaiting = false;
+    if (this.netDebounceTimer >= 0) {
+      clearTimeout(this.netDebounceTimer);
+    }
+    this.netDebounceTimer = setTimeout(() => {
+      this.netDebounceTimer = -1;
+      const pending = this.pendingNetReason;
+      this.pendingNetReason = '';
+      if (pending && this.nativeHandle > 0 && !this.recovering) {
+        this.lastNetEventAt = Date.now();
+        this.recoverNetwork(pending);
+      }
+    }, NET_CHANGE_DEBOUNCE_MS);
   }
 
   /**
@@ -1282,7 +1429,18 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
     if (this.activeProtocol !== 'wireguard') {
       try {
+        const netHint = await this.queryPhysicalNetHint();
+        try {
+          wg.updateSessionPhysicalNetId(this.nativeHandle, netHint.netId);
+        } catch (_) {}
+        if (netHint.netId <= 0 && reason !== 'manual') {
+          this.netLostWaiting = true;
+          hilog.info(DOMAIN, TAG, '%{public}s offline (netId=0), waiting for physical network', this.activeProtocol);
+          return { ok: true, error: '' };
+        }
         const rc = wg.reconnectSession(this.nativeHandle);
+        hilog.info(DOMAIN, TAG, '%{public}s reconnectSession(reason=%{public}s, netId=%{public}d) rc=%{public}d',
+          this.activeProtocol, reason, netHint.netId, rc);
         return rc === 0 ? { ok: true, error: '' } : { ok: false, error: '触发重连失败' };
       } finally {
         release();
@@ -1359,6 +1517,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
   private async resolveAllEndpoints(summary: ConfigSummary): Promise<ResolvedEndpoint[]> {
     const out: ResolvedEndpoint[] = [];
+    let resolvedCount = 0;
+    let firstErr: string = '';
     for (let i = 0; i < summary.peers.length; i++) {
       const peer = summary.peers[i];
       if (!peer.endpointHost || !peer.endpointPort) {
@@ -1368,21 +1528,32 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const port = peer.endpointPort;
       if (this.isIpLiteral(host)) {
         out.push({ peerIndex: i, ip: host, port: port });
+        resolvedCount += 1;
         continue;
       }
       try {
         const addrs = await connection.getAddressesByName(host);
         if (addrs && addrs.length > 0) {
-          const picked = addrs.find((a) => !a.address.includes(':')) ?? addrs[0];
+          // Prefer IPv4 when available; fall back to IPv6 candidate seamlessly.
+          const v4 = addrs.find((a) => !a.address.includes(':'));
+          const picked = v4 ?? addrs[0];
           out.push({ peerIndex: i, ip: picked.address, port: port });
+          resolvedCount += 1;
           hilog.info(DOMAIN, TAG, 'Resolved peer %{public}d endpoint host to %{public}s:%{public}d',
             i, picked.address, port);
         } else {
-          throw new Error(`无法解析域名: ${host}`);
+          const msg = `无法解析域名: ${host}`;
+          if (!firstErr) firstErr = msg;
+          hilog.warn(DOMAIN, TAG, 'Peer %{public}d DNS empty for %{public}s', i, host);
         }
-      } catch (err) {
-        throw new Error(`物理网络 DNS 解析失败 (${host})`);
+      } catch (_) {
+        const msg = `物理网络 DNS 解析失败 (${host})`;
+        if (!firstErr) firstErr = msg;
+        hilog.warn(DOMAIN, TAG, 'Peer %{public}d DNS lookup failed for %{public}s', i, host);
       }
+    }
+    if (resolvedCount === 0 && firstErr) {
+      throw new Error(firstErr);
     }
     return out;
   }

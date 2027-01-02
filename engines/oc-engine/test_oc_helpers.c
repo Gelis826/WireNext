@@ -91,6 +91,43 @@ int main(void) {
     oc_json_escape("a\"b\\c\nd", esc, sizeof(esc));
     assert(strcmp(esc, "a\\\"b\\\\c\\nd") == 0);
 
+    /* 10. Dynamic heap JSON buffer grows cleanly past 4 KiB */
+    oc_dyn_buf_t db;
+    assert(oc_dyn_init(&db, 64, 16384) == 0);
+    for (int i = 0; i < 200; i++) {
+        assert(oc_dyn_appendf(&db, "{\"r\":\"10.0.%d.0/24\"},", i) == 0);
+    }
+    assert(db.len > 4096);
+    assert(oc_dyn_appendf(&db, "%020000d", 0) != 0); /* enforces max_cap */
+    oc_dyn_free(&db);
+
+    /* 11. Lexical JSON parser skips string values & nested objects */
+    const char* tricky = "{\"note\":\"\\\"username\\\":\\\"fake\\\"\",\"nested\":{\"username\":\"inner\",\"flag\":true},\"username\":\"realuser\",\"count\":42,\"flag\":false}";
+    char val[64];
+    assert(oc_json_get_string(tricky, "username", val, sizeof(val)) == 1);
+    assert(strcmp(val, "realuser") == 0);
+    assert(oc_json_get_bool(tricky, "flag", 1) == 0);
+    assert(oc_json_get_int(tricky, "count", 0) == 42);
+    assert(oc_json_get_string("{\"a\":\"1\",\"newGroup\":true}", "newGroup", val, sizeof(val)) == 0);
+    assert(oc_json_get_bool("{\"a\":\"1\",\"newGroup\":true}", "newGroup", 0) == 1);
+
+    /* 12. Split route parser handles bare IPv6 as /128 & netmask6 */
+    char raddr[128];
+    int rpref = 0, rv6 = 0;
+    assert(oc_parse_split_route("2001:db8::1", raddr, sizeof(raddr), &rpref, &rv6) == 0);
+    assert(strcmp(raddr, "2001:db8::1") == 0 && rpref == 128 && rv6 == 1);
+    assert(oc_parse_split_route("fd00::/48", raddr, sizeof(raddr), &rpref, &rv6) == 0);
+    assert(strcmp(raddr, "fd00::") == 0 && rpref == 48 && rv6 == 1);
+    assert(oc_parse_split_route("10.1.0.0/255.255.0.0", raddr, sizeof(raddr), &rpref, &rv6) == 0);
+    assert(strcmp(raddr, "10.1.0.0") == 0 && rpref == 16 && rv6 == 0);
+    assert(oc_ipv6_netmask_to_prefix("ffff:ffff:ffff:ffff::") == 64);
+
+    /* 13. Protocol whitelist */
+    assert(strcmp(oc_normalize_protocol("gp"), "gp") == 0);
+    assert(strcmp(oc_normalize_protocol("fortinet"), "fortinet") == 0);
+    assert(strcmp(oc_normalize_protocol("evil"), "anyconnect") == 0);
+    assert(strcmp(oc_normalize_protocol(NULL), "anyconnect") == 0);
+
     printf("ALL oc_helpers unit tests passed.\n");
     return 0;
 }

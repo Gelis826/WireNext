@@ -10,9 +10,9 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 const DOMAIN: number = 0x2026;
 const TAG: string = 'ShareSave';
 
-export function base64ToArrayBuffer(b64: string): ArrayBuffer {
+export async function base64ToArrayBuffer(b64: string): Promise<ArrayBuffer> {
   const helper = new util.Base64Helper();
-  const u8 = helper.decodeSync(b64);
+  const u8 = await helper.decode(b64);
   const copy = new Uint8Array(u8.byteLength);
   copy.set(u8);
   return copy.buffer;
@@ -73,8 +73,10 @@ export async function savePngBytesToGallery(
 
 /**
  * Removes leftover plaintext `.conf` temporary share files from `context.cacheDir`.
+ * When `includeOcTemp` is true (cold start with no active VPN session), also
+ * scrubs and deletes stale OpenConnect `oc_*.key` / `oc_*.crt` files left by crashes.
  */
-export async function cleanupCachedConfFiles(context: common.Context): Promise<void> {
+export async function cleanupCachedConfFiles(context: common.Context, includeOcTemp: boolean = false): Promise<void> {
   const cacheDir = context.cacheDir;
   if (!cacheDir) {
     return;
@@ -82,7 +84,10 @@ export async function cleanupCachedConfFiles(context: common.Context): Promise<v
   try {
     const names = await fs.listFile(cacheDir);
     for (const name of names) {
-      if (name.toLowerCase().endsWith('.conf')) {
+      const lower = name.toLowerCase();
+      const isConf = lower.endsWith('.conf');
+      const isOcTemp = includeOcTemp && lower.startsWith('oc_') && (lower.endsWith('.key') || lower.endsWith('.crt'));
+      if (isConf || isOcTemp) {
         try {
           await fs.unlink(`${cacheDir}/${name}`);
         } catch (_) {}

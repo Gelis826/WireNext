@@ -211,6 +211,8 @@ struct PeerRuntime {
     last_handshake_trigger: Option<Instant>,
     connected_ever: bool,
     handshake_requested: bool,
+    awaiting_recovery: bool,
+    hs_baseline: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -347,6 +349,8 @@ impl TunnelEngine {
                 last_handshake_trigger: None,
                 connected_ever: false,
                 handshake_requested: false,
+                awaiting_recovery: false,
+                hs_baseline: None,
             });
         }
 
@@ -620,30 +624,39 @@ fn open_udp_socket(ipv6: bool) -> Result<RawFd, String> {
     }
 
     unsafe {
-        libc::setsockopt(
+        if libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
             &UDP_BUF_SIZE as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
+        ) != 0
+        {
+            wg_warn!("SO_RCVBUF failed on fd={}: {}", fd, std::io::Error::last_os_error());
+        }
+        if libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_SNDBUF,
             &UDP_BUF_SIZE as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        ) != 0
+        {
+            wg_warn!("SO_SNDBUF failed on fd={}: {}", fd, std::io::Error::last_os_error());
+        }
 
         if ipv6 {
             let one: libc::c_int = 1;
-            libc::setsockopt(
+            if libc::setsockopt(
                 fd,
                 libc::IPPROTO_IPV6,
                 libc::IPV6_V6ONLY,
                 &one as *const libc::c_int as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+            ) != 0
+            {
+                wg_warn!("IPV6_V6ONLY failed on fd={}: {}", fd, std::io::Error::last_os_error());
+            }
             let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
             addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             addr.sin6_port = 0;
@@ -762,6 +775,10 @@ fn run_poll_loop(
                             *g = payload.endpoint_label;
                         }
                         wg_info!("swapped UDP sockets on network update, triggering handshake");
+                        for peer in ctx.peers.iter_mut() {
+                            peer.awaiting_recovery = true;
+                            peer.hs_baseline = peer.tunn.stats().0;
+                        }
                         trigger_all_handshakes(
                             &mut ctx.peers,
                             &ctx.sockets,
@@ -769,9 +786,15 @@ fn run_poll_loop(
                             &shared,
                             true,
                         );
+                        // Rebuild pollfd array immediately so we never touch the closed old fd.
+                        continue;
                     }
                     WorkerCommand::TriggerHandshake => {
                         wg_info!("manual/tier-1 handshake trigger");
+                        for peer in ctx.peers.iter_mut() {
+                            peer.awaiting_recovery = true;
+                            peer.hs_baseline = peer.tunn.stats().0;
+                        }
                         trigger_all_handshakes(
                             &mut ctx.peers,
                             &ctx.sockets,
@@ -1161,23 +1184,46 @@ fn process_peer_datagram(
     }
 }
 
+fn is_fresh_handshake_after_recovery(
+    awaiting_recovery: bool,
+    baseline: Option<Duration>,
+    elapsed: Duration,
+    last_seen: Option<Duration>,
+    requested: bool,
+) -> bool {
+    if awaiting_recovery {
+        match baseline {
+            None => true,
+            Some(base) => elapsed < base,
+        }
+    } else {
+        match last_seen {
+            None => true,
+            Some(prev) => {
+                elapsed + Duration::from_secs(1) < prev
+                    || (requested && elapsed < Duration::from_secs(5))
+            }
+        }
+    }
+}
+
 fn observe_handshake(peer_idx: usize, peer: &mut PeerRuntime, shared: &SharedState) {
     let (time_since_hs, _tx, _rx, _loss, rtt) = peer.tunn.stats();
     if let Some(r) = rtt {
         shared.rtt_ms.store(r as i32, Ordering::Relaxed);
     }
     if let Some(elapsed) = time_since_hs {
-        let is_new = match peer.last_handshake_seen {
-            None => true,
-            // Handshake reset to smaller duration -> brand new handshake completed!
-            // Also handles rapid sub-second re-handshakes triggered by SwapNetwork/TriggerHandshake.
-            Some(prev) => {
-                elapsed + Duration::from_secs(1) < prev
-                    || (peer.handshake_requested && elapsed < Duration::from_secs(5))
-            }
-        };
+        let is_new = is_fresh_handshake_after_recovery(
+            peer.awaiting_recovery,
+            peer.hs_baseline,
+            elapsed,
+            peer.last_handshake_seen,
+            peer.handshake_requested,
+        );
         peer.last_handshake_seen = Some(elapsed);
         if is_new {
+            peer.awaiting_recovery = false;
+            peer.hs_baseline = None;
             peer.handshake_requested = false;
             let now = now_epoch_sec();
             let hs_epoch = now.saturating_sub(elapsed.as_secs());
@@ -1190,10 +1236,15 @@ fn observe_handshake(peer_idx: usize, peer: &mut PeerRuntime, shared: &SharedSta
                 elapsed.as_secs(),
                 rtt
             );
-        }
-        let st = TunnelState::from_i32(shared.state.load(Ordering::SeqCst));
-        if st == TunnelState::Connecting || st == TunnelState::Reconnecting {
-            shared.set_state(TunnelState::Connected);
+            let st = TunnelState::from_i32(shared.state.load(Ordering::SeqCst));
+            if st == TunnelState::Connecting || st == TunnelState::Reconnecting {
+                shared.set_state(TunnelState::Connected);
+            }
+        } else if !peer.awaiting_recovery {
+            let st = TunnelState::from_i32(shared.state.load(Ordering::SeqCst));
+            if st == TunnelState::Connecting || st == TunnelState::Reconnecting {
+                shared.set_state(TunnelState::Connected);
+            }
         }
     }
 }
@@ -1423,5 +1474,33 @@ mod tests {
                 libc::close(peer_fd);
             }
         }
+    }
+
+    #[test]
+    fn recovery_baseline_rejects_stale_handshake() {
+        // Pre-switch handshake was 3s ago; 4s later it is still stale (must NOT confirm recovery).
+        assert!(!is_fresh_handshake_after_recovery(
+            true,
+            Some(Duration::from_secs(3)),
+            Duration::from_secs(4),
+            Some(Duration::from_secs(3)),
+            true,
+        ));
+        // Fresh post-switch handshake reset elapsed to 0s (MUST confirm recovery).
+        assert!(is_fresh_handshake_after_recovery(
+            true,
+            Some(Duration::from_secs(3)),
+            Duration::from_secs(0),
+            Some(Duration::from_secs(4)),
+            true,
+        ));
+        // No baseline (never connected) accepts first handshake.
+        assert!(is_fresh_handshake_after_recovery(
+            true,
+            None,
+            Duration::from_secs(1),
+            None,
+            true,
+        ));
     }
 }

@@ -128,6 +128,18 @@ func TestVaultStateStoreRoundTripAndMonotonicSeq(t *testing.T) {
 	if _, err := reloaded.ReadState(key); err != ipn.ErrStateNotExist {
 		t.Fatalf("expected ErrStateNotExist after delete, got %v", err)
 	}
+
+	// Corrupt snapshot MUST return decode error instead of ErrStateNotExist
+	corrupt := NewVaultStateStore("{bad-json", nil)
+	if corrupt.LoadError() == nil {
+		t.Fatal("expected non-nil LoadError for corrupt JSON")
+	}
+	if _, err := corrupt.ReadState(key); err == nil || err == ipn.ErrStateNotExist {
+		t.Fatalf("expected real error for corrupt store, got %v", err)
+	}
+	if err := corrupt.WriteState(key, []byte("x")); err == nil {
+		t.Fatal("expected WriteState refused on corrupt store")
+	}
 }
 
 func TestDynamicTUNAttachDoesNotStealEventUp(t *testing.T) {
