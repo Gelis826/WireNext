@@ -36,7 +36,7 @@
 
 **WireNext** (`dev.gelis.wglink`) is a native 5-core VPN client for **HarmonyOS NEXT**, built with **ArkTS / ArkUI V2**, **C++ NAPI**, and isolated multi-protocol engines (**WireGuard®**, **OpenVPN UDP/TCP**, **EasyTier**, **Tailscale / Headscale**, and **OpenConnect**). Designed for self-hosted NAS access, enterprise remote work, and private mesh networking with zero built-in servers, zero accounts, and zero restricted ACL permissions across **phone, tablet, and 2-in-1** devices.
 
-> **AppGallery Invite Test**: [Join Invite Test](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · Code: `VjVBq8bDPn` (Phone / Tablet / 2-in-1; version subject to AppGallery page)
+> **AppGallery Invite Test**: [Join Invite Test](https://appgallery.huawei.com/link/invite-test-wap?taskId=cc6ab6ea30030a21177ec1dcd76643b6&invitationCode=VjVBq8bDPn) · Code: `VjVBq8bDPn` (Phone / Tablet / 2-in-1; version subject to AppGallery page)
 >
 > **Docs**: [Privacy Policy](https://gelis826.github.io/WireNext/privacy-policy.html) · [User Agreement](https://gelis826.github.io/WireNext/user-agreement.html) · [Open Source Licenses](https://gelis826.github.io/WireNext/open-source-licenses.html) · [Architecture (docs/architecture.md)](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
@@ -112,7 +112,7 @@ flowchart LR
 
 ### End Users
 
-- **AppGallery Invite Test (Recommended)**: [Join via invite link](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) (code: `VjVBq8bDPn`; Phone / Tablet / 2-in-1; version subject to AppGallery page).
+- **AppGallery Invite Test (Recommended)**: [Join via invite link](https://appgallery.huawei.com/link/invite-test-wap?taskId=cc6ab6ea30030a21177ec1dcd76643b6&invitationCode=VjVBq8bDPn) (code: `VjVBq8bDPn`; Phone / Tablet / 2-in-1; version subject to AppGallery page).
 
 ### Local Build (3 Steps)
 

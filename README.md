@@ -36,7 +36,7 @@
 
 **WireNext**（包名 `dev.gelis.wglink`）是一款基于 **ArkTS / ArkUI V2**、**C++ NAPI** 与独立隔离多协议引擎构建的 HarmonyOS NEXT 原生五核 VPN 客户端，同时支持 **WireGuard®**、**OpenVPN（UDP / TCP）**、**EasyTier 异地组网**、**Tailscale / Headscale** 与 **OpenConnect（AnyConnect / `ocserv`）**。面向企业远程办公、NAS 内网访问与异地组网，无内置服务器、零账号、零受限 ACL 权限，支持 **手机（`phone`）、平板（`tablet`）与二合一设备（`2in1`）**。
 
-> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（支持 HarmonyOS 手机 / 平板 / PC(2in1)，具体在测版本以应用市场页面为准）
+> **华为应用市场邀请测试（免配置推荐）**：[点击加入邀请测试并下载安装](https://appgallery.huawei.com/link/invite-test-wap?taskId=cc6ab6ea30030a21177ec1dcd76643b6&invitationCode=VjVBq8bDPn) · 邀请码：`VjVBq8bDPn`（支持 HarmonyOS 手机 / 平板 / PC(2in1)，具体在测版本以应用市场页面为准）
 >
 > **相关文档**：[隐私政策](https://gelis826.github.io/WireNext/privacy-policy.html) · [用户协议](https://gelis826.github.io/WireNext/user-agreement.html) · [开源许可声明](https://gelis826.github.io/WireNext/open-source-licenses.html) · [技术方案（docs/architecture.md）](./docs/architecture.md) · [Issues](https://github.com/Gelis826/WireNext/issues)
 
@@ -113,7 +113,7 @@ flowchart LR
 
 ### 普通用户
 
-- **华为应用市场邀请测试（推荐）**：打开 [邀请测试链接](https://appgallery.huawei.com/link/invite-test-wap?taskId=6895a4b35e7f5989bf6554d18e25a0fc&invitationCode=VjVBq8bDPn) 直接加入并从应用市场安装（无需编译或重签名）。
+- **华为应用市场邀请测试（推荐）**：打开 [邀请测试链接](https://appgallery.huawei.com/link/invite-test-wap?taskId=cc6ab6ea30030a21177ec1dcd76643b6&invitationCode=VjVBq8bDPn) 直接加入并从应用市场安装（无需编译或重签名）。
   - 邀请码：`VjVBq8bDPn`
   - 支持设备：HarmonyOS 手机 / 平板 / PC(2in1)（具体在测版本以应用市场页面为准）
 
