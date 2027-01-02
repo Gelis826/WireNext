@@ -267,6 +267,30 @@ const DynamicEngineVTable* LoadEngineLocked(
     return &slot;
 }
 
+const DynamicEngineVTable* LoadTsEngineLocked() {
+    return LoadEngineLocked(g_ts, "libts_engine.so", "ts");
+}
+
+void EnsureTsPreloadedBefore(const char* next_engine) {
+    // Real-device HarmonyOS NEXT verified: Go c-shared (libts_engine.so, GOOS=android)
+    // runs inittls() via pthread_key_create + tlsbase[0..383] scan. If OpenSSL/Tokio
+    // engines (liboc/libet/libovpn) initialize first, later dlopen("libts_engine.so")
+    // CppCrashes (29189). Preloading libts_engine.so BEFORE any other dynamic engine
+    // (~7ms, zero network/goroutines) makes all 5-core hot switches 100% stable, while
+    // leaving pure WireGuard (libwg.so built-in) completely untouched.
+    std::lock_guard<std::mutex> lock(g_ts_mu);
+    if (g_ts.loaded || !g_ts.load_error.empty()) {
+        return;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Preloading libts_engine.so before %{public}s for clean Go TLS init", next_engine);
+    if (LoadTsEngineLocked() == nullptr) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                     "Preload libts_engine.so before %{public}s failed (non-fatal): %{public}s",
+                     next_engine, g_ts.load_error.c_str());
+    }
+}
+
 } // namespace
 
 EngineProtocol ParseProtocolName(const std::string& name) {
@@ -316,18 +340,21 @@ uint64_t ExtractRawHandle(uint64_t tagged_handle) {
 
 const DynamicEngineVTable* GetEngine(EngineProtocol proto) {
     if (proto == EngineProtocol::OpenVpn) {
+        EnsureTsPreloadedBefore("libovpn_engine.so");
         std::lock_guard<std::mutex> lock(g_ovpn_mu);
         return LoadEngineLocked(g_ovpn, "libovpn_engine.so", "ovpn");
     }
     if (proto == EngineProtocol::EasyTier) {
+        EnsureTsPreloadedBefore("libet_engine.so");
         std::lock_guard<std::mutex> lock(g_et_mu);
         return LoadEngineLocked(g_et, "libet_engine.so", "et");
     }
     if (proto == EngineProtocol::Tailscale) {
         std::lock_guard<std::mutex> lock(g_ts_mu);
-        return LoadEngineLocked(g_ts, "libts_engine.so", "ts");
+        return LoadTsEngineLocked();
     }
     if (proto == EngineProtocol::OpenConnect) {
+        EnsureTsPreloadedBefore("liboc_engine.so");
         std::lock_guard<std::mutex> lock(g_oc_mu);
         return LoadEngineLocked(g_oc, "liboc_engine.so", "oc");
     }

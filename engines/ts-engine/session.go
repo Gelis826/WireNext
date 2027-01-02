@@ -72,19 +72,28 @@ func (r *ohosRouter) Up() error    { return nil }
 func (r *ohosRouter) Close() error { return nil }
 
 func (r *ohosRouter) SetDNSConfig(servers []string, domains []string) {
+	// Store DNS snapshot only; wgengine.Config.ReconfigureVPN calls Flush()
+	// once after both Router.Set() and DNS.Set() finish so HarmonyOS creates
+	// the TUN interface exactly once with merged routes + MagicDNS.
 	r.mu.Lock()
 	r.lastDNS = append([]string(nil), servers...)
 	r.lastDomains = append([]string(nil), domains...)
+	r.mu.Unlock()
+}
+
+func (r *ohosRouter) Flush() error {
+	r.mu.Lock()
 	cfg := r.lastCfg
 	if cfg == nil || len(cfg.LocalAddrs) == 0 {
 		r.mu.Unlock()
-		return
+		return nil
 	}
 	spec, changed, cb := r.buildAndDiffLocked(cfg)
 	r.mu.Unlock()
 	if changed && cb != nil {
 		cb(spec)
 	}
+	return nil
 }
 
 func (r *ohosRouter) buildAndDiffLocked(cfg *router.Config) (tunSpecJSON, bool, func(tunSpecJSON)) {
@@ -186,12 +195,7 @@ func (r *ohosRouter) Set(cfg *router.Config) error {
 	}
 	r.mu.Lock()
 	r.lastCfg = cfg.Clone()
-	spec, changed, cb := r.buildAndDiffLocked(r.lastCfg)
 	r.mu.Unlock()
-
-	if changed && cb != nil {
-		cb(spec)
-	}
 	return nil
 }
 
@@ -440,15 +444,16 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 
 	emitLog(4, "[ts] step: wgengine.NewUserspaceEngine")
 	eng, err := wgengine.NewUserspaceEngine(logf, wgengine.Config{
-		Tun:           dynTun,
-		Router:        ohRouter,
-		DNS:           dnsCfg,
-		NetMon:        nm,
-		Dialer:        dialer,
-		HealthTracker: ht,
-		Metrics:       metrics,
-		EventBus:      sys.Bus.Get(),
-		SetSubsystem:  sys.Set,
+		Tun:            dynTun,
+		Router:         ohRouter,
+		DNS:            dnsCfg,
+		ReconfigureVPN: ohRouter.Flush,
+		NetMon:         nm,
+		Dialer:         dialer,
+		HealthTracker:  ht,
+		Metrics:        metrics,
+		EventBus:       sys.Bus.Get(),
+		SetSubsystem:   sys.Set,
 	})
 	if err != nil {
 		cancel()
@@ -627,8 +632,13 @@ func (s *tsSession) monitorLoop() {
 
 func (s *tsSession) provideTunFd(tunFd int) int32 {
 	if tunFd < 0 {
-		s.failed.Store(true)
-		return -1
+		// Detach semantics: close our dup(oldTunFd) cleanly without failing the
+		// session so HarmonyOS releases the old vpn-tun before recreating it.
+		if s.dynTun != nil {
+			s.dynTun.Detach()
+		}
+		emitLog(4, "[ts] provideTunFd detached current TUN fd")
+		return 0
 	}
 	// Mandatory F_DUPFD_CLOEXEC: wireguard-go NativeTun.Close() closes its FD.
 	dupFd, err := unix.FcntlInt(uintptr(tunFd), unix.F_DUPFD_CLOEXEC, 0)

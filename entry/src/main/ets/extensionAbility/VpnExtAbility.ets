@@ -848,6 +848,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return;
       }
       if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen) {
+        if (protocol === 'tailscale') {
+          try {
+            wg.provideTunFd(sessionHandle, -1);
+          } catch (_) {}
+        }
         try {
           await this.vpnConnection.destroy();
           hilog.info(DOMAIN, TAG, '%{public}s tun_teardown destroyed TUN', protocol);
@@ -908,6 +913,15 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     return `cfg(v4=${v4},v6=${v6},routes=${routes},excl=${excl},dns=${dns},dns6=${dns6},dom=${dom},mtu=${mtu})`;
   }
 
+  private shortErrCode(msg: string): string {
+    const m = /code=(\d+)/.exec(msg);
+    if (m) {
+      return m[1];
+    }
+    const clean = msg.replace(/\s+/g, ' ').trim();
+    return clean.length > 32 ? `${clean.slice(0, 32)}...` : clean;
+  }
+
   private async applyDynamicTunSpec(
     sessionHandle: number,
     expectedGen: number,
@@ -924,9 +938,16 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       // Validate candidate spec BEFORE destroying an existing working TUN.
       const vpnConfig = this.buildVpnConfigFromSpec(spec, protocol);
 
-      // Rebuild TUN when dynamic DHCP/routes/MagicDNS update after initial attach owned by this gen
+      // Rebuild TUN when dynamic DHCP/routes/MagicDNS update after initial attach owned by this gen.
+      // For Tailscale, detach rawFdTUN first (provideTunFd(-1)) so dup(oldTunFd) is closed
+      // before HarmonyOS destroys vpn-tun; otherwise subsequent create() returns 2200003.
       if (this.hasCreatedDynamicTun && this.tunOwnerGen === expectedGen &&
         (protocol === 'easytier' || protocol === 'tailscale' || protocol === 'openvpn')) {
+        if (protocol === 'tailscale') {
+          try {
+            wg.provideTunFd(sessionHandle, -1);
+          } catch (_) {}
+        }
         await this.destroyStaleVpn(this.vpnConnection);
         this.hasCreatedDynamicTun = false;
         this.tunOwnerGen = 0;
@@ -943,19 +964,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         String(vpnConfig.isIPv4Accepted),
         String(vpnConfig.isIPv6Accepted));
 
-      // Build ordered compatibility retry ladder:
+      // Concise 3-tier compatibility ladder (prevents VPN status-bar icon flicker):
       // 1) full (dual-stack + valid excluded routes + DNS + searchDomains)
-      // 2) no-exclude-v4dns (dual-stack without excluded routes or IPv6 DNS)
-      // 3) no-exclude-v4dns-nodom (same without searchDomains)
-      // 4) ipv4-only (when allowed by policy and IPv4 address exists)
+      // 2) no-dns (dual-stack addresses + non-excluded routes, zero DNS/domains — matches fix6)
+      // 3) ipv4-only-nodns (IPv4-only without DNS/domains, when policy allows)
       interface CreateAttempt {
         label: string;
+        shortLabel: string;
         spec: PendingTunSpec;
         cfg: vpnExtension.VpnConfig;
       }
       const attempts: CreateAttempt[] = [];
       const seenShapes = new Set<string>();
-      const pushAttempt = (label: string, candSpec: PendingTunSpec): void => {
+      const pushAttempt = (label: string, shortLabel: string, candSpec: PendingTunSpec): void => {
         try {
           const candCfg = this.buildVpnConfigFromSpec(candSpec, protocol);
           const shape = this.formatVpnConfigShape(candCfg);
@@ -963,32 +984,21 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             return;
           }
           seenShapes.add(shape);
-          attempts.push({ label, spec: candSpec, cfg: candCfg });
+          attempts.push({ label, shortLabel, spec: candSpec, cfg: candCfg });
         } catch (_) {}
       };
 
-      pushAttempt('full', spec);
+      pushAttempt('full', 'full', spec);
+      const nonExcludedRoutes = (spec.routes ?? []).filter((r) => !r.excluded);
       const hasExcluded = (spec.routes ?? []).some((r) => r.excluded);
-      const hasV6Dns = (spec.dnsAddresses ?? []).some((d) => d.includes(':'));
       const hasDomains = (spec.searchDomains ?? []).length > 0;
-      if (hasExcluded || hasV6Dns) {
-        pushAttempt('no-exclude-v4dns', {
+      const hasAnyDns = (spec.dnsAddresses ?? []).length > 0;
+      if (hasExcluded || hasAnyDns || hasDomains) {
+        pushAttempt('no-dns', 'nodns', {
           sessionName: spec.sessionName,
           addresses: spec.addresses,
-          routes: (spec.routes ?? []).filter((r) => !r.excluded),
-          dnsAddresses: (spec.dnsAddresses ?? []).filter((d) => !d.includes(':')),
-          searchDomains: spec.searchDomains ?? [],
-          mtu: spec.mtu,
-          allowIpv4: spec.allowIpv4,
-          allowIpv6: spec.allowIpv6,
-        });
-      }
-      if (hasExcluded || hasV6Dns || hasDomains) {
-        pushAttempt('no-exclude-v4dns-nodom', {
-          sessionName: spec.sessionName,
-          addresses: spec.addresses,
-          routes: (spec.routes ?? []).filter((r) => !r.excluded),
-          dnsAddresses: (spec.dnsAddresses ?? []).filter((d) => !d.includes(':')),
+          routes: nonExcludedRoutes,
+          dnsAddresses: [],
           searchDomains: [],
           mtu: spec.mtu,
           allowIpv4: spec.allowIpv4,
@@ -1000,11 +1010,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const hasV6Default = (spec.routes ?? []).some((r) => r.ipv6 && !r.excluded && r.prefixLength === 0);
       const forcesV6OnlyDefault = hasV6Default && !hasV4Default;
       if (vpnConfig.isIPv6Accepted && hasV4Addr && !forcesV6OnlyDefault) {
-        pushAttempt('ipv4-only', {
+        pushAttempt('ipv4-only-nodns', 'v4nodns', {
           sessionName: spec.sessionName,
           addresses: spec.addresses.filter((a) => !a.ipv6),
-          routes: (spec.routes ?? []).filter((r) => !r.ipv6 && !r.excluded),
-          dnsAddresses: (spec.dnsAddresses ?? []).filter((d) => !d.includes(':')),
+          routes: nonExcludedRoutes.filter((r) => !r.ipv6),
+          dnsAddresses: [],
           searchDomains: [],
           mtu: spec.mtu,
           allowIpv4: true,
@@ -1016,7 +1026,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       let activeConfig: vpnExtension.VpnConfig = vpnConfig;
       let activeSpec: PendingTunSpec = spec;
       let matchedTier: string = 'full';
-      const errSummaries: string[] = [];
+      const traceParts: string[] = [];
 
       for (let i = 0; i < attempts.length; i++) {
         const attempt = attempts[i];
@@ -1025,18 +1035,20 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           activeConfig = attempt.cfg;
           activeSpec = attempt.spec;
           matchedTier = attempt.label;
+          traceParts.push(`${attempt.shortLabel}:OK`);
           if (i > 0) {
-            const note = `${protocol}: compat=${attempt.label} active (${errSummaries[0]})`;
+            const ladder = traceParts.join(' | ');
+            const note = `${protocol}: compat=${attempt.label} (${ladder})`;
             this.downgradeNote = note;
             this.lastDiagNote = note;
-            hilog.warn(DOMAIN, TAG, '%{public}s TUN fallback succeeded tier=%{public}s fd=%{public}d %{public}s',
-              protocol, attempt.label, tunFd, this.formatVpnConfigShape(attempt.cfg));
+            hilog.warn(DOMAIN, TAG, '%{public}s TUN fallback succeeded fd=%{public}d %{public}s [%{public}s]',
+              protocol, tunFd, this.formatVpnConfigShape(attempt.cfg), ladder);
           }
           break;
         } catch (createErr) {
           const msg = this.sanitizeErrorForLog(this.formatErrorMessage(createErr));
           const shape = this.formatVpnConfigShape(attempt.cfg);
-          errSummaries.push(`${attempt.label}: ${msg} [${shape}]`);
+          traceParts.push(`${attempt.shortLabel}:${this.shortErrCode(msg)}`);
           hilog.warn(DOMAIN, TAG, '%{public}s vpnConnection.create failed tier=%{public}s %{public}s: %{public}s',
             protocol, attempt.label, shape, msg);
           // ALWAYS destroy half-created VPN object and settle before retrying or exiting
@@ -1045,23 +1057,32 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         }
       }
 
+      // Only attempt rollback once if lastGoodSpec has a shape not already tried above.
       if (tunFd < 0 && this.lastGoodSpec) {
         try {
           const rollbackCfg = this.buildVpnConfigFromSpec(this.lastGoodSpec, protocol);
-          tunFd = await localConn.create(rollbackCfg);
-          activeConfig = rollbackCfg;
-          activeSpec = this.lastGoodSpec;
-          matchedTier = 'rollback';
-          hilog.warn(DOMAIN, TAG, '%{public}s restored previous working TUN spec after rebuild failure', protocol);
+          const rbShape = this.formatVpnConfigShape(rollbackCfg);
+          if (!seenShapes.has(rbShape)) {
+            tunFd = await localConn.create(rollbackCfg);
+            activeConfig = rollbackCfg;
+            activeSpec = this.lastGoodSpec;
+            matchedTier = 'rollback';
+            traceParts.push('rb:OK');
+            const note = `${protocol}: rollback (${traceParts.join(' | ')})`;
+            this.downgradeNote = note;
+            this.lastDiagNote = note;
+            hilog.warn(DOMAIN, TAG, '%{public}s restored previous working TUN spec [%{public}s]',
+              protocol, traceParts.join(' | '));
+          }
         } catch (rbErr) {
           const rbMsg = this.sanitizeErrorForLog(this.formatErrorMessage(rbErr));
-          errSummaries.push(`rollback: ${rbMsg}`);
+          traceParts.push(`rb:${this.shortErrCode(rbMsg)}`);
           await this.destroyStaleVpn(localConn);
         }
       }
 
       if (tunFd < 0) {
-        throw new Error(`vpnConnection.create failed (${errSummaries.join('; ')})`);
+        throw new Error(`vpnConnection.create failed [${traceParts.join(' | ')}]`);
       }
       createdLocal = tunFd >= 0;
 
