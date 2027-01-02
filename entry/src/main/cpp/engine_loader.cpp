@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <hilog/log.h>
 #include <mutex>
+#include <pthread.h>
 #include <signal.h>
 #include <cstring>
 namespace wglink {
@@ -64,9 +65,33 @@ void LoadOptionalSym(void* dl, const char* name, Fn& out) {
 }
 
 void EnsureGoSafeSignals() {
-    // Earlier C engines (e.g. liboc_engine.so linking OpenSSL/libopenconnect) may
-    // touch sigaction or sigprocmask on worker threads. Go's c-shared runtime
-    // aborts if a non-Go handler lacks SA_ONSTACK or if fault signals stay masked.
+    // Earlier C/Rust engines (libovpn_engine.so, libet_engine.so, liboc_engine.so)
+    // may touch sigaction, sigaltstack, or sigprocmask on worker threads.
+    // 1) Never touch HarmonyOS musl internal/RT signals (32..63: SIGTIMER, SIGCANCEL,
+    //    SIGSYNCCALL, MUSL_SIGNAL_*); Go c-shared initsig only handles standard signals.
+    // 2) Unblock synchronous fault/pipe signals on the loader thread.
+    // 3) Audit existing custom handlers on standard signals (1..31) for SA_ONSTACK.
+    // 4) Log sigaltstack state and disable undersized (<32 KiB) altstack so Go's
+    //    minitSignalStack() allocates a full 32 KiB gsignal stack instead of adopting
+    //    OHOS arm64's 12 KiB SIGSTKSZ.
+    stack_t ss;
+    std::memset(&ss, 0, sizeof(ss));
+    if (sigaltstack(nullptr, &ss) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "Pre-TS sigaltstack: flags=0x%{public}x size=%{public}zu",
+                     static_cast<unsigned int>(ss.ss_flags), ss.ss_size);
+        if ((ss.ss_flags & SS_DISABLE) == 0 && ss.ss_size < 32768) {
+            stack_t off;
+            std::memset(&off, 0, sizeof(off));
+            off.ss_flags = SS_DISABLE;
+            if (sigaltstack(&off, nullptr) == 0) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                             "Disabled undersized sigaltstack (%{public}zu < 32768) before loading libts_engine.so",
+                             ss.ss_size);
+            }
+        }
+    }
+
     sigset_t cur_mask;
     if (pthread_sigmask(SIG_SETMASK, nullptr, &cur_mask) == 0) {
         const int sync_sigs[] = {SIGILL, SIGBUS, SIGFPE, SIGSEGV, SIGABRT, SIGPIPE};
@@ -86,10 +111,8 @@ void EnsureGoSafeSignals() {
         }
     }
     int patched = 0;
-    for (int sig = 1; sig < 64; sig++) {
-        if (sig == SIGKILL || sig == SIGSTOP) {
-            continue;
-        }
+    const int go_sigs[] = {SIGILL, SIGBUS, SIGFPE, SIGSEGV, SIGABRT, SIGPIPE, SIGURG};
+    for (int sig : go_sigs) {
         struct sigaction sa;
         if (sigaction(sig, nullptr, &sa) != 0) {
             continue;
@@ -107,8 +130,72 @@ void EnsureGoSafeSignals() {
             }
         }
     }
-    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                 "Signal audit before libts_engine.so complete (patched=%{public}d)", patched);
+    pthread_key_t probe_key = 0;
+    int key_rc = pthread_key_create(&probe_key, nullptr);
+    if (key_rc == 0) {
+        unsigned int key_idx = static_cast<unsigned int>(probe_key);
+        pthread_key_delete(probe_key);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "Signal/TLS audit before libts_engine.so complete (patched=%{public}d nextKey=%{public}u)",
+                     patched, key_idx);
+    } else {
+        OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                     "Signal/TLS audit before libts_engine.so complete (patched=%{public}d keyProbeErr=%{public}d)",
+                     patched, key_rc);
+    }
+}
+
+void* DlopenCleanThread(const char* so_name, std::string& out_err) {
+    // Load Go c-shared (libts_engine.so) on a fresh pthread with clean signal mask,
+    // disabled sigaltstack, and >= 2 MiB stack so reused libuv workers never pollute
+    // Go runtime initialization.
+    void* result = nullptr;
+    std::string err_local;
+    pthread_attr_t attr;
+    bool has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) {
+        pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    }
+    struct DlopenTask {
+        const char* name;
+        void** out_dl;
+        std::string* out_err;
+    } task{so_name, &result, &err_local};
+
+    auto entry = [](void* arg) -> void* {
+        auto* t = static_cast<DlopenTask*>(arg);
+        EnsureGoSafeSignals();
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "dlopen begin (clean thread): %{public}s", t->name);
+        void* dl = dlopen(t->name, RTLD_NOW | RTLD_LOCAL);
+        if (dl == nullptr) {
+            const char* dlerr = dlerror();
+            *(t->out_err) = dlerr ? dlerr : "dlopen failed";
+        }
+        *(t->out_dl) = dl;
+        return nullptr;
+    };
+
+    pthread_t tid;
+    int rc = pthread_create(&tid, has_attr ? &attr : nullptr, entry, &task);
+    if (has_attr) {
+        pthread_attr_destroy(&attr);
+    }
+    if (rc == 0) {
+        pthread_join(tid, nullptr);
+        out_err = err_local;
+        return result;
+    }
+    // Fallback to current thread if pthread_create fails.
+    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                 "pthread_create for clean dlopen failed (rc=%{public}d); loading inline", rc);
+    EnsureGoSafeSignals();
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "dlopen begin (inline): %{public}s", so_name);
+    result = dlopen(so_name, RTLD_NOW | RTLD_LOCAL);
+    if (result == nullptr) {
+        const char* dlerr = dlerror();
+        out_err = dlerr ? dlerr : "dlopen failed";
+    }
+    return result;
 }
 
 const DynamicEngineVTable* LoadEngineLocked(
@@ -123,21 +210,25 @@ const DynamicEngineVTable* LoadEngineLocked(
         return nullptr;
     }
 
-    if (std::strcmp(so_name, "libts_engine.so") == 0) {
-        EnsureGoSafeSignals();
-    }
-    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "dlopen begin: %{public}s", so_name);
-
     // RTLD_LOCAL prevents C++ STL/RTTI symbols inside libovpn_engine.so (libc++_static)
     // from ever colliding with libwg.so (libc++_shared.so).
-    void* dl = dlopen(so_name, RTLD_NOW | RTLD_LOCAL);
+    void* dl = nullptr;
+    if (std::strcmp(so_name, "libts_engine.so") == 0) {
+        dl = DlopenCleanThread(so_name, slot.load_error);
+    } else {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "dlopen begin: %{public}s", so_name);
+        dl = dlopen(so_name, RTLD_NOW | RTLD_LOCAL);
+        if (dl == nullptr) {
+            const char* dlerr = dlerror();
+            slot.load_error = dlerr ? dlerr : "dlopen failed";
+        }
+    }
     if (dl == nullptr) {
-        const char* dlerr = dlerror();
-        slot.load_error = dlerr ? dlerr : "dlopen failed";
         OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
                      "Failed to dlopen %{public}s: %{public}s", so_name, slot.load_error.c_str());
         return nullptr;
     }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "dlopen ok: %{public}s", so_name);
 
     std::string p(prefix);
     std::string err;

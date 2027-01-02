@@ -132,8 +132,9 @@ fn flush_ohos_allocators() {
             fn mallopt(param: i32, value: i32) -> i32;
         }
         unsafe {
-            let _ = mallopt(-1003, 0);
-            let _ = mallopt(-1004, 103);
+            // Only flush the current thread cache (M_FLUSH_THREAD_CACHE = -1002).
+            // Do NOT mutate process-global M_DELAYED_FREE / M_OHOS_CONFIG allocator
+            // modes while ArkTS, libuv, OpenVPN, or Tailscale Go may allocate concurrently.
             let _ = mallopt(-1002, 0);
         }
     }

@@ -281,3 +281,91 @@ func TestOhosRouterMagicDNSLocalRoutesAndClear(t *testing.T) {
 		t.Fatalf("expected spec re-emitted after clear, got %d specs", len(specs))
 	}
 }
+
+func TestOhosRouterOmitsLocalRoutesWithoutDefaultAndNeverExcludesLocalAddrs(t *testing.T) {
+	var specs []tunSpecJSON
+	r := &ohosRouter{
+		lastMTU: 1280,
+		onTunSpec: func(spec tunSpecJSON) {
+			specs = append(specs, spec)
+		},
+	}
+	// Non-exit-node config: LocalRoutes MUST be omitted.
+	if err := r.Set(&router.Config{
+		LocalAddrs: []netip.Prefix{
+			netip.MustParsePrefix("100.64.0.3/32"),
+			netip.MustParsePrefix("fd7a:115c:a1e0::3/128"),
+		},
+		Routes: []netip.Prefix{
+			netip.MustParsePrefix("100.64.0.0/10"),
+			netip.MustParsePrefix("192.168.2.0/24"),
+		},
+		LocalRoutes: []netip.Prefix{
+			netip.MustParsePrefix("192.168.3.0/24"),
+			netip.MustParsePrefix("100.64.0.3/32"),
+		},
+	}); err != nil {
+		t.Fatalf("Set non-exit-node failed: %v", err)
+	}
+	if len(specs) != 1 {
+		t.Fatalf("expected 1 spec, got %d", len(specs))
+	}
+	for _, rt := range specs[0].Routes {
+		if rt.Excluded {
+			t.Fatalf("expected no excluded routes without default route, got %+v", specs[0].Routes)
+		}
+	}
+
+	// Exit-node IPv4 default route: allow LAN LocalRoute, reject overlapping LocalAddr,
+	// and omit IPv6 LocalRoute since ::/0 is not routed.
+	if err := r.Set(&router.Config{
+		LocalAddrs: []netip.Prefix{
+			netip.MustParsePrefix("100.64.0.3/32"),
+			netip.MustParsePrefix("fd7a:115c:a1e0::3/128"),
+		},
+		Routes: []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/0"),
+		},
+		LocalRoutes: []netip.Prefix{
+			netip.MustParsePrefix("192.168.3.0/24"),
+			netip.MustParsePrefix("100.64.0.0/10"),
+			netip.MustParsePrefix("fe80::/10"),
+		},
+	}); err != nil {
+		t.Fatalf("Set exit-node failed: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 specs, got %d", len(specs))
+	}
+	var excl []string
+	for _, rt := range specs[1].Routes {
+		if rt.Excluded {
+			excl = append(excl, rt.Address)
+		}
+	}
+	if len(excl) != 1 || excl[0] != "192.168.3.0" {
+		t.Fatalf("expected only 192.168.3.0 excluded, got %+v", specs[1].Routes)
+	}
+}
+
+func TestNoteEngineLogIgnoresWarmingUp(t *testing.T) {
+	s := &tsSession{
+		dynTun:      newDynamicTUN(func(string, ...any) {}, 1280),
+		tunMode:     "raw_fd",
+		protectMode: "processNet",
+	}
+	s.noteEngineLog("health(warnable=warming-up): error: Tailscale is starting. Please wait.")
+	s.mu.Lock()
+	warn := s.lastWarn
+	s.mu.Unlock()
+	if warn != "" {
+		t.Fatalf("expected warming-up ignored as warn, got %q", warn)
+	}
+	s.noteEngineLog("health(warnable=no-derp-connection): error: Tailscale could not connect to the relay server")
+	s.mu.Lock()
+	warn = s.lastWarn
+	s.mu.Unlock()
+	if !strings.Contains(warn, "no-derp-connection") {
+		t.Fatalf("expected real health warning recorded, got %q", warn)
+	}
+}

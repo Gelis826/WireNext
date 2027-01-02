@@ -119,8 +119,17 @@ func (r *ohosRouter) buildAndDiffLocked(cfg *router.Config) (tunSpecJSON, bool, 
 			IPv6:         is6,
 		})
 	}
+	hasDefaultV4 := false
+	hasDefaultV6 := false
 	for _, rt := range cfg.Routes {
 		is6 := rt.Addr().Is6()
+		if rt.Bits() == 0 {
+			if is6 {
+				hasDefaultV6 = true
+			} else {
+				hasDefaultV4 = true
+			}
+		}
 		spec.Routes = append(spec.Routes, tunRouteJSON{
 			Address:      rt.Addr().String(),
 			PrefixLength: rt.Bits(),
@@ -128,8 +137,24 @@ func (r *ohosRouter) buildAndDiffLocked(cfg *router.Config) (tunSpecJSON, bool, 
 			Excluded:     false,
 		})
 	}
+	// Only emit LocalRoutes (isExcludedRoute: true) when that address family has a
+	// default route (0.0.0.0/0 or ::/0 / ExitNode). Never exclude any LocalAddr
+	// prefix, which causes HarmonyOS NetworkVpnManager.create() to fail with 2200003.
 	for _, lr := range cfg.LocalRoutes {
 		is6 := lr.Addr().Is6()
+		if (is6 && !hasDefaultV6) || (!is6 && !hasDefaultV4) {
+			continue
+		}
+		overlapsLocal := false
+		for _, la := range cfg.LocalAddrs {
+			if la.Addr().Is6() == is6 && lr.Overlaps(la) {
+				overlapsLocal = true
+				break
+			}
+		}
+		if overlapsLocal {
+			continue
+		}
 		spec.Routes = append(spec.Routes, tunRouteJSON{
 			Address:      lr.Addr().String(),
 			PrefixLength: lr.Bits(),
@@ -300,7 +325,8 @@ func (s *tsSession) noteEngineLog(msg string) {
 		strings.Contains(msg, "endpoints changed:") ||
 		strings.Contains(msg, "ReSTUN(") {
 		isHealthOk := strings.Contains(msg, "health(") && strings.HasSuffix(strings.TrimSpace(msg), ": ok")
-		isWarn := !isHealthOk && (strings.Contains(msg, "derp.Recv(") ||
+		isWarmingUp := strings.Contains(msg, "health(warnable=warming-up)")
+		isWarn := !isHealthOk && !isWarmingUp && (strings.Contains(msg, "derp.Recv(") ||
 			strings.Contains(msg, "does not know about peer") ||
 			strings.Contains(msg, "err") ||
 			strings.Contains(msg, "fail") ||
