@@ -71,23 +71,23 @@
 <body>
   <main class="container">
     <header>
-      <div class="badge">WireNext · 开源 WireGuard 协议原生客户端</div>
+      <div class="badge">WireNext · 原生五核 VPN 客户端</div>
       <h1>WireNext 隐私政策</h1>
-      <p class="meta">版本 v1.0 · 生效日期：2026-12-31 · 应用版本：V 1.0.0 (Build 20261231) · 包名：dev.gelis.wglink · 开发者：Gelis.xu</p>
+      <p class="meta">版本 v1.2 · 生效日期：2027-01-02 · 应用版本：V 1.2.0 (Build 20270102) · 包名：dev.gelis.wglink · 开发者：Gelis.xu</p>
     </header>
 
     <section class="card">
       <h2>引言</h2>
-      <p><strong>WireNext</strong>（应用包名：<code>dev.gelis.wglink</code>，开发者：Gelis.xu）是一款基于开源 WireGuard 协议的 HarmonyOS 原生客户端与安全内网接入工具。</p>
-      <p>本应用无内置服务器、无用户账号系统、不接入任何第三方广告、统计或追踪 SDK。开发者不收集、不上传、不存储、不中转您的任何网络流量、配置文件、私钥或连接日志。</p>
+      <p><strong>WireNext</strong>（应用包名：<code>dev.gelis.wglink</code>，开发者：Gelis.xu）是一款支持开源 WireGuard、OpenVPN（UDP / TCP）、EasyTier、Tailscale / Headscale 与 OpenConnect 协议的 HarmonyOS NEXT 原生客户端，面向企业远程办公、自建 NAS 内网访问与异地安全组网场景。</p>
+      <p>本应用无内置服务器、无用户账号系统、不接入任何第三方广告、统计或追踪 SDK。开发者不收集、不上传、不存储、不中转您的任何网络流量、配置文件、私钥、凭据或连接日志。</p>
     </section>
 
     <section class="card">
       <h2>一、VPN 扩展能力与密钥安全</h2>
       <ul>
-        <li><strong>VPN 扩展能力（VpnExtensionAbility）：</strong>仅在您主动点击「连接」并通过系统授权弹窗确认后启用，用于建立到您自行配置的 WireGuard 对端（Peer）的加密隧道，流量仅在您的设备与指定对端之间点对点传输。</li>
-        <li><strong>本地硬件加密存储：</strong>隧道私钥、预共享密钥及完整 <code>.conf</code> 配置仅存储在您的设备应用沙箱中，经 HarmonyOS 硬件级密钥库（HUKS AES-256-GCM）加密保护，不会通过 Want、IPC 或网络离开本机。</li>
-        <li><strong>脱敏运行日志：</strong>仅在内存中保留有限条数状态日志，不包含任何私钥或预共享密钥；未经您主动复制或导出，日志不会离开设备。</li>
+        <li><strong>VPN 扩展能力（VpnExtensionAbility）：</strong>仅在您主动点击「连接」并通过系统授权弹窗确认后启用，用于建立到您自行配置的 WireGuard、OpenVPN、OpenConnect 网关或 EasyTier、Tailscale / Headscale 组网节点的加密隧道，流量仅在您的设备与指定节点之间传输。</li>
+        <li><strong>本地硬件加密存储：</strong>隧道私钥、预共享密钥、证书、AuthKey、节点状态、账号密码及完整配置（<code>.conf</code> / <code>.ovpn</code> / <code>.toml</code> / <code>.json</code>）仅存储在您的设备应用沙箱中，经 HarmonyOS 硬件级密钥库（HUKS AES-256-GCM）加密保护；交互式认证响应仅在同应用 UID 本地 IPC 通道内单次传递并即用即清，不会离开本机。</li>
+        <li><strong>脱敏运行日志：</strong>仅在内存中保留有限条数状态日志，不包含私钥、密码、AuthKey、Cookie 或预共享密钥；未经您主动复制或导出，日志不会离开设备。</li>
       </ul>
     </section>
 
@@ -95,16 +95,16 @@
       <h2>二、系统权限与安全控件</h2>
       <p>本应用严格遵循权限最小化原则，不申请任何受限 ACL 权限，亦不申请相机、相册读写、位置、通讯录或麦克风权限：</p>
       <ul>
-        <li><strong><code>ohos.permission.INTERNET</code>：</strong>仅用于连接您自行配置的 WireGuard 对端 UDP 地址与必要的域名解析。</li>
+        <li><strong><code>ohos.permission.INTERNET</code>：</strong>仅用于连接您自行配置的 WireGuard / OpenVPN / OpenConnect 网关或 EasyTier / Tailscale / Headscale 节点及必要的域名解析。</li>
         <li><strong><code>ohos.permission.GET_NETWORK_INFO</code>：</strong>用于识别 Wi-Fi / 蜂窝 / 以太网切换状态，辅助展示网络环境与隧道重连。</li>
         <li><strong><code>ohos.permission.KEEP_BACKGROUND_RUNNING</code>：</strong>在隧道连接期间维持 <code>DATA_TRANSFER</code> 长时任务通知，保障后台连接稳定性。</li>
-        <li><strong>系统安全控件与选择器：</strong>扫码导入、相册二维码识别、文件导入导出、剪贴板读取及保存二维码均通过 ScanKit、DocumentViewPicker、PhotoViewPicker、PasteButton/SaveButton 等系统原生能力按需触发。</li>
+        <li><strong>系统安全控件与选择器：</strong>扫码导入、相册二维码识别、文件与客户端证书导入导出、剪贴板读取及保存二维码均通过 ScanKit、DocumentViewPicker、PhotoViewPicker、PasteButton/SaveButton 等系统原生能力按需触发。</li>
       </ul>
     </section>
 
     <section class="card">
       <h2>三、第三方 SDK 与数据共享</h2>
-      <p>WireNext 未集成任何第三方广告、统计分析、崩溃上报或用户画像 SDK，不会向任何第三方出售、出租或共享您的任何信息。应用内嵌的 <code>boringtun</code> 等开源组件均在本地离线运行，不发起任何外部遥测请求。</p>
+      <p>WireNext 未集成任何第三方广告、统计分析、崩溃上报或用户画像 SDK，不会向任何第三方出售、出租或共享您的任何信息。应用内嵌的 <code>boringtun</code>、<code>OpenVPN 3 Core</code>、<code>EasyTier</code>、<code>Tailscale</code> 与 <code>OpenConnect</code> 等开源组件均在本地离线运行，不发起任何外部遥测请求。</p>
     </section>
 
     <section class="card">
