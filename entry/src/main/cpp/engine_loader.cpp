@@ -3,7 +3,8 @@
 #include <dlfcn.h>
 #include <hilog/log.h>
 #include <mutex>
-
+#include <signal.h>
+#include <cstring>
 namespace wglink {
 
 namespace {
@@ -62,6 +63,54 @@ void LoadOptionalSym(void* dl, const char* name, Fn& out) {
     }
 }
 
+void EnsureGoSafeSignals() {
+    // Earlier C engines (e.g. liboc_engine.so linking OpenSSL/libopenconnect) may
+    // touch sigaction or sigprocmask on worker threads. Go's c-shared runtime
+    // aborts if a non-Go handler lacks SA_ONSTACK or if fault signals stay masked.
+    sigset_t cur_mask;
+    if (pthread_sigmask(SIG_SETMASK, nullptr, &cur_mask) == 0) {
+        const int sync_sigs[] = {SIGILL, SIGBUS, SIGFPE, SIGSEGV, SIGABRT, SIGPIPE};
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        int unblocked = 0;
+        for (int sig : sync_sigs) {
+            if (sigismember(&cur_mask, sig) == 1) {
+                sigaddset(&unblock, sig);
+                unblocked++;
+            }
+        }
+        if (unblocked > 0) {
+            pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+            OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                         "Unblocked %{public}d masked fault/pipe signals before loading libts_engine.so", unblocked);
+        }
+    }
+    int patched = 0;
+    for (int sig = 1; sig < 64; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) {
+            continue;
+        }
+        struct sigaction sa;
+        if (sigaction(sig, nullptr, &sa) != 0) {
+            continue;
+        }
+        bool is_custom = (sa.sa_flags & SA_SIGINFO)
+            ? (sa.sa_sigaction != nullptr)
+            : (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN);
+        if (is_custom && (sa.sa_flags & SA_ONSTACK) == 0) {
+            struct sigaction next = sa;
+            next.sa_flags |= SA_ONSTACK;
+            if (sigaction(sig, &next, nullptr) == 0) {
+                patched++;
+                OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                             "Added SA_ONSTACK to existing handler for sig=%{public}d", sig);
+            }
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Signal audit before libts_engine.so complete (patched=%{public}d)", patched);
+}
+
 const DynamicEngineVTable* LoadEngineLocked(
     DynamicEngineVTable& slot,
     const char* so_name,
@@ -73,6 +122,11 @@ const DynamicEngineVTable* LoadEngineLocked(
     if (!slot.load_error.empty() && slot.dl == nullptr) {
         return nullptr;
     }
+
+    if (std::strcmp(so_name, "libts_engine.so") == 0) {
+        EnsureGoSafeSignals();
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "dlopen begin: %{public}s", so_name);
 
     // RTLD_LOCAL prevents C++ STL/RTTI symbols inside libovpn_engine.so (libc++_static)
     // from ever colliding with libwg.so (libc++_shared.so).

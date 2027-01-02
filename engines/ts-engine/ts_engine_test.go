@@ -19,7 +19,7 @@ type fakeTunDevice struct {
 
 func newFakeTunDevice() *fakeTunDevice {
 	return &fakeTunDevice{
-		ready:  make(chan struct{}),
+		ready:  make(chan struct{}, 1),
 		closed: make(chan struct{}),
 		events: make(chan tun.Event, 2),
 	}

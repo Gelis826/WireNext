@@ -272,8 +272,17 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	ohRouter := &ohosRouter{
 		lastMTU: 1280,
 		onTunSpec: func(spec tunSpecJSON) {
-			emitLog(4, fmt.Sprintf("[ts] tun_spec_ready addrs=%d routes=%d dns=%d v4=%v v6=%v mtu=%d",
-				len(spec.Addresses), len(spec.Routes), len(spec.DNSAddresses), spec.AllowIPv4, spec.AllowIPv6, spec.MTU))
+			routePreview := make([]string, 0, len(spec.Routes))
+			for i, rt := range spec.Routes {
+				if i >= 12 {
+					routePreview = append(routePreview, "...")
+					break
+				}
+				routePreview = append(routePreview, fmt.Sprintf("%s/%d", rt.Address, rt.PrefixLength))
+			}
+			emitLog(4, fmt.Sprintf("[ts] tun_spec_ready addrs=%d routes=%d [%s] dns=%d v4=%v v6=%v mtu=%d",
+				len(spec.Addresses), len(spec.Routes), strings.Join(routePreview, ","),
+				len(spec.DNSAddresses), spec.AllowIPv4, spec.AllowIPv6, spec.MTU))
 			if raw, err := json.Marshal(spec); err == nil {
 				payload := string(raw)
 				// Dispatch asynchronously to avoid lock inversion with wgengine/LocalBackend.
@@ -302,6 +311,7 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 		cancel()
 		return nil, err
 	}
+	eng = newClassicWGEngine(eng)
 	sys.Engine.Set(eng)
 	sys.Set(ohRouter)
 	// Mandatory: without Wrapper.Start(), tstun never reads/writes packets.

@@ -164,6 +164,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private netBearers: Map<number, number[]> = new Map<number, number[]>();
   private lastError: string = '';
   private lastDiagNote: string = '';
+  private lastTunSummary: string = '';
   private currentState: number = TunnelState.DISCONNECTED;
   private recovering: boolean = false;
   private dynamicTunLock: AsyncLock = new AsyncLock();
@@ -236,11 +237,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const snap = JSON.parse(raw) as TunnelStatsPayload;
       snap.activeTunnelId = this.activeTunnelId;
       this.currentState = snap.state;
-      if (snap.diagNote) {
-        this.lastDiagNote = this.sanitizeErrorForLog(snap.diagNote);
-        snap.diagNote = this.lastDiagNote;
-      } else if (this.lastDiagNote) {
-        snap.diagNote = this.lastDiagNote;
+      const mergedDiag = snap.diagNote && this.lastTunSummary
+        ? `${this.lastTunSummary}; ${this.sanitizeErrorForLog(snap.diagNote)}`
+        : (snap.diagNote ? this.sanitizeErrorForLog(snap.diagNote) : (this.lastTunSummary || this.lastDiagNote));
+      if (mergedDiag) {
+        this.lastDiagNote = mergedDiag;
+        snap.diagNote = mergedDiag;
       }
       if (snap.errorMessage) {
         this.lastError = this.sanitizeErrorForLog(snap.errorMessage);
@@ -396,6 +398,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.currentState = TunnelState.PREPARING;
     this.lastError = '';
     this.lastDiagNote = '';
+    this.lastTunSummary = '';
     this.activeTunnelId = tunnelId;
 
     const appFilesDir = this.context.getApplicationContext().filesDir;
@@ -869,6 +872,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       if (rc !== 0) {
         throw new Error(`交付 TUN 句柄失败（code=${rc}）`);
       }
+      const ipSummary = activeConfig.addresses.map((a) => `${a.address.address}/${a.prefixLength}`).join(',');
+      const routeList = (activeConfig.routes ?? []).map((r) => `${r.destination.address.address}/${r.destination.prefixLength}`);
+      const routeSummary = routeList.length > 8
+        ? `${routeList.slice(0, 8).join(',')},+${routeList.length - 8}`
+        : routeList.join(',');
+      const tunUpLine = `TUN up (ip=${ipSummary}, routes=${routeSummary || 'none'}, dns=${activeConfig.dnsAddresses?.length ?? 0})`;
+      this.lastTunSummary = tunUpLine;
+      hilog.info(DOMAIN, TAG, '%{public}s %{public}s', protocol, tunUpLine);
     } catch (err) {
       const msg = this.sanitizeErrorForLog(this.formatErrorMessage(err));
       hilog.error(DOMAIN, TAG, 'applyDynamicTunSpec failed: %{public}s', msg);
@@ -1043,6 +1054,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.activeTunnelId = '';
       this.lastError = '';
       this.lastDiagNote = '';
+      this.lastTunSummary = '';
       this.currentState = TunnelState.DISCONNECTED;
     }
   }

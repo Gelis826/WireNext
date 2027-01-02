@@ -17,12 +17,15 @@ import (
 // ZERO auxiliary sockets, matching how WireGuard/OpenVPN/EasyTier/OpenConnect
 // use HarmonyOS vpn-tun descriptors.
 type rawFdTUN struct {
-	file      *os.File
-	name      string
-	mtu       atomic.Int32
-	events    chan tun.Event
-	closeOnce sync.Once
-	closed    atomic.Bool
+	file       *os.File
+	name       string
+	mtu        atomic.Int32
+	events     chan tun.Event
+	closeOnce  sync.Once
+	closed     atomic.Bool
+	loggedTx   atomic.Bool
+	loggedRx   atomic.Bool
+	loggedErrs atomic.Int32
 }
 
 func newRawFdTUN(fd int, name string, mtu int) (tun.Device, error) {
@@ -61,11 +64,17 @@ func (t *rawFdTUN) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
 	}
 	n, err := t.file.Read(slab[start:end])
 	if n > 0 {
+		if t.loggedTx.CompareAndSwap(false, true) {
+			emitLog(4, "[ts] rawFdTUN first TX packet read")
+		}
 		packets[0] = tun.ReadPacket{
 			Offset: start,
 			Size:   n,
 		}
 		return 1, err
+	}
+	if err != nil && !t.closed.Load() && err != os.ErrClosed && t.loggedErrs.Add(1) <= 3 {
+		emitLog(5, SanitizeError("[ts] rawFdTUN read err: "+err.Error()))
 	}
 	return 0, err
 }
@@ -78,7 +87,13 @@ func (t *rawFdTUN) Write(bufs [][]byte, offset int) (int, error) {
 			continue
 		}
 		if _, err := t.file.Write(buf[offset:]); err != nil {
+			if !t.closed.Load() && err != os.ErrClosed && t.loggedErrs.Add(1) <= 3 {
+				emitLog(5, SanitizeError("[ts] rawFdTUN write err: "+err.Error()))
+			}
 			return written, err
+		}
+		if t.loggedRx.CompareAndSwap(false, true) {
+			emitLog(4, "[ts] rawFdTUN first RX packet written")
 		}
 		written++
 	}
