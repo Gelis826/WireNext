@@ -249,6 +249,13 @@ impl SharedState {
         cb(self.handle, c_type.as_ptr(), c_payload.as_ptr());
     }
 
+    fn clear_tun_fd(&self) {
+        let (lock, _cv) = &self.tun_fd_wait;
+        if let Ok(mut guard) = lock.lock() {
+            guard.take();
+        }
+    }
+
     fn provide_tun_fd(&self, fd: i32) {
         let (lock, cv) = &self.tun_fd_wait;
         if let Ok(mut guard) = lock.lock() {
@@ -262,7 +269,6 @@ impl SharedState {
         let Ok(mut guard) = lock.lock() else {
             return None;
         };
-        guard.take();
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if self.stop_flag.load(Ordering::SeqCst) {
@@ -378,6 +384,55 @@ impl TunBuilder for BridgeTunBuilder {
         true
     }
 
+    fn set_layer(&self, layer: i32) -> bool {
+        if layer != 3 {
+            log_msg(5, &format!("[ovpn] unsupported tun layer={layer}, only L3 (3) supported"));
+            return false;
+        }
+        true
+    }
+
+    fn set_remote_address(&self, address: &str, ipv6: bool) -> bool {
+        log_msg(4, &format!("[ovpn] tun_builder remote={address} ipv6={ipv6}"));
+        true
+    }
+
+    fn set_allow_family(&self, address_family: i32, allow: bool) -> bool {
+        if let Ok(mut spec) = self.shared.tun_spec.lock() {
+            // AF_INET == 2, AF_INET6 == 10 on Linux/OHOS
+            if address_family == 2 {
+                spec.allow_ipv4 = allow;
+            } else if address_family == 10 {
+                spec.allow_ipv6 = allow;
+            }
+        }
+        true
+    }
+
+    fn set_allow_local_dns(&self, _allow: bool) -> bool {
+        true
+    }
+
+    fn add_proxy_bypass(&self, _host: &str) -> bool {
+        true
+    }
+
+    fn set_proxy_auto_config_url(&self, _url: &str) -> bool {
+        true
+    }
+
+    fn set_proxy_http(&self, _host: &str, _port: i32) -> bool {
+        true
+    }
+
+    fn set_proxy_https(&self, _host: &str, _port: i32) -> bool {
+        true
+    }
+
+    fn add_wins_server(&self, _address: &str) -> bool {
+        true
+    }
+
     fn add_address(
         &self,
         address: &str,
@@ -490,14 +545,27 @@ impl TunBuilder for BridgeTunBuilder {
     /// **duplicated** fd (`F_DUPFD_CLOEXEC`) because OpenVPN 3 Core takes ownership
     /// and closes the fd returned here on teardown.
     fn establish(&self) -> i32 {
-        let spec_json = self
+        let (spec_json, summary_log) = self
             .shared
             .tun_spec
             .lock()
             .ok()
-            .and_then(|s| serde_json::to_string(&*s).ok())
-            .unwrap_or_else(|| "{}".to_string());
+            .map(|s| {
+                let json = serde_json::to_string(&*s).unwrap_or_else(|_| "{}".to_string());
+                let info = format!(
+                    "addrs={} routes={} dns={} mtu={}",
+                    s.addresses.len(),
+                    s.routes.len(),
+                    s.dns_addresses.len(),
+                    s.mtu
+                );
+                (json, info)
+            })
+            .unwrap_or_else(|| ("{}".to_string(), "addrs=0 routes=0 dns=0 mtu=0".to_string()));
 
+        // Clear any stale fd BEFORE emitting tun_spec_ready so a fast ArkTS reply is never dropped.
+        self.shared.clear_tun_fd();
+        log_msg(4, &format!("[ovpn] establish emitting tun_spec_ready ({summary_log})"));
         self.shared.emit_event("tun_spec_ready", &spec_json);
 
         let Some(orig_fd) = self.shared.wait_for_tun_fd(Duration::from_secs(30)) else {
@@ -800,5 +868,29 @@ mod tests {
             shared.state.load(Ordering::SeqCst)
         )));
         assert!(shared.wait_for_tun_fd(Duration::from_millis(5)).is_none());
+    }
+
+    #[test]
+    fn tun_builder_accepts_remote_address_and_early_tun_fd() {
+        let shared = Arc::new(SharedState::new(42));
+        let builder = BridgeTunBuilder {
+            shared: Arc::clone(&shared),
+        };
+        assert!(builder.new_tunnel());
+        assert!(builder.set_remote_address("192.0.2.1", false));
+        assert!(builder.set_layer(3));
+        assert!(!builder.set_layer(2));
+        assert!(builder.set_allow_family(2, true));
+        assert!(builder.set_allow_local_dns(true));
+        assert!(builder.add_proxy_bypass("127.0.0.1"));
+        assert!(builder.add_wins_server("10.0.0.1"));
+        assert!(builder.set_proxy_http("127.0.0.1", 8080));
+        assert!(builder.set_proxy_https("127.0.0.1", 8443));
+        assert!(builder.set_proxy_auto_config_url("http://127.0.0.1/pac"));
+
+        // Early fd delivered after clear_tun_fd() and before wait_for_tun_fd() must be preserved.
+        shared.clear_tun_fd();
+        shared.provide_tun_fd(17);
+        assert_eq!(shared.wait_for_tun_fd(Duration::from_millis(50)), Some(17));
     }
 }

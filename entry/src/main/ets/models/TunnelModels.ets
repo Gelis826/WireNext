@@ -75,6 +75,7 @@ export interface OcAuthField {
   label: string;
   type: 'text' | 'password' | 'select' | 'token';
   secondAuth: boolean;
+  defaultValue?: string;
   choices?: OcAuthChoice[];
 }
 

@@ -215,7 +215,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       snap.activeTunnelId = this.activeTunnelId;
       this.currentState = snap.state;
       if (snap.errorMessage) {
-        this.lastError = snap.errorMessage;
+        this.lastError = this.sanitizeErrorForLog(snap.errorMessage);
+        snap.errorMessage = this.lastError;
+      } else if (this.lastError && (snap.state === TunnelState.FAILED || snap.state === TunnelState.DISCONNECTED)) {
+        snap.errorMessage = this.lastError;
       }
       return snap;
     } catch (err) {
@@ -245,7 +248,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       await this.bringUpLocked(tunnelId);
       return { ok: true, error: '' };
     } catch (err) {
-      const msg = this.sanitizeErrorForLog(err instanceof Error ? err.message : JSON.stringify(err));
+      const msg = this.sanitizeErrorForLog(this.formatErrorMessage(err));
       hilog.error(DOMAIN, TAG, 'startByTunnelId failed: %{public}s', msg);
       this.lastError = msg;
       this.currentState = TunnelState.FAILED;
@@ -307,6 +310,27 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return { ok: true, error: '' };
     }
     return { ok: false, error: `确认证书失败（code=${rc}）` };
+  }
+
+  private formatErrorMessage(err: Object | Error | null | undefined): string {
+    if (err instanceof Error) {
+      const be = err as BusinessError;
+      if (typeof be.code === 'number' && be.code !== 0) {
+        return `code=${be.code} ${err.message}`;
+      }
+      return err.message;
+    }
+    if (err && typeof err === 'object') {
+      const be = err as BusinessError;
+      if (typeof be.code === 'number' || typeof be.message === 'string') {
+        return `code=${be.code ?? -1} ${be.message ?? ''}`.trim();
+      }
+    }
+    try {
+      return JSON.stringify(err);
+    } catch (_) {
+      return String(err);
+    }
   }
 
   private sanitizeErrorForLog(raw: string): string {
@@ -639,6 +663,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         const rawMsg = String(parsed['message'] ?? '');
         if (rawMsg) {
           this.lastError = this.sanitizeErrorForLog(rawMsg);
+          hilog.error(DOMAIN, TAG, '%{public}s %{public}s: %{public}s', protocol, eventType, this.lastError);
         }
       } catch (_) {}
       if (eventType === 'auth_failed') {
@@ -691,7 +716,20 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
 
       const localConn = this.vpnConnection;
-      const tunFd = await localConn.create(vpnConfig);
+      hilog.info(DOMAIN, TAG, '%{public}s creating dynamic TUN addrs=%{public}d routes=%{public}d dns=%{public}d mtu=%{public}d v4=%{public}s v6=%{public}s',
+        protocol,
+        vpnConfig.addresses.length,
+        vpnConfig.routes?.length ?? 0,
+        vpnConfig.dnsAddresses?.length ?? 0,
+        vpnConfig.mtu ?? DEFAULT_MTU,
+        String(vpnConfig.isIPv4Accepted),
+        String(vpnConfig.isIPv6Accepted));
+      let tunFd: number = -1;
+      try {
+        tunFd = await localConn.create(vpnConfig);
+      } catch (createErr) {
+        throw new Error(`vpnConnection.create failed (${this.formatErrorMessage(createErr)})`);
+      }
       createdLocal = tunFd >= 0;
 
       // Re-check session generation after await so stale callbacks NEVER touch a newer session (P1 #1).
@@ -718,7 +756,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         throw new Error(`交付 TUN 句柄失败（code=${rc}）`);
       }
     } catch (err) {
-      const msg = this.sanitizeErrorForLog(err instanceof Error ? err.message : JSON.stringify(err));
+      const msg = this.sanitizeErrorForLog(this.formatErrorMessage(err));
       hilog.error(DOMAIN, TAG, 'applyDynamicTunSpec failed: %{public}s', msg);
       if (createdLocal && this.tunOwnerGen === expectedGen && this.vpnConnection) {
         try {
@@ -762,34 +800,40 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
       seen.add(key);
       if (!r.ipv6 && v4Addr) {
-        routes.push({
+        const route: vpnExtension.RouteInfo = {
           interface: 'vpn-tun',
           destination: {
             address: { address: r.address, family: 1, port: 0 },
             prefixLength: r.prefixLength,
           },
-          gateway: { address: v4Addr.address, family: 1, port: 0 },
-          hasGateway: true,
+          gateway: { address: r.excluded ? '0.0.0.0' : v4Addr.address, family: 1, port: 0 },
+          hasGateway: !r.excluded,
           isDefaultRoute: r.prefixLength === 0,
-          isExcludedRoute: r.excluded,
-        });
+        };
+        if (r.excluded) {
+          route.isExcludedRoute = true;
+        }
+        routes.push(route);
       } else if (r.ipv6 && v6Addr) {
-        routes.push({
+        const route: vpnExtension.RouteInfo = {
           interface: 'vpn-tun',
           destination: {
             address: { address: r.address, family: 2, port: 0 },
             prefixLength: r.prefixLength,
           },
-          gateway: { address: v6Addr.address, family: 2, port: 0 },
-          hasGateway: true,
+          gateway: { address: r.excluded ? '::' : v6Addr.address, family: 2, port: 0 },
+          hasGateway: !r.excluded,
           isDefaultRoute: r.prefixLength === 0,
-          isExcludedRoute: r.excluded,
-        });
+        };
+        if (r.excluded) {
+          route.isExcludedRoute = true;
+        }
+        routes.push(route);
       }
     }
 
     const effectiveMtu = spec.mtu && spec.mtu >= 576 && spec.mtu <= 1500 ? spec.mtu : DEFAULT_MTU;
-    return {
+    const cfg: vpnExtension.VpnConfig = {
       addresses: addresses,
       routes: routes,
       dnsAddresses: spec.dnsAddresses ?? [],
@@ -798,6 +842,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       isIPv6Accepted: v6Addr !== undefined,
       isBlocking: false,
     };
+    if (spec.searchDomains && spec.searchDomains.length > 0) {
+      cfg.searchDomains = spec.searchDomains;
+    }
+    return cfg;
   }
 
   private async teardownLocked(preserveFailed: boolean = false): Promise<void> {

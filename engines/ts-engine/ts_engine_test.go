@@ -8,6 +8,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/ipn"
+	"tailscale.com/net/netmon"
 )
 
 type fakeTunDevice struct {
@@ -187,5 +188,46 @@ func TestMapBackendStateRequiresTunForConnected(t *testing.T) {
 	}
 	if got := MapBackendState("Stopped", false); got != StateDisconnected {
 		t.Fatalf("Stopped must be Disconnected(0), got %d", got)
+	}
+}
+
+func TestSafeInterfaceGetterAndStaticNetMonAvoidNetlink(t *testing.T) {
+	registerSafeInterfaceGetter()
+	ifaces, err := netmon.GetInterfaceList()
+	if err != nil {
+		t.Fatalf("GetInterfaceList must not fail without netlink: %v", err)
+	}
+	if len(ifaces) == 0 {
+		t.Fatal("expected non-empty fallback interface list")
+	}
+	for _, itf := range ifaces {
+		if itf.AltAddrs == nil {
+			t.Fatalf("interface %q must set non-nil AltAddrs to prevent stdlib netlink fallback", itf.Name)
+		}
+		if _, err := itf.Addrs(); err != nil {
+			t.Fatalf("interface %q Addrs() failed: %v", itf.Name, err)
+		}
+	}
+	nm := netmon.NewStatic()
+	if nm == nil || nm.InterfaceState() == nil {
+		t.Fatal("netmon.NewStatic() must return non-nil monitor and state")
+	}
+	if _, _, err := netmon.LocalAddresses(); err != nil {
+		t.Fatalf("LocalAddresses() must not fail without netlink: %v", err)
+	}
+	// Verify conversion helper marks non-loopback entries usable.
+	converted := convertRawEntriesToNetmon([]rawIfaceEntry{
+		{Name: "wlan0", Index: 5, MTU: 1500, Addrs: []string{"192.168.3.231/24", "fe80::1/64"}},
+	})
+	if !hasUsableNonLoopback(converted) {
+		t.Fatal("expected wlan0 with IPv4/IPv6 to count as usable non-loopback")
+	}
+	if len(converted[0].AltAddrs) != 2 {
+		t.Fatalf("expected 2 AltAddrs, got %d", len(converted[0].AltAddrs))
+	}
+	// Verify SetTailscaleInterfaceProps with non-zero ifIndex skips net.Interfaces().
+	netmon.SetTailscaleInterfaceProps("vpn-tun", 1)
+	if idx, err := netmon.TailscaleInterfaceIndex(); err != nil || idx != 1 {
+		t.Fatalf("expected ts interface index 1, got %d err=%v", idx, err)
 	}
 }

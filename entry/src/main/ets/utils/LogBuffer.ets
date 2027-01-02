@@ -18,6 +18,12 @@ export function redactLogText(input: string): string {
   let out = input;
   out = out.replace(/(PrivateKey|PresharedKey)\s*=\s*[^\r\n]+/gi, '$1 = [REDACTED]');
   out = out.replace(/(private_?key|preshared_?key|psk)["']?\s*[:=]\s*["']?[A-Za-z0-9+/]{40,44}={0,2}["']?/gi, '$1=[REDACTED]');
+  out = out.replace(/\b(set-cookie|cookie|proxy-authorization|authorization|x-cstp-[a-z0-9-]+)\s*:[^\r\n]*/gi, '$1: [REDACTED]');
+  out = out.replace(/tskey-[a-z0-9_-]+/gi, 'tskey-***');
+  out = out.replace(/(nodekey|privkey|mkey|discokey):[a-z0-9+/=_-]+/gi, '$1:***');
+  out = out.replace(/bearer\s+[a-z0-9._~+/=-]+/gi, 'Bearer ***');
+  out = out.replace(/\b(authkey|auth_key|password|passcode|otp|cookie|webvpn|token|secret)\s*([=:])\s*[^\s;,&"'\}]+/gi, '$1$2***');
+  out = out.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1***@');
   return out;
 }
 

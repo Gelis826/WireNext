@@ -332,6 +332,10 @@ impl SharedState {
             "allowIpv6": false,
         })
         .to_string();
+        log_msg(
+            4,
+            &format!("[et] emit_tun_spec vip={vip_cidr} routes={route_count} ({routes:?})", route_count = route_objs.len()),
+        );
         self.emit_event("tun_spec_ready", &spec);
     }
 }
@@ -411,8 +415,13 @@ impl EasyTierSession {
         self.instance_id = Some(id);
 
         if !self.initial_vip_cidr.is_empty() {
+            let mut init_routes = self.manual_routes.clone();
+            normalize_routes(&mut init_routes);
+            if let Ok(mut lr) = self.shared.last_routes.lock() {
+                *lr = init_routes.clone();
+            }
             self.shared
-                .emit_tun_spec(&self.initial_vip_cidr, &self.manual_routes);
+                .emit_tun_spec(&self.initial_vip_cidr, &init_routes);
         }
 
         // Subscribe to event-driven updates (DHCP IP assignment, proxy CIDRs, peers)
@@ -438,8 +447,31 @@ impl EasyTierSession {
                                         }
                                         shared.emit_tun_spec(&cidr, &routes);
                                     }
-                                    GlobalCtxEvent::ProxyCidrsUpdated(_, _)
-                                    | GlobalCtxEvent::PublicIpv6RoutesUpdated(_, _) => {
+                                    GlobalCtxEvent::ProxyCidrsUpdated(added, removed) => {
+                                        let vip = shared
+                                            .virtual_ip
+                                            .lock()
+                                            .map(|g| g.clone())
+                                            .unwrap_or_default();
+                                        if !vip.is_empty() {
+                                            let mut routes =
+                                                collect_routes_for(&manager, id, &fallback_routes).await;
+                                            let added_strs: Vec<String> =
+                                                added.iter().map(ToString::to_string).collect();
+                                            let removed_strs: Vec<String> =
+                                                removed.iter().map(ToString::to_string).collect();
+                                            merge_proxy_cidrs_delta(
+                                                &mut routes,
+                                                &added_strs,
+                                                &removed_strs,
+                                                &fallback_routes,
+                                            );
+                                            if update_last_routes_if_changed(&shared, &routes) {
+                                                shared.emit_tun_spec(&vip, &routes);
+                                            }
+                                        }
+                                    }
+                                    GlobalCtxEvent::PublicIpv6RoutesUpdated(_, _) => {
                                         let vip = shared
                                             .virtual_ip
                                             .lock()
@@ -448,19 +480,7 @@ impl EasyTierSession {
                                         if !vip.is_empty() {
                                             let routes =
                                                 collect_routes_for(&manager, id, &fallback_routes).await;
-                                            let changed = shared
-                                                .last_routes
-                                                .lock()
-                                                .map(|mut g| {
-                                                    if *g != routes {
-                                                        *g = routes.clone();
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                })
-                                                .unwrap_or(false);
-                                            if changed {
+                                            if update_last_routes_if_changed(&shared, &routes) {
                                                 shared.emit_tun_spec(&vip, &routes);
                                             }
                                         }
@@ -478,6 +498,20 @@ impl EasyTierSession {
                                     }
                                     GlobalCtxEvent::PeerConnAdded(_)
                                     | GlobalCtxEvent::PeerAdded(_) => {
+                                        // Also sync remote proxy CIDRs in case peer routes arrived
+                                        // before DHCP IP was ready or raced with ProxyCidrsUpdated.
+                                        let vip = shared
+                                            .virtual_ip
+                                            .lock()
+                                            .map(|g| g.clone())
+                                            .unwrap_or_default();
+                                        if !vip.is_empty() {
+                                            let routes =
+                                                collect_routes_for(&manager, id, &fallback_routes).await;
+                                            if update_last_routes_if_changed(&shared, &routes) {
+                                                shared.emit_tun_spec(&vip, &routes);
+                                            }
+                                        }
                                         // Gate Connected on confirmed TunDeviceReady (P1 #3).
                                         if shared.tun_ready.load(Ordering::Acquire)
                                             && !shared.tun_failed.load(Ordering::Acquire)
@@ -487,7 +521,20 @@ impl EasyTierSession {
                                     }
                                     _ => {}
                                 },
-                                Err(RecvError::Lagged(_)) => continue,
+                                Err(RecvError::Lagged(_)) => {
+                                    let vip = shared
+                                        .virtual_ip
+                                        .lock()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default();
+                                    if !vip.is_empty() {
+                                        let routes =
+                                            collect_routes_for(&manager, id, &fallback_routes).await;
+                                        if update_last_routes_if_changed(&shared, &routes) {
+                                            shared.emit_tun_spec(&vip, &routes);
+                                        }
+                                    }
+                                }
                                 Err(RecvError::Closed) => break,
                             }
                         }
@@ -740,7 +787,48 @@ async fn collect_routes_for(
             }
         }
     }
+    normalize_routes(&mut out);
     out
+}
+
+fn normalize_routes(routes: &mut Vec<String>) {
+    routes.retain(|c| !c.trim().is_empty());
+    routes.sort();
+    routes.dedup();
+}
+
+fn merge_proxy_cidrs_delta(
+    routes: &mut Vec<String>,
+    added: &[String],
+    removed: &[String],
+    fallback: &[String],
+) {
+    for rem in removed {
+        if !fallback.iter().any(|f| f == rem) {
+            routes.retain(|x| x != rem);
+        }
+    }
+    for add in added {
+        if !add.is_empty() && !routes.contains(add) {
+            routes.push(add.clone());
+        }
+    }
+    normalize_routes(routes);
+}
+
+fn update_last_routes_if_changed(shared: &SharedState, routes: &[String]) -> bool {
+    shared
+        .last_routes
+        .lock()
+        .map(|mut g| {
+            if *g != routes {
+                *g = routes.to_vec();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
 }
 
 fn push_route_cidrs(out: &mut Vec<String>, r: &api::instance::Route) {
@@ -839,5 +927,19 @@ mod tests {
         let scrubbed_uri = sanitize_runtime_error(uri_err);
         assert!(!scrubbed_uri.contains("pw123"));
         assert!(!scrubbed_uri.contains("token=xyz"));
+    }
+
+    #[test]
+    fn merges_remote_proxy_cidrs_deterministically() {
+        let fallback = vec!["10.99.0.0/24".to_string()];
+        let mut routes = fallback.clone();
+        let added = vec!["192.168.2.0/24".to_string(), "10.99.0.0/24".to_string()];
+        let removed = vec!["10.99.0.0/24".to_string()];
+        merge_proxy_cidrs_delta(&mut routes, &added, &removed, &fallback);
+        assert_eq!(routes, vec!["10.99.0.0/24", "192.168.2.0/24"]);
+
+        let rem_remote = vec!["192.168.2.0/24".to_string()];
+        merge_proxy_cidrs_delta(&mut routes, &[], &rem_remote, &fallback);
+        assert_eq!(routes, vec!["10.99.0.0/24"]);
     }
 }

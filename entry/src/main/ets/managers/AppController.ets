@@ -83,6 +83,7 @@ export class AppController {
   private privacyAcceptedListener: (() => void) | null = null;
   private interactionListener: ((item: PendingInteractionPayload) => void) | null = null;
   private lastInteractionKey: string = '';
+  private lastLoggedErrorKey: string = '';
 
   setExternalActionListener(cb: (() => void) | null): void {
     this.externalActionListener = cb;
@@ -493,8 +494,26 @@ export class AppController {
       }
     }
     if (prevState !== snap.state) {
-      diagLogs.add('I', TAG, `Tunnel state ${prevState} -> ${snap.state}`);
+      if (snap.state === TunnelState.FAILED) {
+        const errText = snap.errorMessage || '未知错误';
+        diagLogs.add('E', TAG, `Tunnel failed (state ${prevState} -> 6): ${errText}`);
+        this.lastLoggedErrorKey = `${snap.activeTunnelId}:${snap.state}:${errText}`;
+      } else if (snap.state === TunnelState.DISCONNECTED && this.isLiveState(prevState) && snap.errorMessage) {
+        diagLogs.add('E', TAG, `Tunnel dropped (state ${prevState} -> 0): ${snap.errorMessage}`);
+        this.lastLoggedErrorKey = `${snap.activeTunnelId}:${snap.state}:${snap.errorMessage}`;
+      } else {
+        diagLogs.add('I', TAG, `Tunnel state ${prevState} -> ${snap.state}`);
+        if (this.isLiveState(snap.state)) {
+          this.lastLoggedErrorKey = '';
+        }
+      }
       this.pushFormSnapshot(true);
+    } else if (snap.state === TunnelState.FAILED && snap.errorMessage) {
+      const errKey = `${snap.activeTunnelId}:${snap.state}:${snap.errorMessage}`;
+      if (errKey !== this.lastLoggedErrorKey) {
+        this.lastLoggedErrorKey = errKey;
+        diagLogs.add('E', TAG, `Tunnel error detail: ${snap.errorMessage}`);
+      }
     } else if (snap.state === TunnelState.CONNECTED) {
       this.pushFormSnapshot(false);
     }

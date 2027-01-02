@@ -13,6 +13,7 @@ export struct OpenConnectAuthSheet {
 
   @Local fieldValues: Map<string, string> = new Map<string, string>();
   @Local version: number = 0;
+  @Local errorText: string = '';
 
   aboutToAppear(): void {
     this.initDefaults();
@@ -27,12 +28,18 @@ export struct OpenConnectAuthSheet {
     const next = new Map<string, string>();
     for (const f of this.challenge.fields) {
       if (f.type === 'select' && f.choices && f.choices.length > 0) {
-        next.set(f.name, f.choices[0].name);
+        const match = f.defaultValue
+          ? f.choices.find((c: OcAuthChoice) => c.name === f.defaultValue)
+          : undefined;
+        next.set(f.name, match ? match.name : f.choices[0].name);
+      } else if (f.type === 'text' && f.defaultValue) {
+        next.set(f.name, f.defaultValue);
       } else {
         next.set(f.name, '');
       }
     }
     this.fieldValues = next;
+    this.errorText = '';
     this.version += 1;
   }
 
@@ -40,6 +47,7 @@ export struct OpenConnectAuthSheet {
     const next = new Map<string, string>(this.fieldValues);
     next.set(name, val);
     this.fieldValues = next;
+    this.errorText = '';
     this.version += 1;
   }
 
@@ -48,12 +56,25 @@ export struct OpenConnectAuthSheet {
   }
 
   private submitResponse(newGroup: boolean): void {
+    if (!newGroup) {
+      for (const f of this.challenge.fields) {
+        if (f.type === 'text' || f.type === 'password' || f.type === 'token') {
+          const val = this.getVal(f.name).trim();
+          if (!val) {
+            this.errorText = `请输入${f.label || f.name}`;
+            return;
+          }
+        }
+      }
+    }
+    this.errorText = '';
     const payload: Record<string, Object> = {};
     if (newGroup) {
       payload['newGroup'] = true;
     }
     for (const f of this.challenge.fields) {
-      payload[f.name] = this.getVal(f.name);
+      const raw = this.getVal(f.name);
+      payload[f.name] = f.type === 'text' ? raw.trim() : raw;
     }
     this.onSubmit(JSON.stringify(payload));
   }
@@ -99,7 +120,6 @@ export struct OpenConnectAuthSheet {
                       )
                       .onClick(() => {
                         this.setVal(field.name, choice.name);
-                        this.submitResponse(true);
                       })
                   }, (choice: OcAuthChoice) => `${field.name}_${choice.name}`)
                 }
@@ -126,6 +146,16 @@ export struct OpenConnectAuthSheet {
         .padding(16)
         .borderRadius(18)
         .backgroundColor($r('app.color.surface_sheet_card'))
+
+        if (this.errorText.length > 0) {
+          Text(this.errorText)
+            .fontSize(12.5)
+            .fontColor($r('app.color.status_failed'))
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .borderRadius(10)
+            .backgroundColor($r('app.color.status_failed_soft'))
+        }
 
         Row({ space: 10 }) {
           Button('取消')

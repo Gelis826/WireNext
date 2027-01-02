@@ -60,6 +60,7 @@ typedef struct {
     char key_file[512];
     char virtual_ip[64];
     int allow_dtls;
+    int prefill_auth_attempts;
 
     struct openconnect_info* vpninfo;
     pthread_t worker;
@@ -347,32 +348,58 @@ static int validate_peer_cert_cb(void* privdata, const char* reason) {
     return trusted ? 0 : -1;
 }
 
+static int is_username_opt_name(const char* name) {
+    if (!name || !name[0]) return 0;
+    return (strcasecmp(name, "username") == 0 || strcasecmp(name, "user") == 0);
+}
+
+static void build_form_banner(const struct oc_auth_form* form, char* out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (!form) return;
+    const char* err = (form->error && form->error[0]) ? form->error : NULL;
+    const char* msg = (form->message && form->message[0]) ? form->message : NULL;
+    const char* ban = (form->banner && form->banner[0]) ? form->banner : NULL;
+    char raw[512];
+    size_t pos = 0;
+    raw[0] = '\0';
+    if (err) {
+        (void)oc_buf_appendf(raw, sizeof(raw), &pos, "%s", err);
+    }
+    if (msg && (!err || strcmp(msg, err) != 0)) {
+        (void)oc_buf_appendf(raw, sizeof(raw), &pos, "%s%s", pos > 0 ? " - " : "", msg);
+    }
+    if (ban && pos == 0) {
+        (void)oc_buf_appendf(raw, sizeof(raw), &pos, "%s", ban);
+    }
+    if (raw[0]) {
+        oc_sanitize_error(raw, out, out_len);
+    }
+}
+
 static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     oc_session_t* s = (oc_session_t*)privdata;
     if (!s || !form) return OC_FORM_RESULT_CANCELLED;
 
-    /* Auto-fill pre-supplied credentials once when no OTP/group prompt is required */
-    int needs_prompt = 0;
+    /* Only auto-submit pre-supplied credentials once when EVERY required field
+     * (group/username/password) is non-empty and no OTP/second-auth is needed.
+     * NEVER consume s->password when falling back to the interactive sheet. */
+    int needs_prompt = (s->prefill_auth_attempts > 0);
+    int has_password_opt = 0;
     for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
         if (opt->flags & OC_FORM_OPT_IGNORE) continue;
         if (opt->type == OC_FORM_OPT_SELECT) {
-            if (s->auth_group[0]) {
-                openconnect_set_option_value(opt, s->auth_group);
-            } else {
+            if (!s->auth_group[0]) {
                 needs_prompt = 1;
             }
         } else if (opt->type == OC_FORM_OPT_TEXT) {
-            if (s->username[0]) {
-                openconnect_set_option_value(opt, s->username);
-            } else {
+            if (!s->username[0]) {
                 needs_prompt = 1;
             }
         } else if (opt->type == OC_FORM_OPT_PASSWORD) {
+            has_password_opt = 1;
             if ((opt->flags & OC_FORM_OPT_SECOND_AUTH) || !s->password[0]) {
                 needs_prompt = 1;
-            } else {
-                openconnect_set_option_value(opt, s->password);
-                oc_secure_zero(s->password, sizeof(s->password)); /* consume once */
             }
         } else if (opt->type == OC_FORM_OPT_TOKEN) {
             needs_prompt = 1;
@@ -380,6 +407,20 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     }
 
     if (!needs_prompt) {
+        for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
+            if (opt->flags & OC_FORM_OPT_IGNORE) continue;
+            if (opt->type == OC_FORM_OPT_SELECT && s->auth_group[0]) {
+                openconnect_set_option_value(opt, s->auth_group);
+            } else if (opt->type == OC_FORM_OPT_TEXT && s->username[0]) {
+                openconnect_set_option_value(opt, s->username);
+            } else if (opt->type == OC_FORM_OPT_PASSWORD && s->password[0]) {
+                openconnect_set_option_value(opt, s->password);
+            }
+        }
+        if (has_password_opt) {
+            oc_secure_zero(s->password, sizeof(s->password)); /* consume once on real submit */
+        }
+        s->prefill_auth_attempts++;
         return OC_FORM_RESULT_OK;
     }
 
@@ -400,8 +441,10 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     /* Serialize auth form options with strict truncation checks (P0 #2: zero OOB writes) */
     char payload[3072];
     size_t pos = 0;
-    char esc_banner[256];
-    oc_json_escape(form->banner ? form->banner : "", esc_banner, sizeof(esc_banner));
+    char banner_buf[512];
+    char esc_banner[768];
+    build_form_banner(form, banner_buf, sizeof(banner_buf));
+    oc_json_escape(banner_buf, esc_banner, sizeof(esc_banner));
     if (oc_buf_appendf(payload, sizeof(payload), &pos,
                        "{\"challengeId\":%llu,\"banner\":\"%s\",\"fields\":[",
                        (unsigned long long)cid, esc_banner) != 0) {
@@ -412,18 +455,30 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
         if (opt->flags & OC_FORM_OPT_IGNORE) continue;
         if (opt->type == OC_FORM_OPT_HIDDEN) continue;
         const char* kind = "text";
-        if (opt->type == OC_FORM_OPT_PASSWORD) kind = "password";
-        else if (opt->type == OC_FORM_OPT_SELECT) kind = "select";
-        else if (opt->type == OC_FORM_OPT_TOKEN) kind = "token";
+        const char* default_val = "";
+        if (opt->type == OC_FORM_OPT_PASSWORD) {
+            kind = "password";
+        } else if (opt->type == OC_FORM_OPT_SELECT) {
+            kind = "select";
+            if (s->auth_group[0]) default_val = s->auth_group;
+            else if (opt->_value && opt->_value[0]) default_val = opt->_value;
+        } else if (opt->type == OC_FORM_OPT_TOKEN) {
+            kind = "token";
+        } else if (opt->type == OC_FORM_OPT_TEXT) {
+            if (s->username[0] && is_username_opt_name(opt->name)) default_val = s->username;
+            else if (opt->_value && opt->_value[0]) default_val = opt->_value;
+        }
 
-        char esc_name[128], esc_label[192];
+        char esc_name[128], esc_label[192], esc_def[192];
         oc_json_escape(opt->name ? opt->name : "", esc_name, sizeof(esc_name));
         oc_json_escape(opt->label ? opt->label : "", esc_label, sizeof(esc_label));
+        oc_json_escape(default_val, esc_def, sizeof(esc_def));
         if (oc_buf_appendf(payload, sizeof(payload), &pos,
-                           "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s",
+                           "%s{\"name\":\"%s\",\"label\":\"%s\",\"type\":\"%s\",\"secondAuth\":%s,\"defaultValue\":\"%s\"",
                            first_field ? "" : ",",
                            esc_name, esc_label, kind,
-                           (opt->flags & OC_FORM_OPT_SECOND_AUTH) ? "true" : "false") != 0) {
+                           (opt->flags & OC_FORM_OPT_SECOND_AUTH) ? "true" : "false",
+                           esc_def) != 0) {
             goto serialize_fail;
         }
         first_field = 0;
@@ -483,19 +538,50 @@ static int process_auth_form_cb(void* privdata, struct oc_auth_form* form) {
     }
 
     int changed_group = json_get_bool(resp_copy, "newGroup", 0);
+    int missing_username = 0;
     for (struct oc_form_opt* opt = form->opts; opt; opt = opt->next) {
         if (opt->flags & OC_FORM_OPT_IGNORE) continue;
         if (!opt->name) continue;
         char val[256];
+        if (changed_group && opt->type != OC_FORM_OPT_SELECT) {
+            continue;
+        }
         if (json_get_string(resp_copy, opt->name, val, sizeof(val))) {
-            openconnect_set_option_value(opt, val);
-            if (opt->type == OC_FORM_OPT_SELECT) {
-                snprintf(s->auth_group, sizeof(s->auth_group), "%s", val);
+            if (!changed_group && opt->type == OC_FORM_OPT_TEXT && is_username_opt_name(opt->name)) {
+                if (val[0] == '\0') {
+                    if (s->username[0]) {
+                        snprintf(val, sizeof(val), "%s", s->username);
+                    } else {
+                        missing_username = 1;
+                    }
+                } else {
+                    snprintf(s->username, sizeof(s->username), "%s", val);
+                }
+            }
+            if (!missing_username) {
+                openconnect_set_option_value(opt, val);
+                if (opt->type == OC_FORM_OPT_SELECT && val[0]) {
+                    snprintf(s->auth_group, sizeof(s->auth_group), "%s", val);
+                }
             }
             oc_secure_zero(val, sizeof(val));
+        } else if (!changed_group && opt->type == OC_FORM_OPT_TEXT && is_username_opt_name(opt->name)) {
+            if (s->username[0]) {
+                openconnect_set_option_value(opt, s->username);
+            } else {
+                missing_username = 1;
+            }
         }
     }
     oc_secure_zero(resp_copy, sizeof(resp_copy));
+    if (missing_username) {
+        emit_log(5, "OpenConnect refusing to submit empty username");
+        pthread_mutex_lock(&s->mu);
+        s->failed = 1;
+        snprintf(s->last_error, sizeof(s->last_error), "用户名不能为空，已取消提交以防触发服务端封禁");
+        pthread_mutex_unlock(&s->mu);
+        return OC_FORM_RESULT_CANCELLED;
+    }
     return changed_group ? OC_FORM_RESULT_NEWGROUP : OC_FORM_RESULT_OK;
 
 serialize_fail:
@@ -645,15 +731,19 @@ static void* worker_main(void* arg) {
     int rc = openconnect_obtain_cookie(s->vpninfo);
     if (rc != 0) {
         if (!s->stopping) {
-            char err[256];
-            snprintf(err, sizeof(err), "认证失败（code=%d）", rc);
+            char err[512];
             pthread_mutex_lock(&s->mu);
             s->failed = 1;
-            snprintf(s->last_error, sizeof(s->last_error), "%s", err);
+            if (s->last_error[0] == '\0') {
+                snprintf(s->last_error, sizeof(s->last_error), "认证失败（code=%d）", rc);
+            }
+            snprintf(err, sizeof(err), "%s", s->last_error);
             pthread_mutex_unlock(&s->mu);
             set_state(s, OC_STATE_FAILED);
-            char ev[320];
-            snprintf(ev, sizeof(ev), "{\"message\":\"%s\"}", err);
+            char esc_err[640];
+            char ev[768];
+            oc_json_escape(err, esc_err, sizeof(esc_err));
+            snprintf(ev, sizeof(ev), "{\"message\":\"%s\"}", esc_err);
             emit_event(s, "auth_failed", ev);
         }
         cleanup_temp_files(s);

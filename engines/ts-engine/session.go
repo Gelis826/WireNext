@@ -223,7 +223,10 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	if opts.PhysicalNetID > 0 {
 		physicalNetID.Store(opts.PhysicalNetID)
 	}
+	registerSafeInterfaceGetter()
 	registerPlatformProtectFunc()
+	// Pass non-zero ifIndex so SetTailscaleInterfaceProps never calls net.Interfaces().
+	netmon.SetTailscaleInterfaceProps("vpn-tun", 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &tsSession{
@@ -243,11 +246,9 @@ func newTSSession(handle uint64, cfg ProfileConfig, opts SessionOptions) (*tsSes
 	sys := tsd.NewSystem()
 	metrics := sys.UserMetricsRegistry()
 	ht := sys.HealthTracker.Get()
-	nm, err := netmon.New(sys.Bus.Get(), logf)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
+	// Use static netmon + safe RegisterInterfaceGetter so HarmonyOS SELinux
+	// never denies AF_NETLINK / NETLINK_ROUTE (netlinkrib: permission denied).
+	nm := netmon.NewStatic()
 	sys.NetMon.Set(nm)
 
 	store := NewVaultStateStore(opts.StateJSON, func(seq uint64, snap string) {
@@ -464,9 +465,7 @@ func (s *tsSession) reconnect() int32 {
 	if s.stopping.Load() || s.sys == nil {
 		return -1
 	}
-	if nm := s.sys.NetMon.Get(); nm != nil {
-		go nm.InjectEvent()
-	}
+	registerSafeInterfaceGetter()
 	if s.eng != nil {
 		go s.eng.RequestStatus()
 	}
